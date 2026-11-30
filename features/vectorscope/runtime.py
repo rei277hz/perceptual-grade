@@ -1254,12 +1254,11 @@ class ScopeRuntime:
             result = None
             failure = str(error)
 
-        frozen = self.playback_inputs.get(ticket.key)
         self._dispatch_ticket(
             ticket, "capture_result", success=failure is None,
             error=failure, revision=self._revision(ticket.key),
-            analysis_signature=ticket.analysis_signature if frozen is not None else None,
-            allow_lagging=self.coordinator is None or frozen is not None,
+            analysis_signature=ticket.analysis_signature,
+            allow_lagging=result is not None,
             samples=active.samples if result is not None else None,
             trace=result,
         )

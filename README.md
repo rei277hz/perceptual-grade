@@ -472,3 +472,36 @@ buck2 build //products/perceptual-grade-next-blender:extension
 buck2 test //products/perceptual-grade-next-blender/tests: --remote-only
 buck2 run //products/perceptual-grade-next-blender:install_workspace
 ```
+
+## Sync the Blender extension downstream
+
+Run this command from the Chromaticity checkout to sync the downstream Git worktree.
+
+```sh
+buck2 run --remote-only //products/perceptual-grade-next-blender:publish -- --version 0.1.0
+```
+
+The sync command fetches the current `main` from `rei277hz/chromaticity` into a
+temporary checkout and builds `:extension[zip]` there using remote execution.
+The source manifest and the completed ZIP must both match `--version`.
+
+The destination defaults to `~/workspace/perceptual-grade`. Use `--destination`
+to select another worktree of `rei277hz/perceptual-grade`. The command stages
+the validated ZIP, then replaces every worktree entry except `.git`, including
+hidden files and untracked content. If replacement fails, it attempts to restore
+the previous contents and reports the backup path if restoration fails.
+
+After a successful sync, review the changes in the downstream worktree. Use the
+following commit message format for both routine and release syncs.
+
+```text
+Sync from rei277hz/chromaticity@<short-sha>
+
+Upstream-Repository: https://github.com/rei277hz/chromaticity
+Upstream-Commit: https://github.com/rei277hz/chromaticity/commit/<full-sha>
+```
+
+Copy the full SHA from the `Source commit:` line in the command output. Use its
+first 12 characters in the subject and the full SHA in `Upstream-Commit`.
+The plain HTTPS URLs link to the upstream repository and the exact commit used
+to build the ZIP.
