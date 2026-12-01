@@ -492,16 +492,9 @@ hidden files and untracked content. If replacement fails, it attempts to restore
 the previous contents and reports the backup path if restoration fails.
 
 After a successful sync, review the changes in the downstream worktree. Use the
-following commit message format for both routine and release syncs.
+full SHA from the `Source commit:` line in the command output to write the
+single-line commit message for routine and release syncs.
 
 ```text
-Sync from rei277hz/chromaticity@<short-sha>
-
-Upstream-Repository: https://github.com/rei277hz/chromaticity
-Upstream-Commit: https://github.com/rei277hz/chromaticity/commit/<full-sha>
+Sync from https://github.com/rei277hz/chromaticity/commit/<full-sha>
 ```
-
-Copy the full SHA from the `Source commit:` line in the command output. Use its
-first 12 characters in the subject and the full SHA in `Upstream-Commit`.
-The plain HTTPS URLs link to the upstream repository and the exact commit used
-to build the ZIP.
