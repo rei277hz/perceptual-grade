@@ -73,6 +73,7 @@ from ...kernel.color_resolution import COLOR_RESOLUTION_SCHEMA, resolve_settings
 from .policy import node as node_policy
 from ..interaction import runtime as gesture_policy
 from . import color_authoring
+from ...runtime import timing_recording
 from ...runtime.preparation import PreparationCoordinatorError, PreparationRuntime
 from .preparation import GradePreparer
 from . import preparation_polling
@@ -160,7 +161,7 @@ _playback_sessions = {}
 _playback_serial = count(1)
 _frame_color_keys = {}
 _frame_color_invalidations = set()
-_KERNEL_SCHEMA = 10
+_KERNEL_SCHEMA = 13
 _KERNEL_KIND = "_perceptual_grade_kernel"
 _KERNEL_SIGNATURE = "_perceptual_grade_signature"
 _KERNEL_QUALITY = "_perceptual_grade_quality"
@@ -1773,6 +1774,10 @@ def _request_node(node, working_space, snapshots=None, *, frame_scene=None, reco
         signature = _signature(node.id_data.bl_idname, values, working_space)
         preparation_signature = _preparation_signature(values, working_space)
         lane = "grade"
+        recording = timing_recording.active()
+        if recording is not None:
+            recording.track_request(node.as_pointer(), source, signature, preparation_signature,
+                                    snapshot.linear.source_xy)
     record = _record_for(node, signature, source)
     if _is_per_node_grade_node(node):
         if frame_scene is not None:
@@ -2217,8 +2222,10 @@ def _parameter_kernel_valid(kernel):
         return False
 
 
-def _parameter_image_content_matches(image):
-    return parameter_image_matches(image)
+def _parameter_image_content_matches(image, *, on_readback=None):
+    if on_readback is None:
+        return parameter_image_matches(image)
+    return parameter_image_matches(image, on_readback=on_readback)
 
 
 def _parameter_role_receipt_matches(image, role, content_signature):
@@ -2320,8 +2327,12 @@ def _fail_installation(users, signature, error, quality="full", *, recovery=None
 
 def _queue_preparation_completions(completions):
     if _grade_resources is not None:
+        recording = timing_recording.active()
         for publication in completions:
             _grade_resources.pending[(publication.source, publication.lane)] = publication
+            if recording is not None and recording.matches_source(publication.source):
+                recording.emit("grade_receipt", preparation_signature=publication.signature,
+                               quality=publication.quality, success=publication.error is None)
 
 
 def _publication_failure(records, error, *, recovery=None):
@@ -2352,6 +2363,10 @@ def _publish_pending_preparations(*, drain=False, sources=None, recovery=None):
                 recovery=recovery,
             ))
         except PublicationDeferred as error:
+            recording = timing_recording.active()
+            if recording is not None and recording.matches_source(publication.source):
+                recording.emit("grade_publication_deferred", preparation_signature=publication.signature,
+                               reason=str(error))
             if drain:
                 raise
             deferred = error
@@ -2377,8 +2392,10 @@ def _handle_preparation_completions(completions, sources=None, *, recovery=None)
     _queue_preparation_completions(completions)
     if _grade_resources is None or not _grade_resources.pending:
         return ()
+    entered_publication_scope = False
     try:
         with _grade_resources.gate.commit():
+            entered_publication_scope = True
             # A frame may have advanced under a compositor lease. Observe its
             # evaluated settings before judging an earlier completed kernel.
             if _frame_change_active:
@@ -2388,8 +2405,13 @@ def _handle_preparation_completions(completions, sources=None, *, recovery=None)
                 if _frame_reconcile_scenes:
                     return ()
             return _publish_pending_preparations(sources=sources, recovery=recovery)
-    except PublicationDeferred:
-        pass
+    except PublicationDeferred as error:
+        recording = timing_recording.active()
+        if recording is not None and not entered_publication_scope:
+            for (source, _lane), publication in _grade_resources.pending.items():
+                if recording.matches_source(source) and (sources is None or source in sources):
+                    recording.emit("grade_publication_deferred", preparation_signature=publication.signature,
+                                   reason=str(error))
     return ()
 
 
@@ -2462,6 +2484,9 @@ def _node_kernel_current(node):
 
 def _submit_preparation(source, request):
     signature, payload, lane, progressive, playback_session = request
+    recording = timing_recording.active()
+    if recording is not None and recording.matches_source(source):
+        recording.emit("grade_submitted", preparation_signature=signature)
     _preparation_runtime.request(
         source, signature, payload, lane=lane, progressive=progressive,
         playback_session=playback_session,
@@ -2525,6 +2550,11 @@ def _retry_preparation(source, lane, error):
 
 
 def _schedule_preparation(source, request):
+    recording = timing_recording.active()
+    if recording is not None and recording.matches_source(source):
+        previous = _scheduled_preparations.get(source)
+        recording.emit("grade_scheduled", preparation_signature=request[0],
+                       replaced_preparation_signature=None if previous is None else previous[0])
     _scheduled_preparations[source] = request
     lane = request[2]
     _ensure_consistency_task(source, lane)
@@ -3512,7 +3542,7 @@ def _end_color_gesture(window_key, token, node):
     return True
 
 
-def _write_color_gesture(gesture, values):
+def _write_color_gesture(gesture, values, *, token=None):
     try:
         controls, changed = {
             "linear": (_linear_controls, _linear_changed),
@@ -3553,6 +3583,12 @@ def _write_color_gesture(gesture, values):
         except (AttributeError, ReferenceError, RuntimeError, ValueError):
             assign(previous)
             raise
+    recording = timing_recording.active()
+    if (recording is not None and values is not None
+            and tuple(name for name, _value in gesture.baseline) == ("source_x", "source_y")):
+        node = _gesture_node(gesture.node_id)
+        if node is not None and recording.matches_node(node.as_pointer()):
+            recording.accept_white(token, (float(settings.source_x), float(settings.source_y)))
     changed(settings, bpy.context)
 
 
@@ -3694,7 +3730,7 @@ def _consume_gesture_effects(effects):
         elif action.kind in ("write_color_pair", "restore_color_pair"):
             gesture = _color_gestures.get(action.gesture_token)
             if gesture is not None:
-                _write_color_gesture(gesture, action.color_values)
+                _write_color_gesture(gesture, action.color_values, token=action.gesture_token)
     flush_refresh()
     if effects.undo_window is not None:
         _push_gesture_undo(effects.undo_window)

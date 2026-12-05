@@ -373,7 +373,7 @@ class ScopeRuntime:
                 self._input_analyses.pop(key, None)
             self.displays[key] = trace
             if started is not None:
-                demand = self.demands.get(key, capture)
+                demand = capture or self.demands.get(key)
                 readout = policy.status(self._scope_state(key), self._revision(key), True)
                 if demand is not None:
                     self._record_timing("publish", started, self._clock(), demand, {

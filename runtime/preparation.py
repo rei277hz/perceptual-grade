@@ -12,6 +12,7 @@ import threading
 from typing import Optional
 
 from ..policy import preparation as preparation_policy
+from . import timing_recording
 
 
 @dataclass(frozen=True)
@@ -627,7 +628,11 @@ class PreparationRuntime:
                             self._raise_failure()
                             if not self._has_demand_locked(snapshot.request_signature):
                                 raise RuntimeError("Queued preparation is no longer demanded")
-                        prepared = await lane.prepare(snapshot.payload)
+                        if lane is self._lanes.get("grade") and timing_recording.active() is not None:
+                            with timing_recording.preparation(snapshot.signature):
+                                prepared = await lane.prepare(snapshot.payload)
+                        else:
+                            prepared = await lane.prepare(snapshot.payload)
             result = _WorkResult(job_key, prepared, None, snapshot.playback_session)
             with self._lock:
                 if self._failure is None:

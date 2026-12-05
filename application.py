@@ -11,6 +11,7 @@ class AddonRuntime:
         self._scheduler_timer = self._scheduler_tick
         self.grade = None
         self.bake = None
+        self.timing_recording = None
         self.capture_helper = None
         self._shutdown_phase = None
         self._shutdown_retry = self._retry_unregister
@@ -33,6 +34,7 @@ class AddonRuntime:
     def register(self):
         from .runtime.capture_helper import CaptureHelperBackend
         from .features.grade import host as grade
+        from .host import timing_recording
 
         if (self.grade is not None
                 and (self._shutdown_phase is not None
@@ -47,6 +49,8 @@ class AddonRuntime:
             grade.register(self.callbacks, scheduler=self.scheduler)
             self.bake = grade.register_bake(self.capture_helper.create_job)
             grade.register_scope(self.capture_helper.create_job, scheduler=self.scheduler)
+            self.timing_recording = timing_recording
+            timing_recording.register(grade, self.callbacks)
             self.callbacks.ensure_timer(
                 "application", self._scheduler_timer, first_interval=0.0,
                 persistent=True,
@@ -70,6 +74,9 @@ class AddonRuntime:
             from .features.vectorscope import ui as vectorscope
 
             if self._shutdown_phase == "grade_admission":
+                if self.timing_recording is not None:
+                    self.timing_recording.unregister(self.callbacks)
+                    self.timing_recording = None
                 self.grade.close_admission()
                 self._shutdown_phase = "bake_begin"
             if self._shutdown_phase == "bake_begin":

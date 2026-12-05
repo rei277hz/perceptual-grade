@@ -403,6 +403,12 @@ class PreparedGrade:
 
     @property
     def linear_rgb(self): return self.linear.rgb_matrix
+
+    @property
+    def identity_grade(self):
+        return (np.array_equal(self.linear.xyz_matrix, np.eye(3))
+                and not (self.tone.active or self.tone.chroma_active or self.color.active))
+
     @property
     def to_cones(self): return self.linear.to_cones
     @property

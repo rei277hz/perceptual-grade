@@ -180,5 +180,13 @@
   "label.color_limited": "Limited",
   "tooltip.hue_limited": "The evaluated hue is adjusted to preserve cyclic order with at least 4 degrees between handles. Stored animation values and keyframes are unchanged.",
   "tooltip.adaptance_limited": "Adaptance targets outside [-100, 100] are clamped for evaluation. Stored animation values and keyframes are unchanged.",
-  "tooltip.web_scale": "Local radial slope in stops at this hue and tone handle. The positive slope is integrated along the chart ray and scales J_A and chroma together."
+  "tooltip.web_scale": "Local radial slope in stops at this hue and tone handle. The positive slope is integrated along the chart ray and scales J_A and chroma together.",
+  "timing.panel": "Timing Recording",
+  "timing.start": "Start Recording",
+  "timing.stop_save": "Stop & Save Recording",
+  "timing.save": "Save Recording",
+  "timing.recording": "Recording Grade timings",
+  "timing.preview_required": "Switch the Gizmo’s viewport to Material Preview or Rendered mode.",
+  "timing.save_failed": "Could not write the timing file. Choose another location to save the recording.",
+  "timing.saved": "Saved the Grade timing recording."
 }

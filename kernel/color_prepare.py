@@ -4,7 +4,9 @@ Only parameter functions are sampled. Pixel coordinates, radial operations,
 signed energy and both export guards remain native arithmetic.
 """
 from dataclasses import dataclass, replace
+from functools import lru_cache
 import math
+from time import perf_counter_ns
 from types import MappingProxyType
 import numpy as np
 
@@ -12,8 +14,9 @@ from ..color_core import linear as color_linear
 from ..color_core.modcam16 import encode_cones, eccentricity, INVERSE, GAMMA
 from .settings import ColorSettings
 from .tables import readonly
-from .layouts import (FIELD_CELLS, LAYOUT_SCHEMA, WEB_PARAMETER_ROWS,
-                      WEB_SCALE_RING_TEXELS, packed_shape, supported_cells)
+from .layouts import (FIELD_CELLS, LAYOUT_SCHEMA, WEB_GRID_HEIGHT_CELLS,
+                      WEB_GRID_HUE_CELLS, WEB_PARAMETER_ROWS,
+                      segment_cells, packed_shape, supported_cells)
 
 COLOR_TABLE_ERROR_LIMIT = 1e-5
 FLOAT_MAX = float(np.finfo(np.float32).max)
@@ -68,7 +71,8 @@ class WebGeometry:
     angles: np.ndarray
 
 
-def web_geometry(anchors, reference):
+@lru_cache(maxsize=32)
+def _web_geometry(anchors, reference):
     rays = np.array(((1, 0, 0), (1, 1, 0), (0, 1, 0),
                      (0, 1, 1), (0, 0, 1), (1, 0, 1)), float)
     cat = np.asarray(color_linear.CAT16)
@@ -95,6 +99,13 @@ def web_geometry(anchors, reference):
         raise ValueError('Rec.709 handles do not have strict cyclic hue order')
     return WebGeometry(readonly(anchors), readonly(state.q), readonly(state.ja*abs(state.ja)),
                        readonly(radii), readonly(angles))
+
+
+def web_geometry(anchors, reference):
+    """Share the Rec.709 ray solve between settings resolution and field preparation."""
+    value = _web_geometry(tuple(float(anchor) for anchor in anchors), float(reference))
+    return WebGeometry(value.anchors.view(), value.q.view(), value.energy.view(),
+                       value.radii.view(), value.angles.view())
 
 
 def response_transform(response, gain):
@@ -387,36 +398,140 @@ def _generate_field(name, evaluator, fields, mapping, domain, knots=(), scales=N
         raise ValueError(f'{name} parameter field contains nonfinite data')
     rows = saturated.shape[1]//4
     data = saturated.reshape(cells+1, rows, 4)
-    segment_cells = min(cells, 8192)
-    segments = cells//segment_cells
+    cell_segment = segment_cells(name, cells)
+    segments = cells//cell_segment
     # Every segment includes both endpoints, so linear lookup cannot
     # interpolate across an unrelated parameter row at a packing seam.
-    pixels = np.stack([data[i*segment_cells:(i+1)*segment_cells+1]
+    pixels = np.stack([data[i*cell_segment:(i+1)*cell_segment+1]
                        for i in range(segments)], axis=0)
-    pixels = np.transpose(pixels, (2, 0, 1, 3)).reshape(rows*segments, segment_cells+1, 4)
-    physical_height = 1 << (pixels.shape[0]-1).bit_length()
+    pixels = np.transpose(pixels, (2, 0, 1, 3)).reshape(rows*segments, cell_segment+1, 4)
+    fixed_texel_rows = 0
+    if fixed_texels is not None:
+        fixed_texels = np.asarray(fixed_texels, dtype=np.float32)
+        if fixed_texels.ndim == 2:
+            fixed_texels = fixed_texels[None, ...]
+        if fixed_texels.ndim != 3 or fixed_texels.shape[2] != 4:
+            raise ValueError('Fixed field texels exceed packed field padding')
+        fixed_texel_rows = fixed_texels.shape[0]
+    if cells == FIELD_CELLS[name]:
+        physical_height = packed_shape(name, rows)[0]
+    else:
+        required_rows = pixels.shape[0] + fixed_texel_rows
+        physical_height = 1 << (required_rows-1).bit_length()
     if pixels.shape[0] != physical_height:
         # Integer row centers then have an exactly representable binary
         # normalized Y coordinate. Otherwise hardware bilinear sampling
         # can leak unrelated neighboring parameter rows into the result.
         pixels = np.pad(pixels, ((0, physical_height-pixels.shape[0]), (0, 0), (0, 0)))
     if fixed_texels is not None:
-        fixed_texels = np.asarray(fixed_texels, dtype=np.float32)
-        if fixed_texels.ndim != 2 or fixed_texels.shape[1] != 4:
-            raise ValueError('Fixed field texels must be [texels, RGBA]')
-        if fixed_texels.shape[0] > segment_cells + 1 or rows*segments >= physical_height:
+        if (fixed_texels.shape[1] > cell_segment + 1
+                or rows*segments + fixed_texels.shape[0] > physical_height):
             raise ValueError('Fixed field texels exceed packed field padding')
-        pixels[rows*segments, :len(fixed_texels)] = np.clip(fixed_texels, -FLOAT_MAX, FLOAT_MAX)
+        end = rows*segments + fixed_texels.shape[0]
+        pixels[rows*segments:end, :fixed_texels.shape[1]] = np.clip(
+            fixed_texels, -FLOAT_MAX, FLOAT_MAX,
+        )
     conditioning = np.ones(values.shape[1]) if scales is None else np.asarray(scales, float)
     if conditioning.shape != (values.shape[1],) or np.any(conditioning < 1):
         raise ValueError('Parameter field conditioning must provide one positive scale per channel')
     table = ColorTable(name, cells, readonly(pixels, np.float32), fields, mapping,
                        float(domain), None, None, scales=readonly(conditioning.reshape(-1, 4)),
-                       segment_cells=segment_cells, segments=segments, semantic_rows=rows,
+                       segment_cells=cell_segment, segments=segments, semantic_rows=rows,
                        relative_columns=tuple(relative_columns), absolute_columns=tuple(absolute_columns),
                        relative_interpolation_limit=relative_limit if relative_columns else 0.,
                        absolute_interpolation_limit=absolute_limit if absolute_columns else 0.)
     return table
+
+
+def _web_chart_lookup(prepared):
+    """Pack the hue shift and chroma-stop functions into the Web image tail."""
+    height_cells = WEB_GRID_HEIGHT_CELLS
+    hue_cells = WEB_GRID_HUE_CELLS
+    heights = np.linspace(0., prepared.high, height_cells + 1)
+    hues = np.linspace(0., TAU, hue_cells + 1)
+    parameters = prepared.web_parameters(heights)
+    values = np.empty((len(heights), len(hues), 2), dtype=np.float64)
+
+    # Batch several height rows so NumPy can process the hue lattice without
+    # allocating the full height x hue x sector comparison tensor at once.
+    chunk_rows = 32
+    for first_row in range(0, len(heights), chunk_rows):
+        last_row = min(len(heights), first_row + chunk_rows)
+        source = parameters['angles'][first_row:last_row]
+        target = parameters['target_angles'][first_row:last_row]
+        stops = parameters['chroma_stops'][first_row:last_row]
+        source_cyclic = np.concatenate((source, source[:, :1] + TAU), axis=1)
+        target_cyclic = np.concatenate((target, target[:, :1] + TAU), axis=1)
+        widths = np.diff(source_cyclic, axis=1)
+        gaps = np.diff(target_cyclic, axis=1)
+        slopes = gaps / widths
+        previous = np.roll(slopes, 1, axis=1)
+        minimum = np.minimum(slopes, previous)
+        tangents = minimum / (.5 * ((minimum / slopes)**4
+                                    + (minimum / previous)**4))**.25
+        left = widths * tangents - gaps
+        right = widths * np.roll(tangents, -1, axis=1) - gaps
+
+        local = np.remainder(hues[None, :] - source[:, :1], TAU) + source[:, :1]
+        sector = np.sum(local[..., None] >= source[:, None, 1:], axis=-1)
+        following = (sector + 1) % source.shape[1]
+        left_source = np.take_along_axis(source, sector, axis=1)
+        right_source = np.take_along_axis(source_cyclic, sector + 1, axis=1)
+        left_target = np.take_along_axis(target, sector, axis=1)
+        right_target = np.take_along_axis(target_cyclic, sector + 1, axis=1)
+        width = right_source - left_source
+        fraction = (local - left_source) / width
+        left_tangent = np.take_along_axis(tangents, sector, axis=1)
+        right_tangent = np.take_along_axis(tangents, following, axis=1)
+        target_gap = right_target - left_target
+        left_edit = width * left_tangent - target_gap
+        right_edit = width * right_tangent - target_gap
+        correction = fraction * (3. * (left_edit + right_edit)) + (-5. * left_edit - 4. * right_edit)
+        correction = fraction * (fraction * correction + left_edit) + left_edit
+        values[first_row:last_row, :, 0] = (
+            left_target - left_source + fraction * (target_gap - width)
+            + fraction * (1. - fraction) * correction)
+
+        local = np.remainder(hues[None, :] - target[:, :1], TAU) + target[:, :1]
+        sector = np.sum(local[..., None] >= target[:, None, 1:], axis=-1)
+        following = (sector + 1) % target.shape[1]
+        start = np.take_along_axis(target, sector, axis=1)
+        end = np.take_along_axis(target_cyclic, sector + 1, axis=1)
+        position = (local - start) / (end - start)
+        first = np.take_along_axis(stops, sector, axis=1)
+        second = np.take_along_axis(stops, following, axis=1)
+        eased = position**3 * (10. + position * (-15. + 6. * position))
+        values[first_row:last_row, :, 1] = first + eased * (second - first)
+
+    values[:, -1] = values[:, 0]
+    # Fit each height interval in pixel coordinates. The RGBA lanes contain
+    # Horner coefficients, so a pixel needs just one hue-interpolated record
+    # per chart function, including when its height falls between rows.
+    # Only the four endpoint rows retain the second-order gradient. Every
+    # other row is replaced by one of the higher-order centered stencils.
+    tangents = np.empty_like(values)
+    tangents[0] = -1.5 * values[0] + 2. * values[1] - .5 * values[2]
+    tangents[1] = .5 * (values[2] - values[0])
+    tangents[-2] = .5 * (values[-1] - values[-3])
+    tangents[-1] = 1.5 * values[-1] - 2. * values[-2] + .5 * values[-3]
+    tangents[2:-2] = (
+        values[:-4] - 8. * values[1:-3] + 8. * values[3:-1] - values[4:]
+    ) / 12.
+    tangents[3:-3] = (
+        -values[:-6] + 9. * values[1:-5] - 45. * values[2:-4]
+        + 45. * values[4:-2] - 9. * values[5:-1] + values[6:]
+    ) / 60.
+    lookup = np.zeros((2 * len(heights), len(hues), 4), dtype=np.float32)
+    for channel in range(2):
+        start = channel * len(heights)
+        block = lookup[start:start + len(heights)]
+        delta = np.diff(values[:, :, channel], axis=0)
+        lower, upper = tangents[:-1, :, channel], tangents[1:, :, channel]
+        block[:, :, 0] = values[:, :, channel]
+        block[:-1, :, 1] = lower
+        block[:-1, :, 2] = 3. * delta - 2. * lower - upper
+        block[:-1, :, 3] = lower + upper - 2. * delta
+    return lookup
 
 
 def _audit_field(table, evaluator, knots=(), *, stop_on_failure=False):
@@ -499,7 +614,8 @@ def _build_field(name, evaluator, fields, mapping, domain, knots=(), scales=None
         table = _generate_field(name, evaluator, fields, mapping, domain, knots, scales,
                                 relative_columns=relative_columns, relative_limit=relative_limit,
                                 absolute_columns=absolute_columns, absolute_limit=absolute_limit,
-                                cells=cells, fixed_texels=fixed_texels)
+                                cells=cells,
+                                fixed_texels=(fixed_texels if cells == FIELD_CELLS[name] else None))
         last = _audit_field(table, evaluator, knots, stop_on_failure=True)
         attempts.append(dict(cells=cells, passed=_field_passed(last), max_error=last.max_error,
                              relative_error=last.max_relative_interpolation_error,
@@ -514,12 +630,12 @@ def _runtime_layout_matches(table):
     if (cells is None or table.cells != cells or table.semantic_rows <= 0
             or getattr(table, 'schema', None) != LAYOUT_SCHEMA):
         return False
-    segment = min(cells, 8192)
+    segment = segment_cells(table.name, cells)
     return (table.segment_cells == segment and table.segments == cells//segment
             and table.pixels.shape == packed_shape(table.name, table.semantic_rows))
 
 
-def _prepare_tables(prepared, *, builder=_generate_field, previous=None):
+def _prepare_tables(prepared, *, builder=_generate_field, previous=None, observe_web_chart=None):
     web, web_toe, adaptance = None, None, None
     if (previous is not None and builder is _generate_field
             and getattr(previous, 'layout_schema', None) == LAYOUT_SCHEMA
@@ -584,20 +700,46 @@ def _prepare_tables(prepared, *, builder=_generate_field, previous=None):
         log_columns = tuple(column for i in range(6)
                             for column in (4*(17+2*i)+2, 4*(17+2*i)+3,
                                            4*(18+2*i)+2, 4*(18+2*i)+3))
-        # Scale uses exact anchor rings. Each fixed record contains two hue
-        # edge texels and six sector texels with a cyclic endpoint/width.
+        # Store the four periodic Scale curves and their cell-scaled tangents.
+        # The two padding rows hold values and derivatives for cubic sampling.
         anchor_angles = prepared.web_parameters(prepared.anchors)['target_angles']
         anchor_stops = np.asarray(prepared.settings.web.log_scale)
-        cyclic_angles = np.concatenate((anchor_angles, anchor_angles[:, :1]+TAU), axis=-1)
-        anchor_texels = np.zeros((len(prepared.anchors), WEB_SCALE_RING_TEXELS, 4))
-        anchor_texels[:, :2, :3] = anchor_angles.reshape(-1, 2, 3)
-        anchor_texels[:, 2:, 0] = cyclic_angles[:, :-1]
-        anchor_texels[:, 2:, 1] = np.diff(cyclic_angles, axis=-1)
-        anchor_texels[:, 2:, 2] = anchor_stops
-        anchor_texels[:, 2:, 3] = np.roll(anchor_stops, -1, axis=-1)
+        cells = segment_cells('Web parameters', FIELD_CELLS['Web parameters'])
+        hue = np.linspace(0., TAU, cells + 1)
+        scale_values = np.empty((len(hue), len(prepared.anchors)))
+        scale_tangents = np.empty_like(scale_values)
+        for ring, edges in enumerate(anchor_angles):
+            local = np.remainder(hue - edges[0], TAU) + edges[0]
+            sector = np.searchsorted(edges[1:], local, side='right')
+            left = edges[sector]
+            right_edges = np.r_[edges[1:], edges[0] + TAU]
+            right = right_edges[sector]
+            following = (sector + 1) % len(edges)
+            width = right - left
+            fraction = (local - left) / width
+            first = anchor_stops[ring, sector]
+            second = anchor_stops[ring, following]
+            value = fraction**3 * (10. + fraction * (-15. + 6. * fraction))
+            derivative = 30. * fraction**2 * (1. - fraction)**2 * (second-first) / width
+            scale_values[:, ring] = first + value * (second-first)
+            scale_tangents[:, ring] = derivative * (TAU / cells)
+        scale_lookup = np.zeros((2, len(hue), 4), dtype=np.float32)
+        scale_lookup[0, :, :len(prepared.anchors)] = scale_values
+        scale_lookup[1, :, :len(prepared.anchors)] = scale_tangents
+        if observe_web_chart is None:
+            chart_lookup = _web_chart_lookup(prepared)
+        else:
+            started = perf_counter_ns()
+            try:
+                chart_lookup = _web_chart_lookup(prepared)
+            finally:
+                observe_web_chart(started, perf_counter_ns())
+        fixed_texels = np.zeros((3 + len(chart_lookup), len(hue), 4), dtype=np.float32)
+        fixed_texels[:2] = scale_lookup
+        fixed_texels[3:, :chart_lookup.shape[1]] = chart_lookup
         web = builder('Web parameters', values, fields, 'linear', prepared.high,
                            prepared.anchors/prepared.high, scales.ravel(),
-                           absolute_columns=log_columns, fixed_texels=anchor_texels.reshape(-1, 4))
+                           absolute_columns=log_columns, fixed_texels=fixed_texels)
         def toe_values(x):
             toes = prepared.web_toes(x*prepared.high)
             return np.concatenate((toes, np.zeros(x.shape+(1,))), axis=-1)
@@ -656,12 +798,14 @@ def _prepare_color_parameters(settings, tone, *, full_fields=False, previous=Non
     return prepared
 
 
-def prepare_color(settings, tone, *, full_fields=False, previous=None):
+def prepare_color(settings, tone, *, full_fields=False, previous=None, observe_web_chart=None):
     """Generate fixed parameter fields without any dense accuracy audit."""
     prepared = _prepare_color_parameters(settings, tone, full_fields=full_fields, previous=previous)
     if prepared is previous:
         return prepared
-    return _prepare_tables(prepared, previous=previous)
+    if observe_web_chart is None:
+        return _prepare_tables(prepared, previous=previous)
+    return _prepare_tables(prepared, previous=previous, observe_web_chart=observe_web_chart)
 
 
 def audit_color(prepared, *, select=False):

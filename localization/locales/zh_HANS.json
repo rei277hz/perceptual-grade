@@ -180,5 +180,13 @@
   "label.color_limited": "已限制",
   "tooltip.hue_limited": "求值时会调整色相，以保持循环顺序及至少 4 度的手柄间隔。保存的动画值和关键帧保持不变。",
   "tooltip.adaptance_limited": "超出 [-100, 100] 的白偏目标会在求值时限制到范围内。保存的动画值和关键帧保持不变。",
-  "tooltip.web_scale": "此色相与影调手柄处的局部径向斜率，单位为档。正斜率沿图表射线积分，同时缩放 J_A 与彩度。"
+  "tooltip.web_scale": "此色相与影调手柄处的局部径向斜率，单位为档。正斜率沿图表射线积分，同时缩放 J_A 与彩度。",
+  "timing.panel": "计时录制",
+  "timing.start": "开始录制",
+  "timing.stop_save": "停止并保存录制",
+  "timing.save": "保存录制",
+  "timing.recording": "正在录制调色计时",
+  "timing.preview_required": "请将小部件所用的视口切换为材质预览或渲染模式。",
+  "timing.save_failed": "无法写入计时文件。请选择其他位置保存录制。",
+  "timing.saved": "已保存调色计时录制。"
 }

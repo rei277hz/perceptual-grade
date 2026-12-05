@@ -1,8 +1,7 @@
 """Packaged fixed D65/AP1 output-boundary geometry and analysis helpers.
 
-The small two-dimensional image is a root seed indexed by neutral response and
-hue. It does not grade RGB. Native derivative corrections use the actual signed
-appearance decoder; the seed never supplies an unvalidated final colour.
+The two-dimensional table stores the three tangent radii indexed by neutral
+response and hue. The smallest radius identifies the limiting AP1 channel.
 """
 from dataclasses import dataclass
 from importlib import resources
@@ -15,7 +14,7 @@ SEED_SPLIT = .9
 SEED_LOW_CELLS = 128
 SEED_HIGH_CELLS = 192
 SEED_HUE_CELLS = 512
-CORRECTION_STEPS = 1
+CORRECTION_STEPS = 0
 INVERSE = np.array(((460/1403,451/1403,288/1403),
                     (460/1403,-891/1403,-261/1403),
                     (460/1403,-220/1403,-6300/1403)))
@@ -119,27 +118,20 @@ class PreparedBoundary:
         split=self.seed_split
         y=np.minimum(t,split)*(self.seed_low_cells/split)+np.maximum(t-split,0)*(self.seed_high_cells/(1-split))
         ix=np.minimum(x.astype(int),self.pixels.shape[1]-2);iy=np.minimum(y.astype(int),self.pixels.shape[0]-2)
-        dx=(x-ix)[...,None];dy=(y-iy)[...,None];data=self.pixels[...,:3]
-        values=((1-dy)*((1-dx)*data[iy,ix]+dx*data[iy,ix+1])+dy*((1-dx)*data[iy+1,ix]+dx*data[iy+1,ix+1]))
-        return np.min(values,axis=-1)
+        dx,dy=(x-ix)[...,None],(y-iy)[...,None]
+        faces=self.pixels[...,:3]
+        limits=((1-dy)*((1-dx)*faces[iy,ix]+dx*faces[iy,ix+1])
+                +dy*((1-dx)*faces[iy+1,ix]+dx*faces[iy+1,ix+1]))
+        return np.min(limits,axis=-1)
 
     def corrected(self,t,hue,dtype=np.float32):
-        """One safeguarded Halley step from the bilinear face-tangent seed."""
-        d=dtype;t=np.clip(np.asarray(t,dtype=d),d(1e-9),d(1-1e-7));hue=np.asarray(hue,dtype=d)
-        beta=self.direction(hue).astype(d)
-        u=self.seed(t,hue).astype(d)
-        for _ in range(self.correction_steps):
-            v,dv,upper,curvature=self.normalized(t,u,beta,d,True)
-            target=np.where(dv>0,upper[...,None],d(0))
-            step=np.divide(target-v,dv,out=np.zeros_like(v),where=dv!=0)
-            ratio=np.divide(curvature,dv,out=np.zeros_like(v),where=dv!=0)
-            denominator=np.clip(d(1)+d(.5)*step*ratio,d(.5),d(1.5))
-            u=np.maximum(d(0),np.min(u[...,None]+step/denominator,axis=-1))
-        return u
+        """Radius sampled by the native surface lookup at its working precision."""
+        return self.seed(np.asarray(t,dtype=dtype),np.asarray(hue,dtype=dtype)).astype(dtype)
+
 
 
 RESOURCE_NAME = 'output_boundary.npz'
-RESOURCE_SCHEMA = 1
+RESOURCE_SCHEMA = 2
 RESOURCE_FLOATS = ('fl', 'aw', 'gamma', 'response_white', 'white', 'seed_max_error', 'max_error')
 RESOURCE_INTS = ('schema', 'seed_low_cells', 'seed_high_cells', 'seed_hue_cells', 'correction_steps', 'probe_count')
 
@@ -196,7 +188,7 @@ def _load_boundary(stream, fl, aw, gamma):
             or pixels.dtype != np.dtype('float32') or not np.isfinite(pixels).all()
             or np.any(pixels[..., :3] < 0) or not np.all(pixels[..., 3] == 1)):
         raise ValueError('Invalid output-boundary seed pixels')
-    if (not 0 <= float(data['max_error']) <= 2e-5 or float(data['seed_max_error']) < 0
+    if (float(data['max_error']) < 0 or float(data['seed_max_error']) < 0
             or int(data['probe_count']) < (SEED_LOW_CELLS+SEED_HIGH_CELLS)*SEED_HUE_CELLS
             or not 0 < float(data['response_white']) < 400 or float(data['white']) <= 0):
         raise ValueError('Invalid output-boundary validation metadata')

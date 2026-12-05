@@ -83,6 +83,9 @@ and two texels for Unified Chroma controls. Field layout schema 11 packs the
 four Scale anchor rings into the Web atlas padding. The Adaptance field stores
 two opponent targets in 65,536 cells in an 8193×8 RGBA32F image
 (1,048,704 bytes per bank).
+The Compositor selects each role's active image bank before sampling. Discrete
+parameter texels use nearest sampling. Continuous fields use one native bilinear
+read at the selected record's row center.
 The boundary texture and viewing constants remain shared across working spaces.
 Publication packs a complete inactive bank before changing the marked selector.
 A failed transaction restores the previous selector and metadata; any failure to
@@ -91,6 +94,25 @@ checks both bank bindings, reader markers, selector agreement, and kernel schema
 before accepting restored data. If the active bank fails its content receipt,
 recovery first revokes the Grade output and proceeds to rewrite both banks only
 after the fail-closed receipt succeeds.
+
+Adaptance evaluates a direct rational approximation to its monotone quintic
+inverse. A positive divided difference reconstructs travel without subtracting
+nearly equal opponent coordinates. The development fitter records closed-domain
+residual bounds and float32 diagnostics. Its native quality report compares the
+candidate with the previous 24-round solver in otherwise identical Grade graphs
+through the pinned ACES 2 HDR1000 Rec.2020/PQ display. Admission allows at most
+one fractional 10-bit code of signed worsening and requires finite output,
+alpha preservation, and unchanged validity and saturation semantics. Independent
+scene-linear RGB, local Adaptance error, and reconstructed AP1 containment are
+reported as diagnostics. Live GPU Auto also requires a binary16 precision
+witness; reconstructed containment has no numeric acceptance threshold.
+
+```sh
+buck2 build --remote-only //products/perceptual-grade-next-blender/tools/adaptance_fit:coefficients
+buck2 build --remote-only //products/perceptual-grade-next-blender/tools/adaptance_quality:cpu_full
+buck2 build --remote-only //products/perceptual-grade-next-blender/tools/adaptance_quality:software_gpu_full
+buck2 build --remote-only //products/perceptual-grade-next-blender/tools/adaptance_quality:live_auto_full
+```
 
 Compositor Grade graphs retain the Scene's GPU Auto or Full precision selection.
 Stage 3B carries `J_A` explicitly and reconstructs signed energy divided by 4096
@@ -291,7 +313,7 @@ stops.
 The installed motion-blur test compares animated Grade with a static copy made
 from the same fractional output time. It checks both Shader and Compositor Grade
 while confirming that scene motion still produces visible blur. It runs on each
-available EEVEE or Cycles engine. Stable Blender 5.3.0 and LTS Blender 5.2.4
+available EEVEE or Cycles engine. Stable Blender 5.3.0 and LTS Blender 5.2.5
 installed targets currently expose EEVEE only; Cycles coverage remains
 outstanding:
 
@@ -325,6 +347,89 @@ publication; they do not measure when changed pixels reach the display.
 ```sh
 buck2 test --remote-only //products/perceptual-grade-next-blender/tests:gesture_reload_gui
 ```
+
+For a per-setting comparison of the installed Shader and Compositor Grade trees,
+build the benchmark from the repository root. Each run ID requests fresh samples.
+
+```sh
+buck2 build --remote-only //products/perceptual-grade-next-blender/tools/reports:grade_tree_benchmark \
+  -c "grade_tree_benchmark.run_id=$(date -u +%s%N)" --out /tmp/pg-grade-tree
+```
+
+Open `/tmp/pg-grade-tree/report.md` for node counts by stage and auxiliary
+function, helper image sizes, per-setting writes, and edit-to-publication costs
+with scheduler waits excluded. The [benchmark guide](docs/performance/grade-tree.md)
+describes the workload and how to update the baseline.
+
+Measure full-image evaluation of the installed Grade and a matching passthrough
+on five float32 Linear Rec.2020 image sizes, from 1024×1024 to 4096×4096.
+
+```sh
+buck2 build --remote-only //products/perceptual-grade-next-blender/tools/reports:full_image_grade_timing \
+  -c "full_image_grade_timing.run_id=$(date -u +%s%N)" --out /tmp/pg-full-image
+```
+
+Open `report.md` for first and warm timings for Eevee Shading and the live
+Compositor on CPU full, GPU full, and GPU half. `report.json` includes the
+individual trials, output verification, and the execution worker's Blender,
+CPU, and llvmpipe configuration. Each case has one first evaluation and three
+warm evaluations with fresh input pixels. Timings cover the Eevee render call
+or the live Compositor request through completion. The report also includes
+the Compositor callback interval. Image setup, Grade preparation, and output
+verification occur outside those timings. Set `full_image_grade_timing.profile=smoke`
+with `-c` to exercise the same modes at 64×48.
+
+Measure interactive preview FPS during native Timeline playback with a static
+Per-Node Grade enabled and with the same node muted through Blender's bypass.
+
+```sh
+buck2 build --remote-only //products/perceptual-grade-next-blender/tools/reports:preview_fps_timing \
+  -c "preview_fps_timing.run_id=$(date -u +%s%N)" --out /tmp/pg-preview-fps
+```
+
+The benchmark plays numbered float32 Linear Rec.2020 EXRs at 1080p and 4K UHD
+with 30 and 60 FPS demand. Each case uses three seconds of warm-up and a
+30-second measurement. It covers Material Preview, Eevee Rendered viewport,
+and the Compositor Image Editor Viewer on CPU Full, GPU Full, and GPU Auto.
+The Linux worker uses a 1920×1080 Xvfb display and Mesa llvmpipe. The report
+includes actual preview dimensions, visibly delivered FPS, frame gaps, and
+capture limits. Playback includes Blender's sequence loading and decoding. It
+also times five complete writes of the inactive Grade helper bank using five
+distinct settings snapshots, including numerical preparation, all role payloads,
+image packing, signatures, and verification. The report derives a preparation rate
+from the p95 bank duration and marks whether it reaches at least half of every
+measured Grade playback rate. A rate shortfall remains in the report with its
+complete preview matrix for diagnosis. Kernel rebuilding, selector delivery,
+and scheduler waiting are outside that duration.
+Set `preview_fps_timing.profile=smoke` with `-c` for a short 320×180
+check of every preview mode at 30 FPS demand.
+Set `preview_fps_timing.profile=focused` to measure only 4K CPU Full and GPU
+Full Compositor Viewer playback at 30 and 60 FPS. It retains the 30-second
+windows, paired bypassed and Grade-connected cases, and full-bank timing.
+
+Compare visible white-point drag updates in Shading Material Preview with the
+archived `perceptual_grade_next-v56.zip` at the repository root.
+
+```sh
+buck2 build --remote-only //products/perceptual-grade-next-blender/tools/reports:white_drag_timing \
+  -c "white_drag_timing.run_id=$(date -u +%s%N)" \
+  -c "white_drag_timing.revision=$(sl log -r . -T '{node}')" --out /tmp/pg-white-drag
+```
+
+`report.md` and `report.json` include preview FPS from matching X11 pixels,
+timings for Grade preparation and texture publication, and matched white-point
+replays with and without the Gizmo. Both ZIPs use the same static 4K Linear
+Rec.2020 EXR and software-rendered viewport. Set `white_drag_timing.profile=smoke`
+for shorter runs of the same cases.
+
+To record a white-point drag in your project, select the live Grade in the
+Shading workspace and open the Shader Editor sidebar with **N**. In
+**Perceptual Grade → Timing Recording**, click **Start Recording**, drag the
+white point in the Linear Gizmo, then click **Stop & Save Recording**. Send the
+exported JSON for analysis. The recording includes Grade and Gizmo timings and
+the first Blender viewport draw after publication. It does not contain project
+paths, names, or pixels. If you cancel the save dialog, use **Save Recording**
+to export the same capture later.
 
 Measure Grade preparation, texture upload, and node-tree construction with:
 
@@ -435,7 +540,7 @@ root-level packages in the archive. See [ARCHITECTURE.md](ARCHITECTURE.md) for
 the ownership map and the development path for new feature work.
 
 The `node_templates` Buck target runs the canonical emitters in pinned Blender
-5.2.4 and produces `kernel/node_templates.blend`, its runtime index
+5.2.5 and produces `kernel/node_templates.blend`, its runtime index
 `kernel/node_templates.json`, and `kernel/grade_stack.glsl`. Its 12 groups are
 Shader and Compositor Grade kernels, one Stack topology per tree type, two
 private bake wrappers, and six pending/error fallbacks for the supported
@@ -475,26 +580,21 @@ buck2 run //products/perceptual-grade-next-blender:install_workspace
 
 ## Sync the Blender extension downstream
 
-Run this command from the Chromaticity checkout to sync the downstream Git worktree.
+Run the checked-in publisher from the Chromaticity checkout:
 
 ```sh
-buck2 run --remote-only //products/perceptual-grade-next-blender:publish -- --version 0.1.0
+products/perceptual-grade-next-blender/tools/sync_downstream.sh
 ```
 
-The sync command fetches the current `main` from `rei277hz/chromaticity` into a
-temporary checkout and builds `:extension[zip]` there using remote execution.
-The source manifest and the completed ZIP must both match `--version`.
+The script compares Chromaticity's latest GitHub `main` with the source SHA in
+the latest downstream sync commit. It rejects an already-synced or divergent
+source. It builds from the pinned upstream SHA, derives the package version
+from that revision, installs into a temporary downstream clone, creates a
+GPG-signed sync commit, and pushes it to downstream `main`. A newer upstream
+SHA is recorded even when the resulting extension files are identical.
 
-The destination defaults to `~/workspace/perceptual-grade`. Use `--destination`
-to select another worktree of `rei277hz/perceptual-grade`. The command stages
-the validated ZIP, then replaces every worktree entry except `.git`, including
-hidden files and untracked content. If replacement fails, it attempts to restore
-the previous contents and reports the backup path if restoration fails.
-
-After a successful sync, review the changes in the downstream worktree. Use the
-full SHA from the `Source commit:` line in the command output to write the
-single-line commit message for routine and release syncs.
-
-```text
-Sync from https://github.com/rei277hz/chromaticity/commit/<full-sha>
-```
+The script uses `gh` authentication and the GPG key configured in Sapling's
+default signing settings. It requires `buck2`, `gh` authenticated as
+`rei277hz`, Sapling, Git, GPG, and a terminal for pinentry. It does not use or
+modify a separate downstream worktree. Downstream `main` must end at a sync
+commit. A manual commit there stops the script for review.

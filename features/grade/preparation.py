@@ -22,6 +22,7 @@ from ...kernel.prepare import (
 )
 from ...kernel.settings import Settings
 from ...kernel.stage2_parameters import prepare_parameters
+from ...runtime import timing_recording
 
 
 PREPARATION_SCHEMA = 4
@@ -75,9 +76,10 @@ class GradePreparer:
             return boundary
 
     @staticmethod
-    def _tone_and_color(settings):
+    def _tone_and_color(settings, observe_web_chart=None):
         tone = prepare_tone(settings.tone, full_fields=True)
-        color = prepare_color(settings.color, tone, full_fields=True)
+        color = prepare_color(settings.color, tone, full_fields=True,
+                              observe_web_chart=observe_web_chart)
         return tone, color
 
     @staticmethod
@@ -98,11 +100,24 @@ class GradePreparer:
         signature = preparation_signature(settings)
         started = time.perf_counter()
         loop = asyncio.get_running_loop()
+        recording, request_signature = timing_recording.current_preparation()
+
+        def observe(stage, start_ns, end_ns):
+            recording.emit(stage, start_ns=start_ns, end_ns=end_ns,
+                           preparation_signature=request_signature, numerical_signature=signature)
+
+        observe_web_chart = None
+        if recording is not None:
+            def observe_web_chart(start_ns, end_ns):
+                observe("prepare_web_chart", start_ns, end_ns)
+
         components = (
             ("linear", lambda: prepare_linear(settings.linear, settings.space)),
-            ("tone", lambda: self._tone_and_color(settings)),
+            ("tone", lambda: self._tone_and_color(settings, observe_web_chart)),
             ("boundary", lambda: self._boundary(settings)),
         )
+        component_stages = {"linear": "prepare_linear", "tone": "prepare_tone_color",
+                            "boundary": "prepare_boundary"}
         with self._lock:
             if self._closed:
                 raise RuntimeError("Grade preparer is closed")
@@ -124,6 +139,9 @@ class GradePreparer:
                 raise RuntimeError("Preparation receipt has the wrong component")
             if error is not None and first_error is None:
                 first_error = error
+            if recording is not None:
+                observe(component_stages[name], round(child_started * 1e9),
+                        round(child_finished * 1e9))
             try:
                 self._trace(signature, name, child_started, child_finished)
             except Exception as error:
@@ -147,7 +165,10 @@ class GradePreparer:
                 raise result
 
         if first_error is not None:
-            self._trace(signature, "join", started, time.perf_counter())
+            finished = time.perf_counter()
+            if recording is not None:
+                observe("prepare_total", round(started * 1e9), round(finished * 1e9))
+            self._trace(signature, "join", started, finished)
             raise first_error
         if trace_error is not None:
             raise trace_error
@@ -158,13 +179,25 @@ class GradePreparer:
         # The small atlas assembly belongs to the complete snapshot's timing.
         # Shield its worker just as the parallel children: cancellation must
         # not release a scheduler slot before physical preparation retires.
-        packing = loop.run_in_executor(self._executor, prepare_parameters, prepared)
+        def assemble():
+            if recording is None:
+                return prepare_parameters(prepared)
+            assembly_started = time.perf_counter_ns()
+            try:
+                return prepare_parameters(prepared)
+            finally:
+                observe("prepare_atlas", assembly_started, time.perf_counter_ns())
+
+        packing = loop.run_in_executor(self._executor, assemble)
         try:
             parameters = await asyncio.shield(packing)
         except asyncio.CancelledError:
             await asyncio.shield(packing)
             raise
-        self._trace(signature, "join", started, time.perf_counter())
+        finished = time.perf_counter()
+        if recording is not None:
+            observe("prepare_total", round(started * 1e9), round(finished * 1e9))
+        self._trace(signature, "join", started, finished)
         return replace(prepared, parameters=parameters)
 
     def close(self):

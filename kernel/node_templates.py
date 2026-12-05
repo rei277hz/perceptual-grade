@@ -57,8 +57,7 @@ TEMPLATE_SLOT = "_pg_template_slot"
 SLOT_PARAMETER_0 = "parameter:0"
 SLOT_PARAMETER_1 = "parameter:1"
 SLOT_BOUNDARY = "boundary"
-SLOT_SCOPE_APPEARANCE = "scope_appearance"
-SLOT_SCOPE_APPEARANCE_ALPHA = "scope_appearance_alpha"
+SLOT_ADAPTANCE_INVERSE = "adaptance_inverse"
 SLOT_LUT = "lut"
 SLOT_BASIS = "basis"
 SLOT_CONFIG = "config"
@@ -80,6 +79,7 @@ BAKE_READER = "_pg_next_bake_reader"
 FALLBACK_KERNEL = "_perceptual_grade_fallback_kernel"
 FALLBACK_MODE = "_perceptual_grade_fallback_mode"
 GRADE_BOUNDARY_CONTENT = "_perceptual_grade_boundary_content_sha256"
+GRADE_ADAPTANCE_INVERSE_CONTENT = "_perceptual_grade_adaptance_inverse_content_sha256"
 
 
 class TemplateAssetError(RuntimeError):
@@ -243,10 +243,42 @@ def grade_parameter_bindings_valid(tree, active_bank, role_bundles):
         return False
 
 
-def validate_grade_template(tree, *, store=None):
-    """Validate a generated Grade's manifest topology and static boundary image."""
+def _fixed_grade_images(tree, record):
+    """Resolve the private immutable images and verify each reader's binding."""
     from .boundary import SEED_HIGH_CELLS, SEED_HUE_CELLS, SEED_LOW_CELLS
+    from .layouts import ADAPTANCE_LOOKUP_CELLS, LAYOUT_SCHEMA
 
+    fixed_images = [
+        (SLOT_BOUNDARY, GRADE_BOUNDARY_CONTENT,
+         (SEED_HUE_CELLS + 1, SEED_LOW_CELLS + SEED_HIGH_CELLS + 1)),
+    ]
+    if tree.bl_idname == "ShaderNodeTree":
+        inverse_size = ADAPTANCE_LOOKUP_CELLS + 1
+        fixed_images.append(
+            (SLOT_ADAPTANCE_INVERSE, GRADE_ADAPTANCE_INVERSE_CONTENT,
+             (inverse_size, inverse_size))
+        )
+    for slot, receipt, size in fixed_images:
+        readers = tuple(tree.nodes[name] for name in record.slots.get(slot, ()))
+        image = readers[0].image if readers else None
+        if (image is None or any(node.image != image for node in readers)
+                or image.library is not None or image.packed_file is None
+                or image.is_dirty or not image.is_float
+                or image.source not in {"FILE", "GENERATED"}
+                or image.colorspace_settings.name != "Non-Color"
+                or image.alpha_mode != "CHANNEL_PACKED"
+                or image.use_half_precision or image.channels != 4
+                or tuple(image.size) != size):
+            raise TemplateAssetError(f"Grade template has an invalid {slot} image")
+        if (slot == SLOT_ADAPTANCE_INVERSE
+                and (image.get("perceptual_grade_nodes_field_role") != slot
+                     or image.get("perceptual_grade_nodes_field_schema") != LAYOUT_SCHEMA)):
+            raise TemplateAssetError("Grade template has an invalid Adaptance inverse field marker")
+        yield receipt, image
+
+
+def validate_grade_template(tree, *, store=None):
+    """Verify the manifest topology and the pixels of both fixed Grade images."""
     try:
         if (tree is None or tree.library is not None
                 or tree.get("_perceptual_grade_stage2_complete") is not True):
@@ -254,22 +286,8 @@ def validate_grade_template(tree, *, store=None):
         store = _STORE if store is None else store
         record = store.record(TemplateVariant("grade", tree.bl_idname))
         _validate_tree(tree, record)
-        boundary_readers = tuple(tree.nodes[name]
-                                 for name in record.slots.get(SLOT_BOUNDARY, ()))
-        if not boundary_readers:
-            return False
-        image = boundary_readers[0].image
-        if (image is None or any(node.image != image for node in boundary_readers)
-                or image.library is not None or image.packed_file is None
-                or image.is_dirty or not image.is_float
-                or image.colorspace_settings.name != "Non-Color"
-                or image.alpha_mode != "CHANNEL_PACKED"
-                or image.use_half_precision or image.channels != 4
-                or tuple(image.size) != (SEED_HUE_CELLS + 1,
-                                         SEED_LOW_CELLS + SEED_HIGH_CELLS + 1)
-                or not tree.get(GRADE_BOUNDARY_CONTENT)):
-            return False
-        return _image_content_sha256(image) == tree.get(GRADE_BOUNDARY_CONTENT)
+        return all(tree.get(receipt) == _image_content_sha256(image)
+                   for receipt, image in _fixed_grade_images(tree, record))
     except (AttributeError, KeyError, ReferenceError, RuntimeError, TypeError, ValueError):
         return False
 
@@ -815,18 +833,12 @@ def instantiate_grade(prepared, tree_type, parameter_images=None, active_bank=0,
         images.extend(image for primary in banks
                       for image in parameter_bank_images(primary).values())
         borrowed.extend(borrowed_banks)
-        boundary_nodes = record.slots.get(SLOT_BOUNDARY, ())
-        source = next((tree.nodes[name].image for name in boundary_nodes
-                       if tree.nodes.get(name) is not None
-                       and getattr(tree.nodes[name], "image", None) is not None), None)
-        if source is None:
-            raise TemplateAssetError(f"Grade template has no boundary image: {variant.key}")
-        # The freshly appended boundary image is already private to this tree.
-        boundary = source
-        boundary["_perceptual_grade_image"] = True
-        tree[GRADE_BOUNDARY_CONTENT] = _image_content_sha256(boundary)
-        bindings = {SLOT_PARAMETER_0: banks[0], SLOT_PARAMETER_1: banks[1],
-                    SLOT_BOUNDARY: boundary}
+        # Static readers arrive bound to packed images in the authenticated
+        # library. All readers for a role share one image in this instance.
+        for receipt, image in _fixed_grade_images(tree, record):
+            image["_perceptual_grade_image"] = True
+            tree[receipt] = _image_content_sha256(image)
+        bindings = {}
         for bank, primary in enumerate(banks):
             for role, image in parameter_bank_images(primary).items():
                 bindings[f"{role}:{bank}"] = image

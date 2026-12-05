@@ -4,6 +4,7 @@ from collections.abc import Callable
 from dataclasses import dataclass, replace
 import math
 import threading
+from time import perf_counter_ns
 from typing import TYPE_CHECKING
 
 import bpy
@@ -11,6 +12,7 @@ import bpy
 from ...kernel.prepare import nits_to_j
 from ...kernel.settings import D65, LinearSettings
 from ...kernel.tone_ui import TONE_DEFAULTS, TONE_LEVEL_FIELDS, TONE_LIMITS, _j_to_nits
+from ...runtime import timing_recording
 from . import editor, geometry
 from .geometry import (
     HANDLE_AXES, SLIDER_RANGES, curve_point, tone_anchor_levels, tone_model, tone_peak_j,
@@ -100,6 +102,14 @@ def _is_pointer_event(event):
     kind = event.type
     return (kind in _POINTER_MOVES or kind in _POINTER_BUTTONS
             or kind.startswith(("WHEEL", "TRACKPAD", "NDOF_")))
+
+
+def _white_recording(drag):
+    recording = timing_recording.active()
+    if (recording is not None and drag.white is not None and recording.editor_key == drag.key
+            and recording.matches_node(drag.binding[0])):
+        return recording
+    return None
 
 
 class Interaction:
@@ -212,6 +222,9 @@ class Interaction:
         drag = self.drags.pop(window_key, None)
         if drag is None:
             return
+        recording = _white_recording(drag)
+        if recording is not None:
+            recording.emit("white_drag_cancel", gesture_token=drag.token)
         self._restore_hover_cursor(window_key)
         self._set_appearance_hover(window_key)
         manager = bpy.context.window_manager
@@ -389,6 +402,10 @@ class Interaction:
         with bpy.context.temp_override(window=window, area=area, region=region):
             drag = self._press_control(key, node, box, point, origin, editor.frame_key(window.scene))
         self.drags[key[0]] = drag
+        recording = _white_recording(drag)
+        if recording is not None:
+            recording.emit("white_drag_press", pointer=origin,
+                           source_xy=drag.white.linear.source_xy)
         self._set_hover_cursor(window, _control_cursor(self.editors[key].stage, drag.mode))
         if drag.mode in _APPEARANCE_CONTROLS:
             self._set_appearance_hover(key[0], area, point)
@@ -417,7 +434,15 @@ class Interaction:
         dx, dy = mouse[0] - drag.origin[0], mouse[1] - drag.origin[1]
         if drag.white is not None:
             white = drag.white
-            return white.model.move(white.linear, dx, dy, drag.rect[2])
+            recording = _white_recording(drag)
+            if recording is None:
+                return white.model.move(white.linear, dx, dy, drag.rect[2])
+            started = perf_counter_ns()
+            try:
+                return white.model.move(white.linear, dx, dy, drag.rect[2])
+            finally:
+                recording.emit("pointer_solve", start_ns=started, end_ns=perf_counter_ns(),
+                               gesture_token=drag.token)
         if drag.mode in HANDLE_AXES:
             last = drag.origin if drag.last is None else drag.last
             start = self._control_values(drag.mode, node, drag.fields)
@@ -572,6 +597,9 @@ class Interaction:
                 if drag.token is not None or distance >= 3 * drag.scale:
                     self._edit_drag(drag, node, self._drag_values(drag, node, mouse))
             if releasing and self.drags.pop(window_key, None) is drag:
+                recording = _white_recording(drag)
+                if recording is not None:
+                    recording.emit("white_drag_release", gesture_token=drag.token, pointer=mouse)
                 if drag.token is not None:
                     self.callbacks.finish(window_key, drag.token, node)
                 else:

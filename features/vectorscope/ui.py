@@ -71,7 +71,9 @@ def _matrix(value):
     return tuple(tuple(float(item) for item in row) for row in value)
 
 
-def _viewport_descriptor(window, context):
+def _viewport_target(window):
+    if window is None or window.screen is None:
+        return None
     views = tuple((area, region, index)
                   for area in window.screen.areas if area.type == "VIEW_3D"
                   for index, region in enumerate(editor.view_regions(area)))
@@ -82,6 +84,18 @@ def _viewport_descriptor(window, context):
                      if (item[0].as_pointer(), item[1].as_pointer()) == remembered), None)
     if selected is None:
         selected = max(views, key=lambda item: item[1].width * item[1].height)
+    return selected
+
+
+def recording_viewport(window):
+    selected = _viewport_target(window)
+    return None if selected is None else selected[:2]
+
+
+def _viewport_descriptor(window, context):
+    selected = _viewport_target(window)
+    if selected is None:
+        return None
     area, region, index = selected
     space = area.spaces.active
     quadviews = tuple(space.region_quadviews)

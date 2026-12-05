@@ -1,9 +1,9 @@
 {
-  "blend_sha256": "2b61fedf69f967b2755f54ebdcddd610ca617beda74b693acf46b98b8bf59c70",
+  "blend_sha256": "6b3bdc7fe42c94956a6008b64a3248106332bb7406e3300d631b7883834125f5",
   "blender_version": [
     5,
     2,
-    4
+    5
   ],
   "schema": 7,
   "shader_context": {
@@ -11,7 +11,7 @@
     "fl": 0.46646834500532247,
     "gamma": 0.94301957715884
   },
-  "shader_sha256": "f5863d9ad8ddc70405a548cb77fa38a45aa7548fe9558b97f92efafbfac2bc54",
+  "shader_sha256": "1fa3fc8d0a93c4b2cfe20ea2d0e420a68ef2642a2977f29ff07ef08bfa0eb687",
   "variants": {
     "fallback:error:CompositorNodeTree:0": {
       "kind": "fallback",
@@ -93,10 +93,10 @@
     },
     "grade:CompositorNodeTree": {
       "kind": "grade",
-      "link_count": 4510,
+      "link_count": 1707,
       "mode": null,
       "name": "PG Template Grade Compositor",
-      "node_count": 2509,
+      "node_count": 1045,
       "size": null,
       "slots": {
         "adaptance:0": [
@@ -114,12 +114,6 @@
         "parameter:1": [
           "Image.001"
         ],
-        "scope_appearance": [
-          "Combine Color.046"
-        ],
-        "scope_appearance_alpha": [
-          "Math.1831"
-        ],
         "web:0": [
           "Image.002"
         ],
@@ -134,31 +128,45 @@
         ]
       },
       "space": null,
-      "structure_sha256": "af7c9da2a7c6dbc595e13e259e8e7879159c65bc91e7d5bc9bdbec1043c28a30",
+      "structure_sha256": "ccdb04679b432a1d1f0e7076593e825a90e83cd45b581b20b605d83d9978f412",
       "tree_type": "CompositorNodeTree",
       "vector": null
     },
     "grade:ShaderNodeTree": {
       "kind": "grade",
-      "link_count": 3028,
+      "link_count": 1706,
       "mode": null,
       "name": "PG Template Grade Shader",
-      "node_count": 1704,
+      "node_count": 1008,
       "size": null,
       "slots": {
         "adaptance:0": [
-          "Image Texture.056",
-          "Image Texture.058"
+          "Image Texture.036",
+          "Image Texture.038",
+          "Image Texture.050",
+          "Image Texture.052",
+          "Image Texture.054",
+          "Image Texture.056"
         ],
         "adaptance:1": [
-          "Image Texture.057",
-          "Image Texture.059"
+          "Image Texture.037",
+          "Image Texture.039",
+          "Image Texture.051",
+          "Image Texture.053",
+          "Image Texture.055",
+          "Image Texture.057"
+        ],
+        "adaptance_inverse": [
+          "Image Texture.040",
+          "Image Texture.041",
+          "Image Texture.042",
+          "Image Texture.043"
         ],
         "boundary": [
-          "Image Texture.086",
-          "Image Texture.087",
-          "Image Texture.088",
-          "Image Texture.089"
+          "Image Texture.058",
+          "Image Texture.059",
+          "Image Texture.060",
+          "Image Texture.061"
         ],
         "parameter:0": [
           "Image Texture",
@@ -171,12 +179,12 @@
           "Image Texture.014",
           "Image Texture.016",
           "Image Texture.018",
-          "Image Texture.036",
-          "Image Texture.054",
-          "Image Texture.060",
-          "Image Texture.090",
-          "Image Texture.092",
-          "Image Texture.094"
+          "Image Texture.024",
+          "Image Texture.034",
+          "Image Texture.044",
+          "Image Texture.062",
+          "Image Texture.064",
+          "Image Texture.066"
         ],
         "parameter:1": [
           "Image Texture.001",
@@ -189,86 +197,40 @@
           "Image Texture.015",
           "Image Texture.017",
           "Image Texture.019",
-          "Image Texture.037",
-          "Image Texture.055",
-          "Image Texture.061",
-          "Image Texture.091",
-          "Image Texture.093",
-          "Image Texture.095"
-        ],
-        "scope_appearance": [
-          "Combine Color"
-        ],
-        "scope_appearance_alpha": [
-          "Math.1197"
+          "Image Texture.025",
+          "Image Texture.035",
+          "Image Texture.045",
+          "Image Texture.063",
+          "Image Texture.065",
+          "Image Texture.067"
         ],
         "web:0": [
           "Image Texture.020",
           "Image Texture.022",
-          "Image Texture.024",
-          "Image Texture.026",
-          "Image Texture.028",
           "Image Texture.030",
           "Image Texture.032",
-          "Image Texture.034",
-          "Image Texture.042",
-          "Image Texture.044",
           "Image Texture.046",
-          "Image Texture.048",
-          "Image Texture.050",
-          "Image Texture.052",
-          "Image Texture.062",
-          "Image Texture.064",
-          "Image Texture.066",
-          "Image Texture.068",
-          "Image Texture.070",
-          "Image Texture.072",
-          "Image Texture.074",
-          "Image Texture.076",
-          "Image Texture.078",
-          "Image Texture.080",
-          "Image Texture.082",
-          "Image Texture.084"
+          "Image Texture.048"
         ],
         "web:1": [
           "Image Texture.021",
           "Image Texture.023",
-          "Image Texture.025",
-          "Image Texture.027",
-          "Image Texture.029",
           "Image Texture.031",
           "Image Texture.033",
-          "Image Texture.035",
-          "Image Texture.043",
-          "Image Texture.045",
           "Image Texture.047",
-          "Image Texture.049",
-          "Image Texture.051",
-          "Image Texture.053",
-          "Image Texture.063",
-          "Image Texture.065",
-          "Image Texture.067",
-          "Image Texture.069",
-          "Image Texture.071",
-          "Image Texture.073",
-          "Image Texture.075",
-          "Image Texture.077",
-          "Image Texture.079",
-          "Image Texture.081",
-          "Image Texture.083",
-          "Image Texture.085"
+          "Image Texture.049"
         ],
         "web_toe:0": [
-          "Image Texture.038",
-          "Image Texture.040"
+          "Image Texture.026",
+          "Image Texture.028"
         ],
         "web_toe:1": [
-          "Image Texture.039",
-          "Image Texture.041"
+          "Image Texture.027",
+          "Image Texture.029"
         ]
       },
       "space": null,
-      "structure_sha256": "d963307bdc0a61d92a12651db41f95fbbfc9af4e347f63761fe7f8e52f58e8f9",
+      "structure_sha256": "3b3fa8cc07bc5ee02beb03fc651dba8f1123c11bf2dfde28b3fa82c8ad0694e6",
       "tree_type": "ShaderNodeTree",
       "vector": null
     },

@@ -1,6 +1,7 @@
 """Host-adapted publication of complete Grade parameter-image banks."""
 
 from dataclasses import dataclass, field
+from time import perf_counter_ns
 from typing import Any, Callable
 
 from ...kernel import Settings
@@ -17,6 +18,7 @@ from ...kernel.stage2_parameters import (
     set_parameter_bundle_signature,
 )
 from ...runtime.image_publication import write_metadata
+from ...runtime import timing_recording
 from .bank_publication import run_bank_publication
 from .policy import node as node_policy
 from .resources import OWNER as PARAMETER_OWNER
@@ -102,13 +104,33 @@ def publish_grade_parameters(operations, source, authorized_records, prepared, *
     )
     values = operations.snapshot_values(settings)
     preparation_signature = operations.preparation_signature(values, prepared.space)
+    recording = timing_recording.active()
+    if recording is not None and not recording.matches_source(source):
+        recording = None
+    transaction_started = perf_counter_ns() if recording is not None else None
     old_active = resource.active_bank if resource.active_bank in (0, 1) else 0
     old_generation = resource.generation if resource.generation is not None else 0
     generation = resources.next_generation(resource)
-    active_valid = (
-        resource.banks is None
-        or operations.parameter_image_content_matches(resource.banks[old_active])
-    )
+
+    def verify_readback(role, size, start_ns, end_ns):
+        recording.emit("verify_image", start_ns=start_ns, end_ns=end_ns, role=role,
+                       bytes=size, preparation_signature=preparation_signature,
+                       generation=generation)
+
+    def timed(stage, operation, *args, role=None, size=None):
+        if recording is None:
+            return operation(*args)
+        started = perf_counter_ns()
+        try:
+            return operation(*args)
+        finally:
+            recording.emit(stage, start_ns=started, end_ns=perf_counter_ns(), role=role, bytes=size,
+                           preparation_signature=preparation_signature, generation=generation)
+
+    verification = {} if recording is None else {"on_readback": verify_readback}
+    active_valid = (resource.banks is None or operations.parameter_image_content_matches(
+        resource.banks[old_active], **verification,
+    ))
     if playback_session is not None and not active_valid and any(
             operations.signature(record["node"].id_data.bl_idname, values, prepared.space)
             != record["state"].desired_signature
@@ -145,19 +167,21 @@ def publish_grade_parameters(operations, source, authorized_records, prepared, *
         if (not force
                 and operations.parameter_role_receipt_matches(
                     image, role, content_signature)
-                and parameter_image_matches(image, content_signature, bundle=False)):
+                and parameter_image_matches(image, content_signature, bundle=False, **verification)):
             return True
         image[PARAMETER_IMAGE] = PARAMETER_SCHEMA
         image[PARAMETER_ROLE] = role
         image["_perceptual_grade_image"] = True
-        operations.write_grade_parameters(image, pixels)
-        operations.pack_grade_parameters(image)
+        timed("write_image", operations.write_grade_parameters, image, pixels,
+              role=role, size=pixels.nbytes)
+        timed("pack_image", operations.pack_grade_parameters, image,
+              role=role, size=pixels.nbytes)
         if image.packed_file is None or image.is_dirty:
             return False
         image[PARAMETER_CONTENT_SIGNATURE] = content_signature
         if role != "parameter" and PARAMETER_SIGNATURE in image:
             del image[PARAMETER_SIGNATURE]
-        return parameter_image_matches(image, content_signature, bundle=False)
+        return parameter_image_matches(image, content_signature, bundle=False, **verification)
 
     def pack_bank(primary, parameters, content_signatures, signature, *, force=False):
         role_images = parameter_bank_images(primary)
@@ -171,9 +195,11 @@ def publish_grade_parameters(operations, source, authorized_records, prepared, *
         return True
 
     def stage(candidate_bank, _errors, *, repair=False):
-        parameters = prepared.parameters or prepare_parameters(prepared)
+        parameters = prepared.parameters or timed("prepare_atlas", prepare_parameters, prepared)
+        pixels_by_role = parameters.roles
         content_signatures = {
-            role: parameter_content_signature(parameters.roles[role])
+            role: timed("hash_candidate", parameter_content_signature, pixels_by_role[role],
+                        role=role, size=pixels_by_role[role].nbytes)
             for role in PARAMETER_ROLES
         }
         banks = resource.banks
@@ -392,21 +418,36 @@ def publish_grade_parameters(operations, source, authorized_records, prepared, *
         resource.trees = {}
         return {"closed": True}
 
-    publication = run_bank_publication(
-        old_active,
-        {
-            "stage": stage,
-            "repair": lambda bank, errors: stage(bank, errors, repair=True),
-            "select": select,
-            "deliver": deliver,
-            "restore_selector": restore_selector,
-            "fail_closed": fail_closed,
-        },
-        admitted=admitted,
-        active_valid=active_valid,
-    )
+    actions = {
+        "stage": stage,
+        "repair": lambda bank, errors: stage(bank, errors, repair=True),
+        "select": select,
+        "deliver": deliver,
+        "restore_selector": restore_selector,
+        "fail_closed": fail_closed,
+    }
+    if recording is not None:
+        def observe(name, action):
+            return lambda bank, errors: timed(name, action, bank, errors)
+
+        actions = {name: observe(f"publication_{name}", action) for name, action in actions.items()}
+    publication = run_bank_publication(old_active, actions, admitted=admitted, active_valid=active_valid)
+    if recording is not None:
+        recording.emit("grade_publication_attempt", start_ns=transaction_started,
+                       end_ns=perf_counter_ns(), outcome=publication.outcome,
+                       preparation_signature=preparation_signature, generation=generation)
     transaction_errors = list(publication.errors)
     if publication.outcome == "committed":
+        if recording is not None:
+            for record in users:
+                state = record["state"]
+                if (recording.matches_node(record["node"].as_pointer())
+                        and state.applied_signature is not None and state.error is None):
+                    recording.publication(
+                        state.applied_signature, generation, desired_signature=state.desired_signature,
+                        preparation_signature=preparation_signature, bank=resource.active_bank,
+                        source_xy=tuple(float(value) for value in prepared.linear.settings.source_xy),
+                    )
         previous = [
             tree for node, tree in transaction.outer_before
             if tree != transaction.kernels.get(node.id_data.bl_idname)

@@ -160,11 +160,13 @@ class BakeManager:
             shutil.rmtree(root, ignore_errors=True)
 
     def _retire(self, entry):
+        # After file load an entry can still hold invalid Blender RNA. Even
+        # formatting deque.remove's missing-entry error would dereference it.
         for queue in (self.queue, self.publication_queue):
-            try:
-                queue.remove(entry)
-            except ValueError:
-                pass
+            for index, queued in enumerate(queue):
+                if queued is entry:
+                    del queue[index]
+                    break
         if self.jobs.get(entry["node_key"]) is entry:
             self.jobs.pop(entry["node_key"], None)
         self._remove_files(entry["root"])
