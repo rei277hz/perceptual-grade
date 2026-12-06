@@ -26,9 +26,14 @@ def _bounded_size(width, height):
     return max(1, round(width * scale)), max(1, round(height * scale))
 
 
-def _sources(root, group_path, node_name, *socket_names):
+def _sources(root, group_path, node_name, *socket_names, capture_output=False):
     """Copy the selected occurrence once and expose its input sources."""
     tree, parents, target = _occurrence(root, group_path, node_name)
+    if capture_output:
+        return tuple(_expose_output(tree, parents, target.outputs[name],
+                                    "NodeSocketColor" if name == "Color" else "NodeSocketFloat",
+                                    "PG Vectorscope Output ")
+                     for name in socket_names)
     return tuple(_expose_input(tree, parents, target.inputs.get(name)) for name in socket_names)
 
 
@@ -277,6 +282,8 @@ def _read_buffer(image):
 def _raw_compositor_image(route, scene):
     """Resolve the connected Image when Blender uses its raw channels."""
     import bpy
+    if route.get("capture_output"):
+        return None
     tree = compositor_root(bpy, scene, route)
     for name in tuple(route.get("group_path", ())):
         group = tree.nodes.get(str(name))
@@ -361,7 +368,8 @@ def _compositor_capture(route, scene, context):
     root = compositor_root(bpy, scene, route)
     tree = root.copy()
     path, target = route.get("group_path", ()), route["node_name"]
-    output, = _sources(tree, path, target, route.get("socket_name", "Color"))
+    output, = _sources(tree, path, target, route.get("socket_name", "Color"),
+                       capture_output=route.get("capture_output", False))
     for node in tuple(tree.nodes):
         if node.bl_idname in {"NodeGroupOutput", "CompositorNodeViewer", "CompositorNodeOutputFile"}:
             tree.nodes.remove(node)
@@ -534,7 +542,8 @@ def _shader_capture(route, scene, view_layer, context):
     color_name, mask_name = "PGVectorscopeColor_" + token, "PGVectorscopeMask_" + token
     path, target = route.get("group_path", ()), route["node_name"]
     output, alpha_output = _sources(owner.node_tree, path, target,
-                                    route.get("socket_name", "Color"), "Alpha")
+                                    route.get("socket_name", "Color"), "Alpha",
+                                    capture_output=route.get("capture_output", False))
     _aov(view_layer, owner.node_tree, color_name, output)
     alpha_name = "PGVectorscopeAlpha_" + token
     _aov(view_layer, owner.node_tree, alpha_name, alpha_output, value=True)

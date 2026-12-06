@@ -1,4 +1,4 @@
-"""Concurrent, host-free preparation of complete Linear, Tone and Color Grades."""
+"""Concurrent, host-free preparation of complete six-stage Grades."""
 
 # pg-book: technical-report/en#grade-policy.preparation-join
 
@@ -10,22 +10,14 @@ import json
 import threading
 import time
 
-from ...kernel.boundary import RESOURCE_SCHEMA, prepare_boundary
-from ...kernel.color_prepare import prepare_color
-from ...kernel.color_resolution import COLOR_RESOLUTION_SCHEMA
-from ...kernel.prepare import (
-    GAMMA,
-    PreparedGrade,
-    prepare_linear,
-    prepare_tone,
-    viewing,
-)
+from ...kernel.boundary import RESOURCE_SCHEMA
+from ...kernel.prepare import PreparedGrade, prepare
 from ...kernel.settings import Settings
 from ...kernel.stage2_parameters import prepare_parameters
 from ...runtime import timing_recording
 
 
-PREPARATION_SCHEMA = 4
+PREPARATION_SCHEMA = 5
 
 
 def preparation_signature(settings: Settings) -> str:
@@ -33,7 +25,7 @@ def preparation_signature(settings: Settings) -> str:
     if not isinstance(settings, Settings):
         raise TypeError("Grade preparation requires frozen Settings")
     encoded = json.dumps(
-        (PREPARATION_SCHEMA, COLOR_RESOLUTION_SCHEMA, RESOURCE_SCHEMA, asdict(settings)),
+        (PREPARATION_SCHEMA, RESOURCE_SCHEMA, asdict(settings)),
         sort_keys=True,
         separators=(",", ":"),
         allow_nan=False,
@@ -42,45 +34,24 @@ def preparation_signature(settings: Settings) -> str:
 
 
 class GradePreparer:
-    """Own a bounded pool and immutable boundary cache for one lifecycle.
+    """Own a bounded worker pool for one lifecycle.
 
     ``prepare`` is awaited on its caller's loop; the owner retains no loop.
     ``on_timing(signature, component, started, finished)`` runs on that loop,
     after worker retirement. Its times use ``time.perf_counter``. ``join``
-    covers the whole preparation, including neutral Color parameter assembly.
+    covers Grade preparation and its packed parameter image.
     Close only after callers have drained their aggregate preparations.
     """
 
     def __init__(self, workers=3, on_timing=None):
-        if workers < 3:
-            raise ValueError("Grade preparation needs at least three workers")
+        if workers < 1:
+            raise ValueError("Grade preparation needs at least one worker")
         self._executor = ThreadPoolExecutor(
             max_workers=workers, thread_name_prefix="grade-preparation"
         )
         self._lock = threading.RLock()
-        self._cache_lock = threading.Lock()
         self._closed = False
-        self._boundary_cache = {}
         self.on_timing = on_timing
-
-    def _boundary(self, settings):
-        if settings.tone.reference_nits != 203.0:
-            raise ValueError("Grade preparation requires a 203-nit viewing reference")
-        fl, aw = viewing(settings.tone.reference_nits)
-        key = (RESOURCE_SCHEMA, fl, aw, GAMMA)
-        with self._cache_lock:
-            boundary = self._boundary_cache.get(key)
-            if boundary is None:
-                boundary = prepare_boundary(fl, aw, GAMMA)
-                self._boundary_cache[key] = boundary
-            return boundary
-
-    @staticmethod
-    def _tone_and_color(settings, observe_web_chart=None):
-        tone = prepare_tone(settings.tone, full_fields=True)
-        color = prepare_color(settings.color, tone, full_fields=True,
-                              observe_web_chart=observe_web_chart)
-        return tone, color
 
     @staticmethod
     def _run(component, prepare):
@@ -106,18 +77,10 @@ class GradePreparer:
             recording.emit(stage, start_ns=start_ns, end_ns=end_ns,
                            preparation_signature=request_signature, numerical_signature=signature)
 
-        observe_web_chart = None
-        if recording is not None:
-            def observe_web_chart(start_ns, end_ns):
-                observe("prepare_web_chart", start_ns, end_ns)
-
         components = (
-            ("linear", lambda: prepare_linear(settings.linear, settings.space)),
-            ("tone", lambda: self._tone_and_color(settings, observe_web_chart)),
-            ("boundary", lambda: self._boundary(settings)),
+            ("grade", lambda: prepare(settings, full_fields=True)),
         )
-        component_stages = {"linear": "prepare_linear", "tone": "prepare_tone_color",
-                            "boundary": "prepare_boundary"}
+        component_stages = {"grade": "prepare_grade"}
         with self._lock:
             if self._closed:
                 raise RuntimeError("Grade preparer is closed")
@@ -172,10 +135,7 @@ class GradePreparer:
             raise first_error
         if trace_error is not None:
             raise trace_error
-        linear, (tone, color), boundary = results
-        if (boundary.fl, boundary.aw, boundary.gamma) != (tone.fl, tone.aw, tone.gamma):
-            raise ValueError("Boundary geometry belongs to a different appearance context")
-        prepared = PreparedGrade(linear, tone, settings.space, color, boundary, True)
+        prepared = results[0]
         # The small atlas assembly belongs to the complete snapshot's timing.
         # Shield its worker just as the parallel children: cancellation must
         # not release a scheduler slot before physical preparation retires.
@@ -205,5 +165,3 @@ class GradePreparer:
         with self._lock:
             self._closed = True
         self._executor.shutdown(wait=True)
-        with self._cache_lock:
-            self._boundary_cache.clear()

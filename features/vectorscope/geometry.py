@@ -8,10 +8,10 @@ from functools import lru_cache
 import math
 
 from ...kernel.prepare import prepare_tone
-from ...kernel.settings import TONE_CHROMA_LIMITS
+from ...kernel.settings import APPEARANCE_LIMITS
 from . import appearance_scope
-from .analysis import CHROMA_LIMIT, color_bar_targets
 from .tone_scope import peak_j as tone_peak_j
+from .analysis import CHROMA_LIMIT, color_bar_targets
 
 
 _TARGETS = {label: (cb, cr) for label, cb, cr in color_bar_targets()}
@@ -28,11 +28,12 @@ MAX_TONE_SIZE = (1200., 900.)
 _RESIZE_GRIP = 8.
 CROSSOVER_HANDLE_RADIUS = 4.
 _CROSSOVER_HIT_RADIUS = CROSSOVER_HANDLE_RADIUS + 1.
-_CROSSOVER_MIN, _CROSSOVER_MAX = TONE_CHROMA_LIMITS["saturation_crossover"]
-_TONE_CROSSOVER_MIN, _TONE_CROSSOVER_MAX = TONE_CHROMA_LIMITS["tone_crossover"]
-APPEARANCE_GAIN_FIELDS = frozenset((
-    "muted_gain", "vivid_gain", "shadow_chroma", "highlight_chroma",
-))
+_SATURATION_PIVOT_MIN, _SATURATION_PIVOT_MAX = APPEARANCE_LIMITS["saturation_pivot"]
+_TONE_CROSSOVER_MIN, _TONE_CROSSOVER_MAX = APPEARANCE_LIMITS["tone_crossover"]
+_TONE_CROSSOVER_WIDTH_MIN, _TONE_CROSSOVER_WIDTH_MAX = APPEARANCE_LIMITS["tone_crossover_width"]
+TONE_CROSSOVER_WIDTH_RANGE = (_TONE_CROSSOVER_WIDTH_MIN, _TONE_CROSSOVER_WIDTH_MAX)
+CHROMA_GAIN_FIELDS = frozenset(("chroma_gain", "chroma_contrast"))
+APPEARANCE_GAIN_FIELDS = CHROMA_GAIN_FIELDS | frozenset(("shadow_chroma", "highlight_chroma"))
 _APPEARANCE_EDGE_FRACTION = .12
 _LINEAR_HANDLE_HIT_RADIUS = 7.
 _BALANCE_RAIL_WIDTH = 12.
@@ -73,64 +74,54 @@ def curve_point(rect, source, target, peak_j):
             y + min(1., max(0., target / peak_j)) * height)
 
 
-def saturation_crossover_point(rect, value):
-    """Return the handle position for the stored crossover coordinate."""
+def saturation_pivot_point(rect, value):
+    """Return the handle position for the stored saturation pivot."""
     x, y, width, _height = rect
     return (x + value * width, y)
 
 
-def _scale_saturation_position(value, gain):
-    """Scale raw saturation in the plot's compressed coordinate."""
-    gained = value * gain
-    return gained / math.hypot(math.sqrt((1. - value) * (1. + value)), gained)
+def _gained_saturation_position(position, gain):
+    """Scale raw C/|J| and project it back into the compressed picker axis."""
+    if gain == 1.:
+        return position
+    scaled = gain * position
+    return scaled / math.hypot(math.sqrt((1. - position) * (1. + position)), scaled)
 
 
-def _saturation_crossover_gain(tone):
-    # The Stage 2 radial map uses the geometric mean of the gains at crossover.
-    return math.exp2((tone.muted_gain + tone.vivid_gain) * .5)
-
-
-def saturation_crossover_guide_x(rect, tone):
-    """Return the distribution x-coordinate of the post-gain crossover."""
+def saturation_pivot_guide_x(rect, appearance):
+    """Return the post-Chroma-Gain position of the contrast pivot."""
     x, _y, width, _height = rect
-    position = _scale_saturation_position(
-        tone.saturation_crossover, _saturation_crossover_gain(tone),
-    )
-    return x + width * position
+    return x + width * _gained_saturation_position(appearance.saturation_pivot,
+                                                   appearance.chroma_gain)
 
 
-def saturation_crossover_hit(rect, tone, point, scale):
-    """Return the saturation crossover part under the pointer, if any."""
-    handle = saturation_crossover_point(rect, tone.saturation_crossover)
+def saturation_pivot_hit(rect, appearance, point, scale):
+    """Return the saturation pivot part under the pointer, if any."""
+    handle = saturation_pivot_point(rect, appearance.saturation_pivot)
     band = _CROSSOVER_HIT_RADIUS * scale
     if math.dist(point, handle) <= band:
         return "handle"
     if (contains(rect, point)
-            and abs(point[0] - saturation_crossover_guide_x(rect, tone)) <= band):
+            and abs(point[0] - saturation_pivot_guide_x(rect, appearance)) <= band):
         return "segment"
     return None
 
 
-def drag_saturation_crossover(rect, value, dx):
-    """Move the marker in plot space and return its compressed coordinate."""
+def drag_saturation_pivot(rect, value, dx):
+    """Move the marker in plot space and return its normalized pivot."""
     position = value + dx / rect[2]
-    return min(_CROSSOVER_MAX, max(_CROSSOVER_MIN, position))
+    return min(_SATURATION_PIVOT_MAX, max(_SATURATION_PIVOT_MIN, position))
 
 
-def drag_saturation_crossover_guide(rect, tone, value, dx):
-    """Move the post-gain guide with the pointer and invert its coordinate."""
+def drag_saturation_pivot_guide(rect, appearance, value, dx):
+    """Invert the displayed pivot after moving its dashed guide in screen space."""
     if dx == 0.:
         return value
-    gain = _saturation_crossover_gain(tone)
-    if gain == 1.:
-        return drag_saturation_crossover(rect, value, dx)
-    position = _scale_saturation_position(value, gain) + dx / rect[2]
-    if position <= _scale_saturation_position(_CROSSOVER_MIN, gain):
-        return _CROSSOVER_MIN
-    if position >= _scale_saturation_position(_CROSSOVER_MAX, gain):
-        return _CROSSOVER_MAX
-    value = _scale_saturation_position(position, 1. / gain)
-    return min(_CROSSOVER_MAX, max(_CROSSOVER_MIN, value))
+    gain = appearance.chroma_gain
+    position = _gained_saturation_position(value, gain) + dx / rect[2]
+    position = min(1., max(0., position))
+    authored = _gained_saturation_position(position, 1. / gain)
+    return min(_SATURATION_PIVOT_MAX, max(_SATURATION_PIVOT_MIN, authored))
 
 
 def tone_crossover_point(rect, peak_j, value):
@@ -141,49 +132,91 @@ def tone_crossover_point(rect, peak_j, value):
     return (x, y + float(position) * height), value > peak_j
 
 
-def appearance_crossover_at(rect, tone, point, scale):
+def tone_crossover_width_track(rect, scale):
+    x, y, width, _height = rect
+    margin = 7. * scale
+    return (x + margin, y - 11. * scale,
+            max(0., width - 2. * margin), 8. * scale)
+
+
+def _tone_crossover_width_position(value):
+    if value <= 1.:
+        return .5 * math.log(value / _TONE_CROSSOVER_WIDTH_MIN) / math.log(
+            1. / _TONE_CROSSOVER_WIDTH_MIN,
+        )
+    return .5 + .5 * math.log(value) / math.log(_TONE_CROSSOVER_WIDTH_MAX)
+
+
+def _tone_crossover_width_value(position):
+    position = min(1., max(0., position))
+    if position <= .5:
+        fraction = position * 2.
+        return _TONE_CROSSOVER_WIDTH_MIN * math.exp(
+            fraction * math.log(1. / _TONE_CROSSOVER_WIDTH_MIN),
+        )
+    fraction = (position - .5) * 2.
+    return math.exp(fraction * math.log(_TONE_CROSSOVER_WIDTH_MAX))
+
+
+def tone_crossover_width_point(rect, value, scale):
+    x, y, width, height = tone_crossover_width_track(rect, scale)
+    amount = _tone_crossover_width_position(value)
+    return x + amount * width, y + height * .5
+
+
+def drag_tone_crossover_width(rect, value, dx, scale):
+    width = tone_crossover_width_track(rect, scale)[2]
+    if width <= 0. or dx == 0.:
+        return value
+    start = _tone_crossover_width_position(value)
+    return _tone_crossover_width_value(start + dx / width)
+
+
+def appearance_crossover_at(rect, appearance, peak_j, point, scale):
     """Resolve the existing Tone and Saturation guide hit zones."""
     x, y, width, height = rect
     band = _CROSSOVER_HIT_RADIUS * scale
     if not contains((x - band, y - band, width + 2 * band, height + 2 * band), point):
         return None
     marker, _pinned = tone_crossover_point(
-        rect, tone_peak_j(tone), tone.tone_crossover,
+        rect, peak_j, appearance.tone_crossover,
     )
     if math.dist(point, marker) <= band:
         return "tone_crossover"
-    if saturation_crossover_hit(rect, tone, point, scale) is not None:
-        return "saturation_crossover"
+    if saturation_pivot_hit(rect, appearance, point, scale) is not None:
+        return "saturation_pivot"
     if not contains(rect, point):
         return None
     if abs(point[1] - marker[1]) <= band:
         return "tone_crossover"
 
 
-def appearance_control_at(rect, tone, point, scale):
+def appearance_control_at(rect, appearance, peak_j, point, scale):
     """Resolve crossover guides before the tonal strips and saturation halves."""
-    crossover = appearance_crossover_at(rect, tone, point, scale)
+    if contains(tone_crossover_width_track(rect, scale), point):
+        return "tone_crossover_width"
+    crossover = appearance_crossover_at(rect, appearance, peak_j, point, scale)
     if crossover is not None:
         return crossover
     x, y, width, _height = rect
     if not contains(rect, point):
         return None
     tone_y = tone_crossover_point(
-        rect, tone_peak_j(tone), tone.tone_crossover,
+        rect, peak_j, appearance.tone_crossover,
     )[0][1]
     for field, strip in appearance_gain_strips(rect, tone_y, scale).items():
         if contains(strip, point):
             return field
-    saturation_x = saturation_crossover_guide_x(rect, tone)
-    return "muted_gain" if point[0] < saturation_x else "vivid_gain"
+    saturation_x = saturation_pivot_guide_x(rect, appearance)
+    return "chroma_gain" if point[0] < saturation_x else "chroma_contrast"
 
 
 def appearance_gain_regions(rect, saturation_x, tone_y):
     """Return the four highlight rectangles bounded by the visible guides."""
     x, y, width, height = rect
     return {
-        "muted_gain": (x, y, saturation_x - x, height),
-        "vivid_gain": (saturation_x, y, x + width - saturation_x, height),
+        "chroma_gain": (x, y, saturation_x - x, height),
+        "chroma_contrast": (saturation_x, y, x + width - saturation_x, height),
         "shadow_chroma": (x, y, width, tone_y - y),
         "highlight_chroma": (x, tone_y, width, y + height - tone_y),
     }
@@ -204,9 +237,20 @@ def appearance_gain_strips(rect, tone_y, scale):
     return strips
 
 
-def drag_appearance_gain(rect, field, value, dx):
-    """Map a full-plot horizontal drag to the gain's full stop range."""
-    low, high = TONE_CHROMA_LIMITS[field]
+def drag_appearance_gain(rect, field, value, dx, appearance=None):
+    """Map a horizontal drag to its chroma or tonal appearance control."""
+    low, high = APPEARANCE_LIMITS[field]
+    if field in CHROMA_GAIN_FIELDS:
+        _x, _y, width, _height = rect
+        pivot = .5
+        if appearance is not None:
+            # Keep the drag's sensitivity fixed to the region width at press.
+            gain = value if field == "chroma_gain" else appearance.chroma_gain
+            pivot = _gained_saturation_position(appearance.saturation_pivot, gain)
+        width = max(1., width * (pivot if field == "chroma_gain" else 1. - pivot))
+        position = math.log(value / low) / math.log(high / low)
+        position = min(1., max(0., position + dx / width))
+        return low * math.exp(position * math.log(high / low))
     return min(high, max(low, value + dx / rect[2] * (high - low)))
 
 

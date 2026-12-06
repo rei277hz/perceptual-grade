@@ -1,11 +1,6 @@
-"""Load the Buck-generated Stack helper shader from the product resource."""
+"""Load the verified Stack GPU shader generated from the native Grade graph."""
 
-from .kernel.node_templates import shader_source
-
-
-def grade_source(boundary=None):
-    """Return the verified generated full Grade GLSL source."""
-    return shader_source(boundary)
+from .kernel.node_templates import shader_source as grade_source
 
 
 __all__ = ("grade_source",)

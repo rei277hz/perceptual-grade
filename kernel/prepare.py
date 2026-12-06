@@ -5,10 +5,13 @@ import math
 import numpy as np
 
 from ..color_core import linear as color_linear
-from ..color_core.modcam16 import HK
-from .settings import D65, LOW_Y, SATURATION_AXIS_SCALE, SPACES, TONE_CHROMA_LIMITS
-from .settings import LinearSettings, ToneSettings, ColorSettings, Settings
-from .color_prepare import PreparedColor, prepare_color
+from .settings import D65, LOW_Y, SATURATION_AXIS_SCALE, SPACES
+from .settings import (LinearSettings, ToneSettings, Settings,
+                       AdaptanceSettings, AppearanceSettings, OutputSettings,
+                       Warp6Settings)
+from ..color_core.modcam16 import (encode_cones, eccentricity, INVERSE,
+                                   signed_hk, signed_power, HK)
+from .warp6 import apply_state as apply_warp
 from .tables import TEXTURE_WIDTH, kernel, readonly, build_runtime_table
 from .layouts import TONE_CELLS
 
@@ -18,7 +21,6 @@ if TYPE_CHECKING:
 GAMMA = .525*(1.48+math.sqrt(.1))
 CAT16 = np.asarray(color_linear.CAT16, dtype=np.float64)
 WHITE_XYZ = np.asarray(color_linear.xyz(D65), dtype=np.float64)
-_CHROMA_BASE_RATIO = 35. / 75.
 
 
 def _finite(value, shape, description):
@@ -182,6 +184,89 @@ def _smooth_cap(value, upper):
     return upper if d <= 0 else value if d >= 1 else upper-d**3*(6+d*(-8+3*d))
 
 
+def _adaptance_targets_at(anchors, targets, height):
+    height = np.asarray(height, dtype=np.float64)
+    result = np.empty(height.shape + (2,), dtype=np.float64)
+    assigned = height < anchors[0]
+    result[assigned] = targets[0] * (height[assigned] / anchors[0])[..., None]
+    for index in range(3):
+        left, right = anchors[index:index + 2]
+        active = (~assigned) & (height < right)
+        fraction = np.divide(height - left, right - left,
+                             out=np.zeros_like(height), where=right > left)
+        result[active] = (targets[index] + (targets[index + 1] - targets[index])
+                          * fraction[active, None])
+        assigned |= active
+    result[~assigned] = targets[-1]
+    return result
+
+
+def _adaptance_displacement(ab, targets, reach):
+    """Vectorized float64 form of the DCTL constant-speed solver."""
+    length = np.linalg.norm(targets, axis=-1)
+    direction = np.divide(targets, length[..., None], out=np.zeros_like(targets),
+                          where=length[..., None] > 0.)
+    exact = np.all(ab == 0., axis=-1)
+    normalizer = np.maximum.reduce((np.max(np.abs(ab), axis=-1), length, reach))
+    normalizer = np.where(normalizer == 0., 1., normalizer)
+    normalized = ab / normalizer[..., None]
+    along = np.sum(normalized * direction, axis=-1)
+    across = normalized[..., 1] * direction[..., 0] - normalized[..., 0] * direction[..., 1]
+    step = length / normalizer
+    reach_fourth = (reach / normalizer) ** 4
+    center_travel = reach_fourth + .2 * step ** 4
+    low = np.zeros_like(length)
+    high = np.full_like(length, 2.)
+    for _ in range(40):
+        multiplier = .5 * (low + high)
+        half_step = .5 * step * multiplier
+        half_squared = half_step * half_step
+        middle = along + half_step
+        middle_squared = middle * middle
+        joint = middle_squared + across * across
+        mean = (reach_fourth + joint * joint
+                + 2. * half_squared * (middle_squared + across * across / 3.)
+                + .2 * half_squared * half_squared)
+        below = multiplier * mean < center_travel
+        low = np.where(below, multiplier, low)
+        high = np.where(below, high, multiplier)
+    shift = length * (.5 * (low + high))
+    output = ab + shift[..., None] * direction
+    output = np.where(exact[..., None], targets, output)
+    return np.where((length == 0.)[..., None], ab, output)
+
+
+def _picker_saturation(position):
+    return (SATURATION_AXIS_SCALE * position
+            / np.sqrt((1. - position) * (1. + position)))
+
+
+def _appearance_radius(chroma, height, settings):
+    pivot = height * _picker_saturation(settings.saturation_pivot)
+    crossover = 100. * settings.tone_crossover
+    offset = (height / crossover - 1.) / settings.tone_crossover_width
+    weight = np.clip(np.abs(offset), 0., 1.)
+    weight = weight * weight * (3. - 2. * weight)
+    amount = np.where(offset < 0., settings.shadow_chroma,
+                      settings.highlight_chroma) * weight
+    largest = np.maximum(chroma, pivot)
+    ratio = np.divide(np.minimum(chroma, pivot), largest,
+                      out=np.zeros_like(chroma), where=largest > 0.)
+    blend = settings.chroma_contrast * (1. - ratio) + ratio
+    contrast = np.where(chroma < pivot, 1. / blend, blend)
+    total_gain = contrast * settings.chroma_gain
+    knee = (35. / (75. * 9.)) * height
+    tone_gain = np.exp2(amount)
+    after_gain = chroma * total_gain
+    tone_gain = np.where(
+        knee == 0., tone_gain,
+        1. + (tone_gain - 1.) * np.divide(after_gain, after_gain + knee,
+                                           out=np.zeros_like(chroma),
+                                           where=(after_gain + knee) > 0.),
+    )
+    return after_gain * tone_gain
+
+
 def _radial_gain(chroma, knee, low, high, *, invert=False):
     chroma, knee = np.broadcast_arrays(chroma, knee)
     if not invert:
@@ -227,50 +312,6 @@ class PreparedTone:
     active: bool
     high: float
     table: object = None
-
-    @property
-    def chroma_active(self):
-        p = self.settings
-        return any((p.muted_gain, p.vivid_gain, p.shadow_chroma, p.highlight_chroma))
-
-    @property
-    def chroma_parameters(self):
-        p = self.settings
-        low, high = math.exp2(p.muted_gain), math.exp2(p.vivid_gain)
-        position = p.saturation_crossover
-        raw_ratio = SATURATION_AXIS_SCALE * position / math.sqrt((1. - position) * (1. + position))
-        # Packed knees multiply (35/75)*|J_A| in both native graphs and the Stack.
-        knee_multiplier = raw_ratio * math.sqrt(high / low) / _CHROMA_BASE_RATIO
-        return low, high, knee_multiplier
-
-    @property
-    def maximum_chroma_gain(self):
-        p = self.settings
-        return max(1., math.exp2(max(p.muted_gain, p.vivid_gain)
-                                 + max(0., p.shadow_chroma, p.highlight_chroma)))
-
-    @property
-    def chroma_tone(self):
-        p = self.settings
-        return p.shadow_chroma, p.highlight_chroma, 100. * p.tone_crossover
-
-    def chroma_gain(self, ja, chroma, *, invert=False):
-        """Evaluate both monotone chroma maps at the Tone output's signed J_A."""
-        lightness, chroma = np.broadcast_arrays(np.abs(np.asarray(ja, dtype=float)),
-                                              np.asarray(chroma, dtype=float))
-        base = _CHROMA_BASE_RATIO*lightness
-        shadow, highlight, crossover = self.chroma_tone
-        offset = lightness/crossover-1.
-        t = np.minimum(1., np.abs(offset))
-        amount = np.where(offset < 0., shadow, highlight)*t*t*(3.-2.*t)
-        tonal = np.exp2(amount)
-        low, high, knee_multiplier = self.chroma_parameters
-        knee = base*knee_multiplier
-        if invert:
-            gain = _radial_gain(chroma, base/9., 1., tonal, invert=True)
-            return gain*_radial_gain(chroma*gain, knee, low, high, invert=True)
-        gain = _radial_gain(chroma, knee, low, high)
-        return gain*_radial_gain(chroma*gain, base/9., 1., tonal)
 
     def remap_normalized(self, t):
         """Normalized target J at normalized source position t (always active math)."""
@@ -321,13 +362,10 @@ class PreparedTone:
         points = np.asarray(points, dtype=float)
         if points.shape[-1:] != (3,) or not np.isfinite(points).all():
             raise ValueError('Tone input must contain finite (J_A, a, b) triples')
-        if not (self.active or self.chroma_active):
+        if not self.active:
             return points.copy()
         ja, ab = points[..., 0], points[..., 1:]
         chroma = np.hypot(ab[..., 0], ab[..., 1])
-        if self.chroma_active and invert:
-            gain = self.chroma_gain(ja, chroma, invert=True)
-            chroma, ab = chroma*gain, ab*gain[..., None]
         if self.active:
             root_chroma = math.sqrt(HK)*np.sqrt(chroma)
             height = np.hypot(ja, root_chroma)
@@ -338,12 +376,10 @@ class PreparedTone:
             denominator = np.hypot(c_fraction, 2*j_fraction*ratio)+c_fraction
             gain = np.divide(2*ratio**2, denominator, out=np.ones_like(height), where=height > 0.)
             ja, chroma, ab = ja*gain, chroma*gain, ab*gain[..., None]
-        if self.chroma_active and not invert:
-            ab = ab*self.chroma_gain(ja, chroma)[..., None]
         return np.concatenate((ja[..., None], ab), axis=-1)
 
     def forward(self, points):
-        """Apply 3A to signed appearance triples before Warp."""
+        """Apply the Tone curve to signed appearance triples."""
         return self._map_appearance(points, False)
 
     def inverse_appearance(self, points):
@@ -358,10 +394,6 @@ def prepare_tone(settings=ToneSettings(), *, full_fields=False):
     fit = _finite(settings.fit, (), 'Tone fit').item()
     reference = _finite(settings.reference_nits, (), 'Viewing reference').item()
     peak = _finite(settings.peak_nits, (), 'Tone peak').item()
-    for name, bounds in TONE_CHROMA_LIMITS.items():
-        value = _finite(getattr(settings, name), (), name).item()
-        if not bounds[0] <= value <= bounds[1]:
-            raise ValueError(f'{name} must be between {bounds[0]} and {bounds[1]}')
     if reference != 203.:
         raise ValueError('This experiment supports the reference Model at D65 / 203 nits')
     if not -2. <= fit <= 2.:
@@ -396,8 +428,10 @@ class PreparedGrade:
     linear: PreparedLinear
     tone: PreparedTone
     space: str
-    color: PreparedColor
-    boundary: object = None
+    warp: Warp6Settings
+    adaptance: AdaptanceSettings
+    appearance: AppearanceSettings
+    output: OutputSettings
     full_fields: bool = False
     parameters: Optional['PreparedParameters'] = None
 
@@ -407,7 +441,11 @@ class PreparedGrade:
     @property
     def identity_grade(self):
         return (np.array_equal(self.linear.xyz_matrix, np.eye(3))
-                and not (self.tone.active or self.tone.chroma_active or self.color.active))
+                and not (self.tone.active or self.warp.active
+                         or any(any(row) for row in self.adaptance.targets)
+                         or self.appearance != AppearanceSettings()
+                         or self.output.density != 0.
+                         or self.output.saturation_compression))
 
     @property
     def to_cones(self): return self.linear.to_cones
@@ -424,34 +462,200 @@ class PreparedGrade:
     @property
     def table(self): return self.tone.table
 
+    @staticmethod
+    def _validate_rgba(rgba):
+        pixels = np.asarray(rgba, dtype=np.float64)
+        if pixels.shape[-1:] != (4,) or not np.isfinite(pixels).all():
+            raise ValueError('RGBA input must contain finite four-channel pixels')
+        return pixels
 
-def prepare(linear=LinearSettings(), tone=ToneSettings(), space='Linear Rec.709', *,
-            color=ColorSettings(), boundary=None, full_fields=False, previous=None):
-    """Prepare immutable static data; callable without importing Blender.
+    def _chart_from_response(self, response):
+        red, green, blue = np.moveaxis(response, -1, 0)
+        ca = (red - green) + (blue - green) / 11.
+        cb = ((red - blue) + (green - blue)) / 9.
+        factor = (1204. / self.aw) * eccentricity(np.arctan2(cb, ca))
+        ja = 100. * signed_power((2. * red + green + .05 * blue) / self.aw, self.gamma)
+        return np.stack((ja, ca * factor, cb * factor), axis=-1)
 
-    A caller may reuse a PreparedBoundary across grades in the same appearance
-    context. Its arrays contain geometry only; each built graph still owns its
-    own packed Blender image. Omitting it loads the packaged boundary resource.
-    """
+    def _encode(self, rgb):
+        cones = np.asarray(rgb, dtype=np.float64) @ self.linear.linear_to_cones.T
+        power = self.fl ** .42 * np.abs(cones) ** .42
+        denominator = power + 27.13
+        # The DCTL opens a response above 200 as 40000 / (400 - response).
+        # In terms of cone power the same branch is linear and has no pole.
+        magnitude = np.where(power <= 27.13, 400. * power / denominator,
+                             (40000. / 10852.) * denominator)
+        return self._chart_from_response(np.sign(cones) * magnitude)
+
+    def _responses(self, q):
+        ja, a, b = np.moveaxis(q, -1, 0)
+        achromatic = self.aw * signed_power(ja / 100., 1. / self.gamma)
+        scale = self.aw / (1204. * eccentricity(np.arctan2(b, a)))
+        return np.stack((achromatic, a * scale, b * scale), axis=-1) @ INVERSE.T
+
+    def _physical_chart(self, q):
+        response = self._responses(q)
+        magnitude = np.abs(response)
+        extended = magnitude > 200.
+        if not np.any(extended):
+            return q
+        response[extended] = np.sign(response[extended]) * (400. - 40000. / magnitude[extended])
+        closed = self._chart_from_response(response)
+        return np.where(np.any(extended, axis=-1, keepdims=True), closed, q)
+
+    def _decode(self, q):
+        response = self._responses(q)
+        if np.any(np.abs(response) >= 400.) or not np.isfinite(response).all():
+            raise ValueError('Appearance output is outside the response decoder domain')
+        cone = (np.sign(response)
+                * (27.13 * np.abs(response) / (400. - np.abs(response))) ** (1. / .42)
+                / self.tone.fl)
+        return cone @ self.linear.from_cones.T
+
+    @staticmethod
+    def _export(q, energy, settings):
+        ja = np.sign(energy) * np.sqrt(np.abs(energy))
+        chroma = np.hypot(q[..., 1], q[..., 2])
+        height = signed_hk(ja, chroma)
+
+        base = np.sqrt(66. * chroma)
+        denominator = np.hypot(ja, base) + base
+        u = np.divide(energy, denominator, out=np.zeros_like(energy), where=denominator > 0.)
+        deficit = np.where(energy < 0., energy + 2. * u * u, energy)
+        square = height * height
+        reference = np.maximum(0., energy)
+        low = np.minimum(square, reference)
+        high = np.maximum(square, reference)
+        knee = np.divide(low, 1. + np.divide(low, high, out=np.zeros_like(low), where=high > 0.))
+        repair = (height >= 0.) & (deficit < knee)
+        v = np.divide(knee, 2. * knee - deficit,
+                      out=np.ones_like(knee), where=(2. * knee - deficit) > 0.)
+        w = 1. - v
+        repaired = np.divide(knee * np.sqrt(np.maximum(v, 0.)),
+                             np.sqrt(np.sqrt(v * v + 4. * v * w + 10. * w * w)),
+                             out=np.zeros_like(knee), where=(v >= 0.))
+        missing = np.maximum(0., repaired - deficit)
+        allocation = .44 * square
+        lift = np.divide(allocation * missing, np.hypot(2. * allocation, missing),
+                         out=np.zeros_like(allocation),
+                         where=np.hypot(2. * allocation, missing) > 0.)
+        repaired_chroma = np.minimum(chroma, np.maximum(0., (square + lift - repaired) / 66.))
+        chroma_gain = np.divide(repaired_chroma, chroma, out=np.ones_like(chroma), where=chroma > 0.)
+        ab = np.where(repair[..., None], q[..., 1:] * chroma_gain[..., None], q[..., 1:])
+        energy = np.where(repair, repaired, energy)
+        ja = np.sign(energy) * np.sqrt(np.abs(energy))
+
+        if settings.density:
+            chroma = np.hypot(ab[..., 0], ab[..., 1])
+            threshold = settings.density_pivot * np.abs(ja)
+            scale = np.maximum(chroma, threshold)
+            c = np.divide(chroma, scale, out=np.zeros_like(chroma), where=scale > 0.)
+            t = np.divide(threshold, scale, out=np.zeros_like(threshold), where=scale > 0.)
+            weight = np.divide(c * c, c * c + t * t,
+                               out=np.zeros_like(c), where=(c * c + t * t) > 0.)
+            gain = np.power(10., -settings.density * weight)
+            energy = energy * gain * gain
+            ja = np.sign(energy) * np.sqrt(np.abs(energy))
+
+        if settings.saturation_compression:
+            chroma = np.hypot(ab[..., 0], ab[..., 1])
+            start = np.abs(ja) * settings.saturation_knee
+            width = np.abs(ja) * (settings.saturation_ceiling - settings.saturation_knee)
+            active = chroma > start
+            if np.any(active):
+                excess = chroma[active] - start[active]
+                span = width[active]
+                mapped = start[active] + np.divide(
+                    span * excess, span + excess,
+                    out=np.zeros_like(excess), where=(span + excess) > 0.,
+                )
+                gain = mapped / chroma[active]
+                ab = ab.copy()
+                ab[active] *= gain[..., None]
+
+        return np.concatenate((ja[..., None], ab), axis=-1), energy
+
+    def _adaptance(self, q):
+        settings = self.adaptance
+        targets = np.asarray(settings.targets, dtype=np.float64)
+        if not np.any(targets):
+            return q.copy()
+        height = np.abs(q[..., 0])
+        anchors = 100. * np.asarray(self.tone.target[1:], dtype=np.float64)
+        target = _adaptance_targets_at(anchors, targets, height)
+        reach = settings.half_saturation * height
+        ab = _adaptance_displacement(q[..., 1:], target, reach)
+        return np.concatenate((q[..., :1], ab), axis=-1)
+
+    @staticmethod
+    def _appearance_gain(q, settings):
+        q = np.asarray(q, dtype=np.float64)
+        chroma = np.hypot(q[..., 1], q[..., 2])
+        height = np.abs(q[..., 0])
+        if not np.any(chroma):
+            return q.copy()
+        mapped = _appearance_radius(chroma, height, settings)
+        gain = np.divide(mapped, chroma, out=np.ones_like(mapped), where=chroma > 0.)
+        return np.concatenate((q[..., :1], q[..., 1:] * gain[..., None]), axis=-1)
+
+    def _process(self, rgba):
+        pixels = self._validate_rgba(rgba)
+        q = apply_warp(self._encode(pixels[..., :3]), self.warp)
+        q = self.tone.forward(q)
+        q = self._adaptance(q)
+        q = self._appearance_gain(q, self.appearance)
+        q = self._physical_chart(q)
+        q, energy = self._export(q, q[..., 0] * np.abs(q[..., 0]), self.output)
+        return q, energy, pixels[..., 3]
+
+    def appearance_rgb(self, rgba):
+        q, _energy, alpha = self._process(rgba)
+        return np.concatenate((q, alpha[..., None]), axis=-1)
+
+    def appearance_from_rgb(self, rgba):
+        """Encode already-final working RGB in the appearance chart."""
+        pixels = self._validate_rgba(rgba)
+        cones = pixels[..., :3] @ self.linear.to_cones.T
+        encoded = encode_cones(cones, constants=(self.tone.fl, self.tone.aw))
+        result = np.concatenate((encoded.ja[..., None], encoded.q[..., 1:],
+                                 pixels[..., 3, None]), axis=-1)
+        return result
+
+    def analyze_rgb(self, rgba):
+        """Evaluate the final RGB and appearance state in one pipeline pass."""
+        q, energy, alpha = self._process(rgba)
+        rgb = self._decode(q)
+        appearance = np.concatenate((q, alpha[..., None]), axis=-1)
+        output = np.concatenate((rgb, alpha[..., None]), axis=-1)
+        return output, appearance
+
+    def forward_rgb(self, rgba):
+        q, energy, alpha = self._process(rgba)
+        rgb = self._decode(q)
+        return np.concatenate((rgb, alpha[..., None]), axis=-1)
+
+
+def prepare(settings: Settings = Settings(), *, full_fields=False, previous=None):
+    """Prepare one immutable complete Grade snapshot without Blender access."""
+    if not isinstance(settings, Settings):
+        raise TypeError('settings must be Settings')
     if previous is not None and not isinstance(previous, PreparedGrade):
         raise TypeError('previous must be PreparedGrade')
-    first = (previous.linear if previous is not None and previous.linear.settings == linear
-             and previous.space == space else prepare_linear(linear, space))
-    second = (previous.tone if previous is not None and previous.tone.settings == tone
-              and -2. <= tone.fit <= 2.
+    first = (previous.linear if previous is not None
+             and previous.linear.settings == settings.linear
+             and previous.space == settings.space
+             else prepare_linear(settings.linear, settings.space))
+    second = (previous.tone if previous is not None
+              and previous.tone.settings == settings.tone
               and (previous.tone.table is None or (
                   previous.tone.table.cells == TONE_CELLS
                   and previous.tone.table.pixels.shape == (
                       (TONE_CELLS+TEXTURE_WIDTH)//TEXTURE_WIDTH, TEXTURE_WIDTH, 4)))
               and (not full_fields or previous.tone.table is not None)
-              else prepare_tone(tone, full_fields=full_fields))
-    if boundary is not None:
-        from .boundary import PreparedBoundary
-        if not isinstance(boundary, PreparedBoundary) or (boundary.fl, boundary.aw, boundary.gamma) != (second.fl, second.aw, second.gamma):
-            raise ValueError('Boundary geometry belongs to a different appearance context')
-    old_color = previous.color if previous is not None else None
-    third = prepare_color(color, second, full_fields=full_fields, previous=old_color)
-    return PreparedGrade(first, second, space, third, boundary, full_fields)
+              else prepare_tone(settings.tone, full_fields=full_fields))
+    return PreparedGrade(first, second, settings.space, settings.warp,
+                         settings.adaptance, settings.appearance,
+                         settings.output, full_fields)
 
 
 def prepare_update(settings, previous):
@@ -464,5 +668,4 @@ def prepare_update(settings, previous):
         raise TypeError('settings must be Settings')
     if not isinstance(previous, PreparedGrade):
         raise TypeError('previous must be PreparedGrade')
-    return prepare(settings.linear, settings.tone, settings.space, color=settings.color,
-                   boundary=previous.boundary, full_fields=previous.full_fields, previous=previous)
+    return prepare(settings, full_fields=previous.full_fields, previous=previous)

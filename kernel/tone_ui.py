@@ -3,19 +3,19 @@
 import math
 
 from .prepare import GAMMA, nits_to_j, viewing
-from .settings import TONE_CHROMA_LIMITS, TONE_PEAKS, ToneSettings
+from .settings import TONE_PEAKS, ToneSettings
 
 
 TONE_LEVEL_FIELDS = (
     "input_shadows", "input_midtones", "input_white", "input_highlights",
 )
-TONE_CHROMA_FIELDS = tuple(TONE_CHROMA_LIMITS)
-TONE_FIELDS = (*TONE_LEVEL_FIELDS, *TONE_CHROMA_FIELDS, "fit", "peak_nits")
+TONE_FIELDS = (*TONE_LEVEL_FIELDS, "black_compression_nits", "fit", "peak_nits")
 _DEFAULTS = ToneSettings()
 TONE_DEFAULTS = dict(zip(TONE_LEVEL_FIELDS, _DEFAULTS.input_nits))
-TONE_DEFAULTS.update((name, getattr(_DEFAULTS, name)) for name in TONE_CHROMA_FIELDS)
+TONE_DEFAULTS["black_compression_nits"] = _DEFAULTS.black_compression_nits
 TONE_DEFAULTS.update(fit=_DEFAULTS.fit, peak_nits=str(int(_DEFAULTS.peak_nits)))
 TONE_LIMITS = ((.01, 50.), (.1, 250.), (10., 1000.), (100., 10000.))
+BLACK_COMPRESSION_LIMITS = (0., 10.)
 
 
 def _j_to_nits(value, reference):

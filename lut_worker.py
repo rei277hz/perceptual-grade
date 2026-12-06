@@ -87,7 +87,7 @@ class StackWorker:
             self.preparer.on_timing = None
         preparation_wall = time.perf_counter() - preparation_started
         context.checkpoint()
-        reused = self.backend._shader is not None
+        reused = bool(self.backend._shaders)
         job = self.backend.create_prepared(
             prepared_grades, space, progressive, settings=settings, directions=directions,
         )

@@ -228,12 +228,14 @@ def _gray_world(rgb, alpha, visible):
                    np.concatenate((*weights, other_weights)))
 
 
-def select(rgba, corrected, visible, bins, mass, kernel, normalization, transform):
+def select(rgba, corrected, visible, bins, mass, kernel, normalization, transform, *, sources=None):
     """Prefer the densest supported Gray-Edge cluster, then use Gray-World."""
     rgb = rgba[..., :3]
     valid = np.isfinite(rgba).all(axis=-1) & (rgba[..., 3] > 0)
     alpha = np.where(valid, np.minimum(rgba[..., 3], 1.0), 0.0)
     guide = _gray_edge(np.where(valid[..., None], rgb, 0.0), alpha, transform)
+    if sources is not None:
+        rgb = sources[..., :3]
     if guide is not None:
         target = _neutral_cluster(
             rgb[visible], alpha[visible], corrected[visible], bins, mass, kernel,

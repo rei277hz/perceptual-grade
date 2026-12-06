@@ -168,8 +168,6 @@ def _observe(key, window, area, region, node):
             stage=stage, dragging=_interaction.dragging(key),
             viewport_for=(lambda: _viewport_descriptor(window, context)
                           if node.id_data.bl_idname == "ShaderNodeTree" else None),
-            tone_for=(lambda: _interaction.callbacks.tone_settings(node)
-                      if stage == "TONE" else None),
         )
         _interaction.reconcile(key, window, node)
 
@@ -256,9 +254,11 @@ def _draw():
     callbacks = _interaction.callbacks
     linear = callbacks.linear_settings(node)
     tone = callbacks.tone_settings(node) if preferences.stage == "TONE" else None
+    appearance = (callbacks.appearance_settings(node)
+                  if preferences.stage == "TONE" else None)
     active_control = (None if tone is None else
-                      _interaction.active_appearance_control(key, box, tone))
-    display.draw(region, box, state, key, preferences.stage, linear, tone,
+                      _interaction.active_appearance_control(key, box, tone, appearance))
+    display.draw(region, box, state, key, preferences.stage, linear, tone, appearance,
                  preferences.tone_anchor, active_control)
     if (_runtime.timing is not None and state is not None
             and state.status == "current" and state.rgba is not None):
@@ -377,7 +377,7 @@ def reset(*, preserve_preferences=False):
 
 
 def register(create_runtime, *, begin, edit, finish, cancel,
-             linear_settings, tone_settings, peak_menu, timer_router,
+             linear_settings, tone_settings, appearance_settings, peak_menu, timer_router,
              scheduler=None):
     global _runtime, _interaction, _draw_handle, _shutting_down, _timer_router
     _timer_router = timer_router
@@ -387,7 +387,7 @@ def register(create_runtime, *, begin, edit, finish, cancel,
             raise ValueError("Vectorscope runtime must share the application scheduler")
         _runtime.on_display = _tag_redraw
         callbacks = GestureCallbacks(begin, edit, finish, cancel, linear_settings,
-                                     tone_settings, peak_menu)
+                                     tone_settings, appearance_settings, peak_menu)
         _interaction = Interaction(_runtime, callbacks, _editors, _close, _change_stage, _observe)
     _shutting_down = False
     if not PG_OT_toggle_vectorscope.is_registered:

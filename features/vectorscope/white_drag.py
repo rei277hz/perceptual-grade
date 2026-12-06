@@ -4,7 +4,8 @@ from dataclasses import dataclass, replace
 
 import numpy as np
 
-from ...kernel.prepare import prepare_linear, project_source_white, project_source_white_component
+from ...kernel.prepare import PreparedGrade, prepare, prepare_linear, project_source_white, project_source_white_component
+from ...kernel.settings import Settings
 from .analysis import _project, linear_to_rec709
 from .white_target import WhiteTarget
 
@@ -19,30 +20,36 @@ class WhiteDrag:
     """Steer the same alpha-weighted input cohort for the entire gesture."""
 
     _target: WhiteTarget
-    _space: str
+    _grade: PreparedGrade
     _to_rec709: np.ndarray
 
     @classmethod
-    def from_target(cls, target: WhiteTarget | None, linear_settings, space):
+    def from_target(cls, target: WhiteTarget | None, settings):
         """Freeze the cohort already selected by the matching Linear analysis."""
-        if target is None or linear_settings.matrix is not None:
+        if not isinstance(settings, Settings) or target is None or settings.linear.matrix is not None:
             return None
 
         try:
-            to_rec709 = linear_to_rec709(space)
+            to_rec709 = linear_to_rec709(settings.space)
             to_rec709.setflags(write=False)
-            drag = cls(target, space, to_rec709)
-            xy = np.asarray(project_source_white(linear_settings.source_xy))
-            return drag if drag._inverse_response(linear_settings, xy) is not None else None
+            drag = cls(target, prepare(settings), to_rec709)
+            xy = np.asarray(project_source_white(settings.linear.source_xy))
+            return drag if drag._inverse_response(xy) is not None else None
         except (ValueError, np.linalg.LinAlgError):
             return None
 
-    def _position(self, settings, xy):
-        matrix = prepare_linear(replace(settings, source_xy=xy), self._space).rgb_matrix
-        cb, cr = _project(self._target.rgb, matrix, self._to_rec709)
+    def _position(self, xy):
+        linear = prepare_linear(
+            replace(self._grade.linear.settings, source_xy=tuple(xy)), self._grade.space,
+        )
+        prepared = replace(self._grade, linear=linear)
+        rgba = np.concatenate((self._target.rgb,
+                               np.ones((len(self._target.rgb), 1))), axis=1)
+        result = prepared.forward_rgb(rgba)
+        cb, cr = _project(result[..., :3], np.eye(3), self._to_rec709)
         return self._target.weights @ np.column_stack((cb, cr))
 
-    def _inverse_response(self, settings, xy):
+    def _inverse_response(self, xy):
         jacobian = np.zeros((2, 2))
         for axis in range(2):
             low, high = xy.copy(), xy.copy()
@@ -52,7 +59,7 @@ class WhiteDrag:
             high[axis] = project_source_white_component(high, axis)
             span = high[axis] - low[axis]
             if span > 1e-12:
-                jacobian[:, axis] = (self._position(settings, high) - self._position(settings, low)) / span
+                jacobian[:, axis] = (self._position(high) - self._position(low)) / span
         if not np.isfinite(jacobian).all():
             return None
         left, singular, right = np.linalg.svd(jacobian)
@@ -61,19 +68,18 @@ class WhiteDrag:
         damping = 0.04 * singular[0]
         return right.T @ np.diag(singular / (np.square(singular) + damping * damping)) @ left.T
 
-    def move(self, linear_settings, dx, dy, side):
+    def move(self, original, dx, dy, side):
         """Return source xy for a pointer delta with positive y pointing up."""
-        original = linear_settings.source_xy
         pointer = np.asarray((dx, dy), dtype=np.float64)
         distance = np.linalg.norm(pointer)
-        if (linear_settings.matrix is not None or not np.isfinite(side) or side <= 0
+        if (not np.isfinite(side) or side <= 0
                 or not np.isfinite(distance) or distance == 0):
             return original
         pointer /= distance
         travel = distance / side * _DRAG_GAIN
         try:
             xy = np.asarray(project_source_white(original))
-            inverse = self._inverse_response(linear_settings, xy)
+            inverse = self._inverse_response(xy)
             if inverse is None:
                 return original
             step = inverse @ pointer
@@ -81,12 +87,12 @@ class WhiteDrag:
             if length < 1e-15:
                 return original
             step *= travel / length
-            before = self._position(linear_settings, xy)
+            before = self._position(xy)
             for _ in range(8):
                 trial = project_source_white(xy + step)
                 if np.linalg.norm(trial - xy) < 1e-12:
                     break
-                progress = (self._position(linear_settings, trial) - before) @ pointer
+                progress = (self._position(trial) - before) @ pointer
                 if progress > 1e-12:
                     return trial
                 step *= 0.5

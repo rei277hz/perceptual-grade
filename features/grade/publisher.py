@@ -99,7 +99,10 @@ def publish_grade_parameters(operations, source, authorized_records, prepared, *
     settings = Settings(
         linear=prepared.linear.settings,
         tone=prepared.tone.settings,
-        color=prepared.color.settings,
+        warp=prepared.warp,
+        adaptance=prepared.adaptance,
+        appearance=prepared.appearance,
+        output=prepared.output,
         space=prepared.space,
     )
     values = operations.snapshot_values(settings)

@@ -6,7 +6,7 @@ import json
 import math
 from pathlib import Path
 
-from ..kernel.color_ui import COLOR_FIELDS
+from ..kernel.grade_ui import GRADE_FIELDS
 from ..kernel.lut import STACK_COMPOSITION_SCHEMA, STACK_INVERSE_SCHEMA
 from ..kernel.tone_ui import TONE_FIELDS
 from . import effective_grade_graph
@@ -386,10 +386,10 @@ def grade_settings(node):
 def _grade_values(owner):
     linear = getattr(owner, "pg_linear", owner)
     tone = getattr(owner, "pg_tone", owner)
-    color = getattr(owner, "pg_color", owner)
+    grade = getattr(owner, "pg_settings", owner)
     return (tuple((name, _plain(getattr(linear, name))) for name in LINEAR_FIELDS),
             tuple((name, _plain(getattr(tone, name))) for name in TONE_FIELDS),
-            tuple((name, _plain(getattr(color, name))) for name in COLOR_FIELDS))
+            tuple((name, _plain(getattr(grade, name))) for name in GRADE_FIELDS))
 
 
 def _absolute_path(host, path, library=None):

@@ -218,7 +218,7 @@ def analyze(rgba, linear_matrix, space, *, size=SIZE):
     return trace_rgba(*trace_components(rgba, linear_matrix, space, size=size))
 
 
-def analyze_with_white_target(rgba, linear_matrix, space, *, size=SIZE):
+def analyze_with_white_target(rgba, linear_matrix, space, *, sources=None, size=SIZE):
     """Analyze the Linear trace and freeze a cohort from the same capture."""
     plot = _plot_samples(rgba, linear_matrix, space, size)
     bins = plot.bins()
@@ -228,7 +228,7 @@ def analyze_with_white_target(rgba, linear_matrix, space, *, size=SIZE):
     try:
         target = white_target.select(
             plot.rgba, plot.linear, plot.inside, bins, mass, _GAUSSIAN_KERNEL,
-            normalization, plot.transform,
+            normalization, plot.transform, sources=sources,
         )
     except (FloatingPointError, np.linalg.LinAlgError):
         target = None

@@ -1,14 +1,11 @@
 # Perceptual Grade for Blender
 
 Grade and Grade Stack nodes appear in the Shader and Compositor Color Add
-menus. Regular Grade nodes apply Linear, Tone, and Stage 3 Color through the
-product's `kernel` package. Each Grade Stack entry can apply or invert Linear,
-Tone, and Color in any position. Adjacent entries with opposite directions pass
-appearance values, composing different Linear transforms in CAT16 cone space
-for an Inverse → Forward pair. Only a final Forward entry applies the AP1-D65
-boundary mapping. A final Inverse entry returns recovered signed RGB.
-The Stack bakes the ordered entries into progressive 33³/65³ GPU LUTs.
-Both node types use shared static Grade datablocks.
+menus. Regular Grade nodes apply the six-stage pipeline through the product's
+`kernel` package. Processing runs in the order Linear, Warp, Tone, Adaptance,
+Appearance, and Export. Stack baking runs the six-stage GPU kernel in this order.
+Both node types use shared static Grade
+datablocks.
 The Add menus provide one Grade entry. Right-click a Grade node and choose
 **Convert to Node-Owned Grade** to give it independent settings and numeric keyframes
 in Blender's native animation editors. All variants use the same Grade controls and preparation
@@ -17,160 +14,40 @@ model. Regular Grade controls remain disabled until a Grade datablock is selecte
 The [Perceptual Grade handbook](../perceptual-grade-book/README.md) follows the
 latest mathematical reference in English and Simplified Chinese, with HTML,
 PDF, and EPUB editions. Its bilingual User Manual describes current Next
-behavior. Stage 2 supplies Tone, Black Compression, and Unified Chroma
-controls. Stage 3B applies hue and chroma Warp, selective Adaptance, and
-integrated Scale in the `(J_A, a, b)` chart. Warp hue displays the stored degree
-offset with a fixed 4° minimum gap between handles. The existing Scale sliders
-set local radial slopes from −8 to +8 stops. The real-valued chart map is
-bijective before H–K export repair and output-boundary projection.
-The Tone Gizmo edits its four Tone anchors, Fit, and Peak. Black Compression
-and the Unified Chroma sliders are in the Stage 2 sidebar. Previously saved
-Grades retain their four Tone anchors, Fit, Peak, and Warp settings. Retired
-Input Black and Stage 3 tonal J/C values have no equivalent slider migration.
+behavior. Warp has six hue anchors. Exposure ranges from −1 to +1 stops.
+Perpendicular spread ranges from −90% to +90% and perpendicular hue offset from −90° to +90°.
+Radial hue offset ranges from −180° to +180°. Grade edits use certified
+per-grade limits with neighboring handles rebalanced to keep movement fluent.
+The reference model proves that all six anchors can independently use ±10% spread,
+±12° hue offsets and the full ±1-stop range simultaneously. Larger settings
+are accepted when all six sectors pass the grade-specific certificate.
 
-Tone remaps the neutral axis before applying Unified Chroma. **Saturation
-Crossover** uses the same compressed coordinate as the HDR Color Picker.
-For raw saturation `s = C/|J_A|`, its axis coordinate is
-`u = s/sqrt(k²+s²)`, where `k = 34.09902169100728/75`. The numerator is the
-fitted `K` from `//libraries/hdr-color-picker-core:radius_fit`. The slider ranges
-from `0` to `0.99` and defaults to `0.5`. **C Tone Crossover** is normalized output
-neutral J, where `1` means `J=100`. It ranges from `0.1` to `1.4` and defaults
-to `0.45`. Shadow and Highlight Chroma meet at that output-lightness point.
+Tone includes the four input anchors, Fit, Peak, and Black Compression, whose
+range extends to 10 nits. Appearance contains Chroma Gain, Chroma Contrast,
+Chroma Tone shadow and highlight controls, and the crossover point. Crossover
+width ranges from 0.25× to 2× and defaults to 1×. The Output section includes
+density controls and optional saturation compression. Density saturation
+midpoint and saturation knee default to 0.7, saturation ceiling defaults to 0.9,
+and their upper limits are 2.0. Subtractive density defaults to 0.05.
 
-Adaptance target sliders use 0.1 increments across −100 to +100 in each
-opponent coordinate. Warp hue edits maintain at least
-4° between cyclic target angles by pushing neighbors. Returning the initiating
-handle restores its neighbors toward their saved positions until blocked. A
-manual edit detaches only that handle. A new push transfers ownership using
-its current position as the new baseline.
-Claims persist through copy, conversion, save, and undo. Actual frame/subframe
-changes expire per-node claims; shared Grade claims remain. Animated samples
-resolve through the same immutable settings boundary for Grade and Stack,
-without rewriting RNA or keyframes; Limited identifies raw/effective differences.
-Tone Peak edits clear claims and revalidate hue and Adaptance together.
-Settings-resolution schema 2 versions derived signatures independently of the
-template and texture schemas. Authoring provenance never
-enters those signatures; bake freshness still includes the raw control values.
+Appearance Distribution uses its left region for Chroma Gain and its right
+region for Chroma Contrast. Vectorscope, Tone, and Appearance scopes analyze the
+final Grade result, including the Linear vectorscope.
 
-A private asyncio loop owns the preparation schedulers. Each shared
-Grade has one active preparation and one replaceable latest settings snapshot;
-rapid edits do not enqueue a history of slider positions. Linear, Tone-table, and
-boundary preparation run concurrently from one frozen Grade snapshot and join
-before a complete prepared result can publish. Shader and Compositor share that
-result, while Blender's main thread owns their separate kernel graphs and per-node
-policy state.
-The loop starts the newest successor as soon as active preparation finishes,
-without waiting for Blender's publication timer.
+Preparation uses one frozen settings snapshot to produce the complete Grade.
+Each Grade has two parameter banks, each containing one 512×1 RGBA32F image for
+the Tone table, Linear and Export matrices, stage flags, Adaptance targets,
+Appearance and Output controls, and Warp anchors. Shader and Compositor nodes
+that share a Grade use the same banks. Publication validates the inactive bank
+before switching the selector. File-load reconciliation checks the bank
+bindings, reader markers, selector, and kernel schema. Failed updates revoke the
+Grade output and show magenta while preserving alpha.
 
-A Grade appends its complete Linear/Tone/Color graph from the bundled native template
-library once per tree type. Working-space-dependent output conversion is bound
-through the parameter image. Each of two fixed banks owns four RGBA32F helper
-images for scalar/Tone parameters, Web parameters, Web toes, and Adaptance
-parameters. One complete bank is 5,276,304 bytes. The pair uses 10,552,608 bytes
-(about 10.06 MiB), excluding the shared boundary image. All Shader and Compositor
-nodes using one Grade share these banks. Every role of the inactive bank is
-staged and checked in one admitted publication scope before the shared selector
-switches. An unchanged role can reuse a candidate image with the matching clean
-receipt. Bank identities remain fixed across edits, and independent Grades own
-separate pairs.
-
-Slots 0–256 contain the Tone endpoint value, slope, and curvature; slots 257–259
-contain the Linear matrix's red/blue columns and neutral row sums; slots 260–261
-contain the Tone scalars and domain; slots 262–264 contain the output conversion
-matrix rows. Further slots carry Stage 3 flags, scalars, and field domains;
-one texel holds the four tonal anchors. Parameter schema 7 uses the 512×1 scalar image
-and two texels for Unified Chroma controls. Field layout schema 11 packs the
-four Scale anchor rings into the Web atlas padding. The Adaptance field stores
-two opponent targets in 65,536 cells in an 8193×8 RGBA32F image
-(1,048,704 bytes per bank).
-The Compositor selects each role's active image bank before sampling. Discrete
-parameter texels use nearest sampling. Continuous fields use one native bilinear
-read at the selected record's row center.
-The boundary texture and viewing constants remain shared across working spaces.
-Publication packs a complete inactive bank before changing the marked selector.
-A failed transaction restores the previous selector and metadata; any failure to
-restore or deliver closes the Grade output visibly. File-load reconciliation
-checks both bank bindings, reader markers, selector agreement, and kernel schema
-before accepting restored data. If the active bank fails its content receipt,
-recovery first revokes the Grade output and proceeds to rewrite both banks only
-after the fail-closed receipt succeeds.
-
-Adaptance evaluates a direct rational approximation to its monotone quintic
-inverse. A positive divided difference reconstructs travel without subtracting
-nearly equal opponent coordinates. The development fitter records closed-domain
-residual bounds and float32 diagnostics. Its native quality report compares the
-candidate with the previous 24-round solver in otherwise identical Grade graphs
-through the pinned ACES 2 HDR1000 Rec.2020/PQ display. Admission allows at most
-one fractional 10-bit code of signed worsening and requires finite output,
-alpha preservation, and unchanged validity and saturation semantics. Independent
-scene-linear RGB, local Adaptance error, and reconstructed AP1 containment are
-reported as diagnostics. Live GPU Auto also requires a binary16 precision
-witness; reconstructed containment has no numeric acceptance threshold.
-
-```sh
-buck2 build --remote-only //products/perceptual-grade-next-blender/tools/adaptance_fit:coefficients
-buck2 build --remote-only //products/perceptual-grade-next-blender/tools/adaptance_quality:cpu_full
-buck2 build --remote-only //products/perceptual-grade-next-blender/tools/adaptance_quality:software_gpu_full
-buck2 build --remote-only //products/perceptual-grade-next-blender/tools/adaptance_quality:live_auto_full
-```
-
-Compositor Grade graphs retain the Scene's GPU Auto or Full precision selection.
-Stage 3B carries `J_A` explicitly and reconstructs signed energy divided by 4096
-after Scale. H–K export repair then uses that state and the frozen post-Tone
-reference energy. The explicit `J_A` avoids losing small nonzero values when
-squared energy rounds to zero under GPU Auto precision.
-When all authored Color families are inactive and H-K is provably inactive
-(`J_A >= 0` or reflected `H < 0`), output projection can retain Tone's raw
-response basis. It still checks actual AP1 cube legality and endpoint policy.
-For that legal identity path, uniform output-conversion rows are composed with
-the cone-to-AP1 matrix before spatial decode, avoiding an extra half-precision
-AP1 image. Active Color always uses its actual transformed coordinates.
-If the primary projected decode is illegal, the Compositor path tries one
-radius multiplied by `0.99609375`; only an actually legal retry is accepted
-before the existing interior-neutral fallback. A legal primary result is
-unchanged. Generic full-Grade and Stack default paths keep their prior behavior.
-The output router checks original source RGB, the final Stage 3
-carrier, and projected RGB. Observed nonfinite or representational-edge values
-select magenta with alpha preserved; accepted output pixels are unchanged.
-This check does not certify every finite intermediate's accuracy. Finite
-saturation is a separate diagnostic. CPU and GPU Full retain full-precision
-accuracy gates; Auto previews allow half-precision rounding.
-Remote live acceptance passed in build `252b9488-83c2-49de-8943-8f509bc7e8f0`:
-the installed Viewer fixture took 61.382 s, including 16 exercise frames,
-12 automatic updates, signed/HDR/nonfinite colors, alpha, two reload-repair
-frames, and normal exit. Its limits remain 0.01 for Auto and `1e-4` for Full.
-The source carrier gate passed 18 live evaluations in 226.453 s and all five
-transport checks passed. These are correctness-fixture timings.
-
-Foreground publications coalesce to the newest complete result per source and
-process one source per timer turn, with no preview frequency cap or settle delay.
-Render, bake, interface locks, and active compositor evaluation defer ordinary
-bank writes. Publication is admitted when native evaluation is quiescent or
-inside an exclusive render preflight with its worker parked before evaluation.
-The newest prepared result can then replace the inactive bank and switch the
-selector. The bank policy requires this admission receipt before it authorizes
-staging, and stable image bindings remain intact throughout publication.
-
-Blender's public job notifications provide admission checks, not a universal lock
-against native image readers. A render worker waits at its pre-evaluation callback
-while a foreground timer performs exact reconciliation; synchronous main-thread
-renders use the same scoped preflight directly. Kernel readiness and Viewer
-completion are separate: a newly bound kernel can be current while the display
-still carries an updating indication until its evaluation completes.
-
-Stack LUT preparation runs in a private Blender GPU helper. Each helper job
-dispatches its 33³ preview and 65³ refinement back-to-back, with a private output
-texture per quality. A continuous pointer drag can install the matching preview
-while the helper continues; at most one latest Stack snapshot waits behind active
-work. Direct value entry requests only the final 65³ cube. The main thread polls
-helper receipts asynchronously, so GPU dispatch and texture readback do not block
-Blender's UI thread. A matching 33³ result remains marked as a preview until the
-full cube installs. A visible Compositor Viewer keeps the Stack's updating
-indicator until it finishes evaluating that full cube.
-
-When a Stack LUT uses finite inverse approximations outside tolerance, the node
-warns how many vertices of the displayed LUT are affected and reports the worst
-error as a multiple of tolerance.
+The private preparation loop retains one active preparation and one latest
+pending settings snapshot for each shared Grade. Publications process one source
+per timer turn. Renders, bakes, interface locks, and active compositor evaluation
+defer ordinary bank writes. Render preflight reconciles the exact current Grade
+before allowing rendering to continue.
 
 A complete previous result can remain visible with an amber `Updating` indication.
 Only the exact current kernel is ready for rendering. Render reconciliation joins
@@ -540,8 +417,8 @@ root-level packages in the archive. See [ARCHITECTURE.md](ARCHITECTURE.md) for
 the ownership map and the development path for new feature work.
 
 The `node_templates` Buck target runs the canonical emitters in pinned Blender
-5.2.5 and produces `kernel/node_templates.blend`, its runtime index
-`kernel/node_templates.json`, and `kernel/grade_stack.glsl`. Its 12 groups are
+5.2.5 and produces `kernel/node_templates.blend` and its runtime index
+`kernel/node_templates.json`. Its 12 groups are
 Shader and Compositor Grade kernels, one Stack topology per tree type, two
 private bake wrappers, and six pending/error fallbacks for the supported
 interfaces. Node-owned Grades use the same Grade templates with independent

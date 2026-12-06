@@ -1,4 +1,4 @@
-"""Guarded Grade nodes and their shared Linear, Tone, and Color settings UI."""
+"""Guarded Grade nodes and their shared six-stage settings UI."""
 
 from contextlib import contextmanager, nullcontext
 from dataclasses import dataclass
@@ -25,10 +25,15 @@ from bpy.props import (
 
 from ...kernel import (
     LinearSettings,
-    ColorSettings,
+    AdaptanceSettings,
+    AppearanceSettings,
+    OutputSettings,
+    Warp6Settings,
     Settings,
     ToneSettings,
-    WebSettings,
+    ANCHOR_DEGREES,
+    FIELD_RANGES,
+    project as project_warp,
     prepare_linear,
     project_source_white,
     project_source_white_component,
@@ -63,16 +68,17 @@ from ...lut_helper import StackHelperBackend
 from ...kernel.lut import STACK_COMPOSITION_SCHEMA, STACK_INVERSE_SCHEMA
 from ...kernel.settings import D65, SPACES, StackEntrySettings, split_stack_entries, stack_directions
 from ...kernel.tone_ui import (
-    TONE_CHROMA_FIELDS, TONE_CHROMA_LIMITS, TONE_DEFAULTS, TONE_FIELDS,
+    BLACK_COMPRESSION_LIMITS, TONE_DEFAULTS, TONE_FIELDS,
     TONE_LEVEL_FIELDS, TONE_LIMITS, TONE_PEAKS, clamp_tone_anchor,
 )
-from ...kernel.color_ui import (
-    COLOR_DEFAULTS as _COLOR_DEFAULTS, COLOR_FIELDS as _COLOR_FIELDS,
+from ...kernel.grade_ui import (
+    GRADE_DEFAULTS as _GRADE_UI_DEFAULTS,
+    APPEARANCE_FIELDS as _APPEARANCE_FIELDS, OUTPUT_FIELDS as _OUTPUT_FIELDS,
+    GRADE_FIELDS as _ALL_GRADE_FIELDS,
 )
-from ...kernel.color_resolution import COLOR_RESOLUTION_SCHEMA, resolve_settings
+from ...kernel.settings import APPEARANCE_LIMITS, OUTPUT_LIMITS
 from .policy import node as node_policy
 from ..interaction import runtime as gesture_policy
-from . import color_authoring
 from ...runtime import timing_recording
 from ...runtime.preparation import PreparationCoordinatorError, PreparationRuntime
 from .preparation import GradePreparer
@@ -159,9 +165,7 @@ _frame_change_active = False
 _frame_reconcile_scenes = {}
 _playback_sessions = {}
 _playback_serial = count(1)
-_frame_color_keys = {}
-_frame_color_invalidations = set()
-_KERNEL_SCHEMA = 13
+_KERNEL_SCHEMA = 15
 _KERNEL_KIND = "_perceptual_grade_kernel"
 _KERNEL_SIGNATURE = "_perceptual_grade_signature"
 _KERNEL_QUALITY = "_perceptual_grade_quality"
@@ -173,8 +177,6 @@ _NODE_ERROR = "_perceptual_grade_kernel_error"
 _NODE_ERROR_REASON = "_perceptual_grade_kernel_error_reason"
 _NODE_PENDING = "_perceptual_grade_kernel_pending"
 _NODE_ANIMATION_ERROR = "_perceptual_grade_animation_error"
-_HUE_CLAIMS = "_perceptual_grade_hue_claims_v1"
-_HUE_CLAIM_FRAME = "_perceptual_grade_hue_claim_frame_v1"
 _CONVERSION_BACKUP = "_perceptual_grade_conversion_backup"
 _render_validated_scenes = set()
 _LINEAR_FIELDS = (
@@ -202,15 +204,11 @@ _LINEAR_DEFAULTS = {
 
 _TONE_FIELDS = TONE_FIELDS
 _ANIMATABLE_TONE_FIELDS = tuple(name for name in _TONE_FIELDS if name != "peak_nits")
-_GIZMO_TONE_FIELDS = (
-    *TONE_LEVEL_FIELDS, "fit", "saturation_crossover", "tone_crossover",
-    "muted_gain", "vivid_gain", "shadow_chroma", "highlight_chroma",
-)
-_COLOR_TONES = ("shadows", "midtones", "white", "highlights")
-_WEB_HANDLES = ("red", "yellow", "green", "cyan", "blue", "magenta")
-_ANIMATABLE_COLOR_FIELDS = _COLOR_FIELDS
-_COLOR_CUSTOM_FIELDS = frozenset(name for name in _COLOR_FIELDS
-                                if name.startswith(("web_hue_", "adaptance_a_", "adaptance_b_")))
+_GIZMO_TONE_FIELDS = (*TONE_LEVEL_FIELDS, "fit")
+_ADAPTANCE_TONES = ("shadows", "midtones", "white", "highlights")
+_GRADE_FIELDS = _ALL_GRADE_FIELDS
+_GRADE_DEFAULTS = _GRADE_UI_DEFAULTS
+_ANIMATABLE_GRADE_FIELDS = _GRADE_FIELDS
 
 
 def _is_grade_node(node):
@@ -439,10 +437,12 @@ def _holder(settings):
             return owner
         pointer = settings.as_pointer()
         for node in getattr(owner, "nodes", ()):
-            if _is_shared_grade_node(node) and any(
-                    getattr(node, name).as_pointer() == pointer
-                    for name in ("pg_linear", "pg_tone", "pg_color")):
-                return node
+            if not _is_grade_node(node):
+                continue
+            for name in ("pg_linear", "pg_tone", "pg_settings"):
+                controls = getattr(node, name, None)
+                if controls is not None and controls.as_pointer() == pointer:
+                    return node
     except (AttributeError, ReferenceError, RuntimeError, ValueError):
         return None
     return None
@@ -456,187 +456,38 @@ def _tone_controls(owner):
     return owner if _is_per_node_grade_node(owner) else owner.pg_tone
 
 
-def _color_controls(owner):
-    return owner if _is_per_node_grade_node(owner) else owner.pg_color
+def _grade_controls(owner):
+    return owner if _is_per_node_grade_node(owner) else owner.pg_settings
 
 
-def _hue_claims(settings, *, current_frame=True):
-    """Read saved authoring provenance; numerical settings never contain it."""
-    if (current_frame and _is_per_node_grade_node(settings)
-            and (settings.get(_HUE_CLAIM_FRAME) != _frame_color_key()
-                 or _frame_color_invalidation_pending())):
-        return color_authoring.EMPTY_CLAIMS
-    encoded = settings.get(_HUE_CLAIMS)
-    if encoded is None:
-        return color_authoring.EMPTY_CLAIMS
-    try:
-        rows = json.loads(encoded)
-        if len(rows) != 4 or any(len(row) != 6 for row in rows):
-            raise ValueError("Invalid hue claim dimensions")
-        result = []
-        for row in rows:
-            claims = []
-            for claim in row:
-                if claim is None:
-                    claims.append(None)
-                    continue
-                origin, baseline = claim
-                if type(origin) is not int or not 0 <= origin < 6 or not math.isfinite(baseline):
-                    raise ValueError("Invalid hue ownership claim")
-                claims.append(color_authoring.Claim(origin, float(baseline)))
-            result.append(tuple(claims))
-        return tuple(result)
-    except (TypeError, ValueError, json.JSONDecodeError):
-        # Damaged editing provenance cannot authorize restoring another value.
-        return color_authoring.EMPTY_CLAIMS
+def _warp_settings(settings):
+    return Warp6Settings(**{
+        field: tuple(float(getattr(settings, f"warp_{field}_{anchor}"))
+                     for anchor in range(6))
+        for field in FIELD_RANGES
+    })
 
 
-def _frame_color_key(scene=None):
-    scene = scene if scene is not None else getattr(bpy.context, "scene", None)
-    if scene is None:
-        return None
-    return json.dumps((int(scene.frame_current), float(scene.frame_subframe).hex()),
-                      separators=(",", ":"))
+def _warp_authoring_update(field, anchor):
+    name = f"warp_{field}_{anchor}"
 
-
-def _frame_color_invalidation_pending(scene=None):
-    scene = scene if scene is not None else getattr(bpy.context, "scene", None)
-    return scene is not None and scene.as_pointer() in _frame_color_invalidations
-
-
-def _observe_color_frame(scene):
-    """Remember real time changes even while rendering defers reconciliation."""
-    pointer, frame = scene.as_pointer(), _frame_color_key(scene)
-    previous = _frame_color_keys.get(pointer)
-    if previous is not None and previous != frame:
-        _frame_color_invalidations.add(pointer)
-    _frame_color_keys[pointer] = frame
-
-
-def _color_property_is_set(settings, name):
-    # Custom RNA getters/setters are not native ID properties: Blender reports
-    # them as set even when our explicitly managed backing key is absent.
-    return name in settings if name in _COLOR_CUSTOM_FIELDS else settings.is_property_set(name)
-
-
-def _unset_color_property(settings, name):
-    if name in _COLOR_CUSTOM_FIELDS:
-        if name in settings:
-            del settings[name]
-    elif settings.is_property_set(name):
-        settings.property_unset(name)
-
-
-# pg-book: technical-report/en#grade-policy.color-authoring
-def _consume_color_authoring(settings, effects):
-    """Apply the complete policy-authorized edit, with one rollback boundary."""
-    writes = []
-    if effects.settings is not None:
-        color = effects.settings.color
-        writes.extend((f"web_hue_{row}_{handle}", float(np.float32(value)))
-                      for row, values in enumerate(color.web.hue_degrees)
-                      for handle, value in enumerate(values))
-        writes.extend((f"adaptance_{axis}_{row}", float(np.float32(value)))
-                      for row, values in enumerate(color.adaptance)
-                      for axis, value in zip(("a", "b"), values))
-    writes = tuple((name, value) for name, value in writes
-                   if float(getattr(settings, name)) != value)
-    previous = tuple((name, _color_property_is_set(settings, name),
-                      settings[name] if name in _COLOR_CUSTOM_FIELDS and name in settings
-                      else getattr(settings, name))
-                     for name, _value in writes)
-    metadata = tuple((key, settings.get(key)) for key in (_HUE_CLAIMS, _HUE_CLAIM_FRAME))
-
-    def restore_metadata():
-        for key, value in metadata:
-            if value is None:
-                if key in settings:
-                    del settings[key]
-            else:
-                settings[key] = value
-
-    with _suspend(settings):
-        try:
-            for name, value in writes:
-                setattr(settings, name, value)
-            if effects.claims is not None:
-                if any(claim is not None for row in effects.claims for claim in row):
-                    settings[_HUE_CLAIMS] = json.dumps(tuple(tuple(
-                        None if claim is None else (claim.origin_handle, claim.restore_offset)
-                        for claim in row) for row in effects.claims), separators=(",", ":"))
-                    if _is_per_node_grade_node(settings):
-                        frame = _frame_color_key()
-                        if frame is not None:
-                            settings[_HUE_CLAIM_FRAME] = frame
-                            _observe_color_frame(bpy.context.scene)
-                    elif _HUE_CLAIM_FRAME in settings:
-                        del settings[_HUE_CLAIM_FRAME]
-                else:
-                    for key in (_HUE_CLAIMS, _HUE_CLAIM_FRAME):
-                        if key in settings:
-                            del settings[key]
-        except BaseException:
-            for name, was_set, value in previous:
-                if was_set:
-                    if name in _COLOR_CUSTOM_FIELDS:
-                        settings[name] = value
-                    else:
-                        setattr(settings, name, value)
-                else:
-                    _unset_color_property(settings, name)
-            restore_metadata()
-            raise
-
-
-def _clear_frame_color_claims(scene, nodes=None):
-    """Per-node ownership belongs to its authored frame, including subframes."""
-    _observe_color_frame(scene)
-    frame = _frame_color_key(scene)
-    changed = _frame_color_invalidation_pending(scene)
-    candidates = _all_grade_nodes() if changed or nodes is None else nodes
-    for node in candidates:
-        if (_is_per_node_grade_node(node) and node.get(_HUE_CLAIMS) is not None
-                and (changed or node.get(_HUE_CLAIM_FRAME) != frame)):
-            _consume_color_authoring(node, color_authoring.clear_claims(
-                _hue_claims(node, current_frame=False),
-            ))
-    _frame_color_invalidations.discard(scene.as_pointer())
-
-
-def _color_authoring_setter(name, row, column, *, hue):
-    def get(settings):
-        return float(settings.get(name, 0.0))
-
-    def set_value(settings, value):
-        value = float(np.float32(value))
+    def update(settings, context):
         if settings.as_pointer() in _syncing or _frame_change_active:
-            settings[name] = value
             return
-        owner = _holder(settings)
-        if owner is None:
-            settings[name] = value
-            return
-        if _is_per_node_grade_node(settings):
-            _observe_color_frame(bpy.context.scene)
-            if _frame_color_invalidation_pending():
-                _clear_frame_color_claims(bpy.context.scene)
-        if (_is_per_node_grade_node(settings) and settings.get(_HUE_CLAIMS) is not None
-                and settings.get(_HUE_CLAIM_FRAME) != _frame_color_key()):
-            _consume_color_authoring(settings, color_authoring.clear_claims(
-                _hue_claims(settings, current_frame=False),
-            ))
-        raw = _raw_grade_settings(owner, "Linear Rec.709")
-        claims = _hue_claims(settings)
-        edit = color_authoring.edit_hue if hue else color_authoring.edit_adaptance
-        _consume_color_authoring(settings, edit(raw, claims, row, column, value))
-    return get, set_value
+        current = _warp_settings(settings)
+        projected = project_warp(
+            current, active_field=field, active_index=anchor,
+            requested=float(getattr(settings, name)),
+        )
+        with _suspend(settings):
+            for field_name in FIELD_RANGES:
+                for index, (old, new) in enumerate(zip(current.field(field_name),
+                                                       projected.field(field_name))):
+                    if old != new:
+                        setattr(settings, f"warp_{field_name}_{index}", new)
+        _grade_settings_changed(settings, context)
 
-
-def _rebase_color_authoring(owner):
-    settings = _color_controls(owner)
-    effects = color_authoring.rebase(_raw_grade_settings(owner, "Linear Rec.709"),
-                                     _hue_claims(settings, current_frame=False))
-    _consume_color_authoring(settings, effects)
+    return update
 
 
 @contextmanager
@@ -671,33 +522,23 @@ def _copy_tone(source, target):
 
 
 def _reset_tone(settings):
-    peak = settings.peak_nits
     with _suspend(settings):
         for name in _TONE_FIELDS:
             if settings.is_property_set(name):
                 settings.property_unset(name)
-    owner = _holder(settings)
-    if owner is not None and peak != settings.peak_nits:
-        _rebase_color_authoring(owner)
 
 
-def _copy_color(source, target):
+def _copy_grade_controls(source, target):
     with _suspend(target):
-        for name in _COLOR_FIELDS:
+        for name in _GRADE_FIELDS:
             setattr(target, name, getattr(source, name))
-        _consume_color_authoring(target, color_authoring.Effects(claims=_hue_claims(source)))
 
 
-def _reset_color(settings, fields=_COLOR_FIELDS):
+def _reset_grade_controls(settings, fields=_GRADE_FIELDS):
     with _suspend(settings):
         for name in fields:
-            _unset_color_property(settings, name)
-    hue_rows = tuple(sorted({int(name.split("_")[2]) for name in fields
-                             if name.startswith("web_hue_")}))
-    if hue_rows:
-        _consume_color_authoring(settings, color_authoring.clear_claims(
-            _hue_claims(settings, current_frame=False), rows=hue_rows,
-        ))
+            if settings.is_property_set(name):
+                settings.property_unset(name)
 
 
 def _make_grade(source=None):
@@ -712,7 +553,7 @@ def _make_grade(source=None):
                 return grade
             _copy_linear(_linear_controls(source), grade.pg_linear)
             _copy_tone(_tone_controls(source), grade.pg_tone)
-            _copy_color(_color_controls(source), grade.pg_color)
+            _copy_grade_controls(_grade_controls(source), grade.pg_settings)
     except BaseException:
         if grade.users == 0:
             bpy.data.node_groups.remove(grade)
@@ -725,7 +566,7 @@ def _animated_values_for_node(node):
         return ()
     return tuple((name, float(getattr(node, name)))
                  for name in (*_LINEAR_FIELDS, *_ANIMATABLE_TONE_FIELDS,
-                              *_ANIMATABLE_COLOR_FIELDS))
+                              *_ANIMATABLE_GRADE_FIELDS))
 
 
 def _insert_node_keyframes(node, fields, frame):
@@ -793,6 +634,31 @@ def _scope_tone_settings(node):
     return _tone_settings(_tone_controls(owner))
 
 
+def _scope_grade_settings(node, frame=None, context=None):
+    """Return complete settings for the selected Grade node."""
+    del frame, context
+    if not _is_grade_node(node):
+        raise ValueError("Select a Grade node to use the Vectorscope")
+    space = _working_space()
+    owner = _linear_owner_for_node(node)
+    if node.mute or getattr(node, "pg_use_bake", False):
+        # The capture already contains the displayed pixels. The selected
+        # peak sets the scope axes even when the editable Grade is bypassed.
+        tone = (ToneSettings() if owner is None else
+                ToneSettings(peak_nits=int(_tone_controls(owner).peak_nits)))
+        return Settings(space=space, tone=tone, output=OutputSettings(density=0.))
+    if owner is None:
+        raise ValueError("Select a Grade datablock to use the Vectorscope")
+    return _grade_settings(owner, space)
+
+
+def _scope_appearance_settings(node):
+    _owner, settings = _grade_settings_for_node(node)
+    if settings is None:
+        return AppearanceSettings()
+    return _stage2_settings(settings)[2]
+
+
 def _kernel_signature(tree_type, settings, working_space):
     if isinstance(settings, Settings):
         return _signature(tree_type, _snapshot_values(settings), working_space)
@@ -804,7 +670,7 @@ def _kernel_signature(tree_type, settings, working_space):
 
 def _signature(kind, values, working_space):
     payload = json.dumps(
-        (_KERNEL_SCHEMA, COLOR_RESOLUTION_SCHEMA, kind, working_space, values),
+        (_KERNEL_SCHEMA, kind, working_space, values),
         separators=(",", ":"),
     ).encode("ascii")
     return hashlib.sha256(payload).hexdigest()
@@ -820,45 +686,55 @@ def _tone_settings(settings):
         # Use the same binary32 round-trip as Blender's RNA storage.
         native_default = struct.unpack("f", struct.pack("f", default))[0]
         values.append(default if value == native_default else value)
-    chroma = {}
-    for name, (minimum, maximum) in TONE_CHROMA_LIMITS.items():
-        value = float(getattr(settings, name))
-        for exact in (minimum, maximum, getattr(defaults, name)):
-            if value == struct.unpack("f", struct.pack("f", exact))[0]:
-                value = exact
-                break
-        chroma[name] = value
+    black = float(settings.black_compression_nits)
+    if black == struct.unpack("f", struct.pack("f", defaults.black_compression_nits))[0]:
+        black = defaults.black_compression_nits
     return ToneSettings(
-        input_nits=tuple(values), fit=float(settings.fit), peak_nits=int(settings.peak_nits),
-        **chroma,
+        input_nits=tuple(values), fit=settings.fit, peak_nits=int(settings.peak_nits),
+        black_compression_nits=black,
     )
+
+
+def _rna_bounded_float(value, limits):
+    """Recover the declared limit from its binary32 RNA representation."""
+    value = float(value)
+    for boundary in limits:
+        if value == float(np.float32(boundary)):
+            return boundary
+    return value
+
+
+def _stage2_settings(settings):
+    # F-curves evaluate scalar channels independently. Project the complete
+    # frame once all channels have arrived, without rewriting the animation.
+    warp = project_warp(_warp_settings(settings))
+    targets = tuple(tuple(float(getattr(settings, f"adaptance_{axis}_{row}"))
+                        for axis in ("a", "b")) for row in range(4))
+    adaptance = AdaptanceSettings(targets=targets, half_saturation=_rna_bounded_float(
+        settings.adaptance_half_saturation, (.05, 1.),
+    ))
+    appearance = AppearanceSettings(**{
+        name: _rna_bounded_float(getattr(settings, name), limits)
+        for name, limits in APPEARANCE_LIMITS.items()
+    })
+    output = OutputSettings(
+        saturation_compression=bool(settings.saturation_compression),
+        **{name: _rna_bounded_float(getattr(settings, name), limits)
+           for name, limits in OUTPUT_LIMITS.items()},
+    )
+    return warp, adaptance, appearance, output
 
 
 def _raw_grade_settings(owner, working_space):
+    warp, adaptance, appearance, output = _stage2_settings(_grade_controls(owner))
     return Settings(linear=_linear_settings(_linear_controls(owner)),
-                    tone=_tone_settings(_tone_controls(owner)),
-                    color=_color_settings(_color_controls(owner)), space=working_space)
+                    tone=_tone_settings(_tone_controls(owner)), warp=warp,
+                    adaptance=adaptance, appearance=appearance, output=output,
+                    space=working_space)
 
 
 def _grade_settings(owner, working_space):
-    return resolve_settings(_raw_grade_settings(owner, working_space))
-
-
-def _color_settings(settings):
-    def rows(stem, columns):
-        return tuple(tuple(float(getattr(settings, f"{stem}_{column}_{tone}"))
-                           for column in columns) for tone in range(4))
-
-    return ColorSettings(
-        adaptance=rows("adaptance", ("a", "b")),
-        adaptance_half_saturation=float(settings.adaptance_half_saturation),
-        web=WebSettings(**{
-            field: tuple(tuple(float(getattr(settings, f"web_{family}_{tone}_{handle}"))
-                               for handle in range(6)) for tone in range(4))
-            for family, field in (("chroma", "log_chroma"), ("hue", "hue_degrees"),
-                                  ("scale", "log_scale"))
-        }),
-    )
+    return _raw_grade_settings(owner, working_space)
 
 
 def _snapshot_values(settings):
@@ -866,17 +742,22 @@ def _snapshot_values(settings):
         settings = Settings(linear=settings)
     linear = settings.linear
     tone = settings.tone
-    color = settings.color
-    color_rows = (*color.adaptance,
-                  *color.web.log_chroma, *color.web.hue_degrees, *color.web.log_scale)
+    warp, adaptance, appearance, output = settings.warp, settings.adaptance, settings.appearance, settings.output
     return tuple(float(value).hex() for value in (
         linear.exposure, *linear.source_xy,
         -linear.balance[0], -linear.balance[1],
         *linear.spread, *linear.heading,
         *tone.input_nits, tone.fit, tone.reference_nits, tone.peak_nits,
-        *(getattr(tone, name) for name in TONE_CHROMA_FIELDS),
-        color.adaptance_half_saturation,
-        *(value for row in color_rows for value in row),
+        tone.black_compression_nits,
+        *(value for row in warp.exposure_stops for value in (row,)),
+        *(value for row in warp.radial_spread for value in (row,)),
+        *(value for row in warp.radial_hue_offset for value in (row,)),
+        *(value for row in warp.perpendicular_spread for value in (row,)),
+        *(value for row in warp.perpendicular_hue_offset for value in (row,)),
+        *(value for pair in adaptance.targets for value in pair), adaptance.half_saturation,
+        *(getattr(appearance, name) for name in APPEARANCE_LIMITS),
+        output.density, output.density_pivot, output.saturation_knee,
+        output.saturation_ceiling, float(output.saturation_compression),
     ))
 
 
@@ -1757,7 +1638,7 @@ def _request_node(node, working_space, snapshots=None, *, frame_scene=None, reco
     if _is_shared_grade_node(node) and node.pg_grade is None:
         _reset_linear(node.pg_linear)
         _reset_tone(node.pg_tone)
-        _reset_color(node.pg_color)
+        _reset_grade_controls(node.pg_settings)
     source = _source_for(node, working_space)
     snapshot = None if snapshots is None else snapshots.get(source)
     if snapshot is None:
@@ -1843,7 +1724,10 @@ def _publication_signature(record, prepared):
     prepared_settings = Settings(
         linear=prepared.linear.settings,
         tone=prepared.tone.settings,
-        color=prepared.color.settings,
+        warp=prepared.warp,
+        adaptance=prepared.adaptance,
+        appearance=prepared.appearance,
+        output=prepared.output,
         space=prepared.space,
     )
     return _signature(
@@ -3320,22 +3204,8 @@ def _settings_signature_for(node):
 
 
 def _gesture_signature_for(node):
-    """Include ownership-only edits in undo without changing rendering demand."""
-    signature = _settings_signature_for(node)
-    if signature is None:
-        return None
-    if _is_stack_node(node):
-        owners = tuple(entry.grade for entry in node.pg_stack_entries
-                       if entry.enabled and entry.grade is not None)
-    else:
-        owner = node.pg_grade if _is_shared_grade_node(node) else node
-        owners = () if owner is None else (owner,)
-    metadata = tuple(tuple(tuple(
-        None if claim is None else (claim.origin_handle, claim.restore_offset)
-        for claim in row) for row in _hue_claims(_color_controls(owner)))
-        for owner in owners)
-    return hashlib.sha256(json.dumps((signature, metadata), separators=(",", ":"))
-                          .encode("ascii")).hexdigest()
+    """Use the authoritative Grade snapshot as the gesture signature."""
+    return _settings_signature_for(node)
 
 
 def _press_gesture(window_key, node, position, scene, *, observer=None, fields=None):
@@ -3418,12 +3288,12 @@ def _begin_color_gesture(window_key, node, fields):
     """Bind one Adaptance a/b pair to its settings owner."""
     if fields not in {
         (f"adaptance_a_{tone}", f"adaptance_b_{tone}")
-        for tone in range(len(_COLOR_TONES))
+        for tone in range(len(_ADAPTANCE_TONES))
     }:
         raise ValueError("Invalid Warp gesture fields")
     if not _is_output_node(node):
         return None
-    owner, settings = _color_settings_for_node(node)
+    owner, settings = _grade_settings_for_node(node)
     return _begin_pair_gesture(window_key, node, owner, settings, fields)
 
 
@@ -3435,6 +3305,11 @@ def _begin_gizmo_gesture(window_key, node, fields):
         get_controls = _linear_controls
     elif len(fields) == 1 and fields[0] in _GIZMO_TONE_FIELDS:
         get_controls = _tone_controls
+    elif len(fields) == 1 and fields[0] in APPEARANCE_LIMITS:
+        if not _is_output_node(node):
+            return None
+        owner, settings = _grade_settings_for_node(node)
+        return _begin_pair_gesture(window_key, node, owner, settings, fields)
     else:
         raise ValueError("Invalid Gizmo gesture fields")
     owner = _linear_owner_for_node(node)
@@ -3448,8 +3323,8 @@ def _begin_pair_gesture(window_key, node, owner, settings, fields):
             or any(gesture.owner == owner for gesture in _color_gestures.values())):
         return None
     entry = _color_gesture_entry(node)
-    baseline = tuple((name, float(getattr(settings, name))
-                      if _color_property_is_set(settings, name) else None) for name in fields)
+    baseline = tuple((name, getattr(settings, name)
+                      if settings.is_property_set(name) else None) for name in fields)
     token = _press_gesture(window_key, node, (0, 0), bpy.context.scene, fields=fields)
     if token is not None:
         _color_gestures[token] = _ColorGesture(
@@ -3465,7 +3340,7 @@ def _color_gesture_matches(gesture, node):
             return False
         if gesture.stage in {"linear", "tone"}:
             return _linear_owner_for_node(node) == gesture.owner
-        owner, _settings = _color_settings_for_node(node)
+        owner, _settings = _grade_settings_for_node(node)
         return owner == gesture.owner and _color_gesture_entry(node) == gesture.entry_identity
     except (AttributeError, ReferenceError, RuntimeError):
         return False
@@ -3524,7 +3399,8 @@ def _edit_gizmo_gesture(window_key, token, node, values):
             limits = tuple(controls.bl_rna.properties[name] for name in fields)
             values = tuple(max(prop.hard_min, min(prop.hard_max, value))
                            for prop, value in zip(limits, values))
-        values = tuple(float(np.float32(value)) for value in values)
+        values = ((round(values[0]),) if fields == ("fit",)
+                  else tuple(float(np.float32(value)) for value in values))
     _dispatch_gesture(gesture_policy.Event(
         "edit_color_pair", window_id=window_key, gesture_token=token, color_values=values,
     ))
@@ -3547,7 +3423,7 @@ def _write_color_gesture(gesture, values, *, token=None):
         controls, changed = {
             "linear": (_linear_controls, _linear_changed),
             "tone": (_tone_controls, _tone_changed),
-            "color": (_color_controls, _color_changed),
+            "color": (_grade_controls, _grade_settings_changed),
         }[gesture.stage]
         settings = controls(gesture.owner)
     except ReferenceError:
@@ -3558,8 +3434,8 @@ def _write_color_gesture(gesture, values, *, token=None):
     else:
         writes = tuple((name, value) for (name, _baseline), value
                        in zip(gesture.baseline, values, strict=True))
-    previous = tuple((name, float(getattr(settings, name))
-                      if _color_property_is_set(settings, name) else None)
+    previous = tuple((name, getattr(settings, name)
+                      if settings.is_property_set(name) else None)
                      for name, _value in writes)
     if values is None:
         writes = tuple((name, value) for (name, value), (_name, prior)
@@ -3573,7 +3449,7 @@ def _write_color_gesture(gesture, values, *, token=None):
     def assign(items):
         for name, value in items:
             if value is None:
-                _unset_color_property(settings, name)
+                settings.property_unset(name)
             else:
                 setattr(settings, name, value)
 
@@ -3954,9 +3830,6 @@ def _frame_change_pre(scene, *_args):
     global _frame_change_active
     _frame_change_active = True
     vectorscope_ui.frame_change_pre(scene)
-    _observe_color_frame(scene)
-    if threading.current_thread() is threading.main_thread() and not _lifecycle.reset_pending:
-        _clear_frame_color_claims(scene)
 
 
 def _reconcile_pending_frames_in_scope():
@@ -3977,7 +3850,6 @@ def _reconcile_pending_frames_in_scope():
         nodes = None
         try:
             nodes = _scene_grade_nodes(scene)
-            _clear_frame_color_claims(scene, nodes)
             failures = _refresh_nodes(nodes, frame_scene=pointer)
             _bake.reconcile_in_scope(nodes)
         except PublicationDeferred:
@@ -4197,8 +4069,6 @@ def _finish_startup_reconciliation():
 
 @persistent
 def _load_pre(_filepath):
-    _frame_color_keys.clear()
-    _frame_color_invalidations.clear()
     _begin_lifecycle_change()
 
 
@@ -4272,7 +4142,6 @@ def _repair_lifecycle_outputs(recovery):
             with _restore_capture_sources():
                 _cleanup_conversion_backups()
                 _rebuild_output_registry()
-                _clear_frame_color_claims(bpy.context.scene)
                 _ensure_all_kernels(recovery=recovery)
             _lifecycle_inventory_ready = True
 
@@ -4757,7 +4626,7 @@ def _tone_changed(settings, _context):
         _reset_tone(settings)
 
 
-def _color_changed(settings, _context):
+def _grade_settings_changed(settings, _context):
     pointer = settings.as_pointer()
     if pointer in _syncing:
         return
@@ -4765,13 +4634,17 @@ def _color_changed(settings, _context):
     if holder is None:
         return
     if holder.bl_idname == PGGradeData.bl_idname:
+        if not _frame_change_active:
+            vectorscope_ui.appearance_changed(holder)
         _grade_changed(holder)
         return
     if _is_per_node_grade_node(holder):
+        if not _frame_change_active:
+            vectorscope_ui.appearance_changed(holder)
         _per_node_grade_changed(holder)
         return
     if _is_shared_grade_node(holder) and holder.pg_grade is None:
-        _reset_color(settings)
+        _reset_grade_controls(settings)
 
 
 def _peak_changed(settings, context):
@@ -4793,10 +4666,6 @@ def _select_peak(settings, peak_nits, context, *, peak_changed=False):
             settings.peak_nits = peak_nits
         if highlight_changed:
             settings.input_highlights = highlight
-    if peak_changed or needs_assignment:
-        owner = _holder(settings)
-        if owner is not None:
-            _rebase_color_authoring(owner)
     _tone_changed(settings, context)
     return True
 
@@ -4854,7 +4723,7 @@ def _selection_changed(node, _context):
     if node.pg_grade is None:
         _reset_linear(node.pg_linear)
         _reset_tone(node.pg_tone)
-        _reset_color(node.pg_color)
+        _reset_grade_controls(node.pg_settings)
     else:
         _grade_changed(node.pg_grade)
         return
@@ -4955,8 +4824,14 @@ def _tone_setting_properties(*, animatable):
         for index, name in enumerate(TONE_LEVEL_FIELDS)
     }
     fields.update({
-        "fit": _float_setting("property.fit", 0.0, -2.0, 2.0, 2,
-                              _tone_changed, animatable=animatable),
+        "fit": IntProperty(
+            name=localization.native("property.fit"),
+            translation_context=localization.CONTEXT,
+            description=localization.native("tooltip.fit"),
+            default=0, min=-2, max=2,
+            options={"ANIMATABLE"} if animatable else set(),
+            update=_tone_changed,
+        ),
         "peak_nits": EnumProperty(
             name=localization.native("property.peak"),
             translation_context=localization.CONTEXT,
@@ -4966,45 +4841,60 @@ def _tone_setting_properties(*, animatable):
             options=set(), update=_peak_changed,
         ),
     })
-    for name in TONE_CHROMA_FIELDS:
-        minimum, maximum = TONE_CHROMA_LIMITS[name]
-        fields[name] = _float_setting(
-            "property." + name, TONE_DEFAULTS[name], minimum, maximum, 3,
-            _tone_changed, animatable=animatable,
-        )
+    fields["black_compression_nits"] = _float_setting(
+        "property.black_compression_nits", TONE_DEFAULTS["black_compression_nits"],
+        *BLACK_COMPRESSION_LIMITS, 3,
+        _tone_changed, animatable=animatable,
+    )
     return fields
 
 
-def _color_setting_properties(*, animatable):
+def _grade_setting_properties(*, animatable):
     fields = {}
     fields["adaptance_half_saturation"] = _float_setting(
         "property.adaptance_half_saturation", 0.25, 0.05, 1.0, 2,
-        _color_changed, animatable=animatable,
+        _grade_settings_changed, animatable=animatable,
     )
     for tone in range(4):
         for axis in ("a", "b"):
             name = f"adaptance_{axis}_{tone}"
-            getter, setter = _color_authoring_setter(name, tone, ("a", "b").index(axis),
-                                                    hue=False)
             fields[name] = _float_setting(
                 "property.adaptance_" + axis, 0.0, -100.0, 100.0, 1,
-                _color_changed, animatable=animatable, step=10,
-                get=getter, set=setter,
+                _grade_settings_changed, animatable=animatable, step=10,
             )
-        for family, limit, precision in (("chroma", 16.0, 3), ("hue", 360.0, 2),
-                                         ("scale", 8.0, 2)):
-            for handle in range(6):
-                name = f"web_{family}_{tone}_{handle}"
-                callbacks = {}
-                if family == "hue":
-                    getter, setter = _color_authoring_setter(name, tone, handle, hue=True)
-                    callbacks = {"get": getter, "set": setter}
-                fields[name] = _float_setting(
-                    "property.web_" + family, 0.0, -limit, limit, precision,
-                    _color_changed, animatable=animatable,
-                    description_id="tooltip.web_" + family,
-                    **callbacks,
-                )
+    for field, (minimum, maximum) in FIELD_RANGES.items():
+        for anchor in range(6):
+            name = f"warp_{field}_{anchor}"
+            update = _warp_authoring_update(field, anchor)
+            options = {"ANIMATABLE"} if animatable else set()
+            fields[name] = FloatProperty(
+                name=localization.native("property.warp_" + field),
+                translation_context=localization.CONTEXT,
+                description=localization.native("tooltip.warp_" + field),
+                default=0.0,
+                min=minimum,
+                max=maximum,
+                precision=3,
+                options=options,
+                update=update,
+            )
+    defaults = AppearanceSettings()
+    for name, (minimum, maximum) in APPEARANCE_LIMITS.items():
+        fields[name] = _float_setting(
+            "property." + name, getattr(defaults, name), minimum, maximum, 3,
+            _grade_settings_changed, animatable=animatable,
+        )
+    output_defaults = OutputSettings()
+    for name, (minimum, maximum) in OUTPUT_LIMITS.items():
+        fields[name] = _float_setting(
+            "property." + name, getattr(output_defaults, name), minimum, maximum, 3,
+            _grade_settings_changed, animatable=animatable,
+        )
+    fields["saturation_compression"] = BoolProperty(
+        name=localization.native("property.saturation_compression"),
+        description=localization.native("tooltip.saturation_compression"),
+        default=False, update=_grade_settings_changed, options=set(),
+    )
     return fields
 
 
@@ -5016,8 +4906,8 @@ class PGToneSettings(bpy.types.PropertyGroup):
     __annotations__ = _tone_setting_properties(animatable=False)
 
 
-class PGColorSettings(bpy.types.PropertyGroup):
-    __annotations__ = _color_setting_properties(animatable=False)
+class PGGradeSettings(bpy.types.PropertyGroup):
+    __annotations__ = _grade_setting_properties(animatable=False)
 
 
 class PGGradeData(bpy.types.NodeTree):
@@ -5028,7 +4918,7 @@ class PGGradeData(bpy.types.NodeTree):
 
     pg_linear: PointerProperty(type=PGLinearSettings)
     pg_tone: PointerProperty(type=PGToneSettings)
-    pg_color: PointerProperty(type=PGColorSettings)
+    pg_settings: PointerProperty(type=PGGradeSettings)
 
     @classmethod
     def poll(cls, _context):
@@ -5135,69 +5025,69 @@ def _draw_tone_settings(node, layout):
         peak_operator.node_pointer = str(node.as_pointer())
         peak_operator.owner_pointer = str(owner.as_pointer())
     column.label(text=localization.tr("label.reference"))
-    column.separator()
-    for field in TONE_CHROMA_FIELDS:
-        if field != "black_compression_nits":
-            column.prop(settings, field, slider=True)
     column.operator(PG_OT_reset_tone.bl_idname, icon="LOOP_BACK")
 
 
-def _color_settings_for_node(node):
+def _grade_settings_for_node(node):
     if _is_stack_node(node):
         grade = _stack_active_grade(node)
-        return (grade, grade.pg_color if grade is not None else None)
+        return (grade, grade.pg_settings if grade is not None else None)
     if _is_shared_grade_node(node):
         grade = node.pg_grade
-        return (grade, grade.pg_color if grade is not None else node.pg_color)
-    return (node, _color_controls(node))
+        return (grade, grade.pg_settings if grade is not None else node.pg_settings)
+    return (node, _grade_controls(node))
+
+
+def _grade_settings_panel(node, layout):
+    layout.context_pointer_set("pg_stack_node" if _is_stack_node(node) else "pg_node", node)
+    owner, settings = _grade_settings_for_node(node)
+    if settings is None:
+        return None, None
+    column = layout.column()
+    column.enabled = _is_per_node_grade_node(node) or owner is not None
+    return settings, column
 
 
 def _draw_warp_settings(node, layout):
-    layout.context_pointer_set("pg_stack_node" if _is_stack_node(node) else "pg_node", node)
-    owner, settings = _color_settings_for_node(node)
-    if settings is None:
+    settings, column = _grade_settings_panel(node, layout)
+    if column is None:
         return
-    column = layout.column()
-    column.enabled = _is_per_node_grade_node(node) or owner is not None
-    raw = resolved = None
-    if owner is not None:
-        raw_settings = _raw_grade_settings(owner, "Linear Rec.709")
-        raw, resolved = raw_settings.color, resolve_settings(raw_settings).color
-    column.label(text=localization.tr("panel.color_adaptance"))
+    for field in FIELD_RANGES:
+        box = column.box()
+        box.label(text=localization.tr("property.warp_" + field))
+        grid = box.grid_flow(row_major=True, columns=-2, even_columns=True, align=True)
+        for anchor, degrees in enumerate(ANCHOR_DEGREES):
+            grid.prop(settings, f"warp_{field}_{anchor}", text=f"{degrees:.0f}°", slider=True)
+
+
+def _draw_adaptance_settings(node, layout):
+    settings, column = _grade_settings_panel(node, layout)
+    if column is None:
+        return
     column.prop(settings, "adaptance_half_saturation", slider=True)
-    for tone, tone_name in enumerate(_COLOR_TONES):
+    for tone, tone_name in enumerate(_ADAPTANCE_TONES):
         box = column.box()
         box.label(text=localization.tr("tone." + tone_name))
         row = box.row(align=True)
         row.prop(settings, f"adaptance_a_{tone}", text="a", slider=True)
         row.prop(settings, f"adaptance_b_{tone}", text="b", slider=True)
-        if raw is not None and raw.adaptance[tone] != resolved.adaptance[tone]:
-            _draw_color_notice(row, "label.color_limited", "tooltip.adaptance_limited")
-    column.separator()
-    for tone, tone_name in enumerate(_COLOR_TONES):
-        box = column.box()
-        box.label(text=localization.tr("tone." + tone_name))
-        header = box.row(align=True)
-        header.label(text="")
-        for kind in ("chroma", "hue", "scale"):
-            header.label(text=localization.tr("property.web_" + kind))
-        for handle, handle_name in enumerate(_WEB_HANDLES):
-            row = box.row(align=True)
-            row.label(text=localization.tr("handle." + handle_name))
-            for kind in ("chroma", "hue", "scale"):
-                row.prop(settings, f"web_{kind}_{tone}_{handle}", text="", slider=True)
-                if (kind == "hue" and raw is not None and raw.web.hue_degrees[tone][handle]
-                        != resolved.web.hue_degrees[tone][handle]):
-                    _draw_color_notice(row, "label.color_limited", "tooltip.hue_limited")
-    column.operator(PG_OT_reset_color.bl_idname, icon="LOOP_BACK")
 
 
-def _draw_color_notice(layout, label, tooltip):
-    indicator = layout.row(align=True)
-    indicator.enabled = False
-    op = indicator.operator(PG_OT_color_notice.bl_idname,
-                            text=localization.tr(label), emboss=False)
-    op.detail = localization.tr(tooltip)
+def _draw_appearance_settings(node, layout):
+    settings, column = _grade_settings_panel(node, layout)
+    if column is None:
+        return
+    for name in _APPEARANCE_FIELDS:
+        column.prop(settings, name, slider=True)
+
+
+def _draw_output_settings(node, layout):
+    settings, column = _grade_settings_panel(node, layout)
+    if column is None:
+        return
+    for name in _OUTPUT_FIELDS:
+        column.prop(settings, name, slider=True)
+    column.operator(PG_OT_reset_grade_controls.bl_idname, icon="LOOP_BACK")
 
 
 def _grade_publication_gate():
@@ -5346,7 +5236,7 @@ class PGShaderGrade(bpy.types.ShaderNodeCustomGroup):
     bl_translation_context = localization.CONTEXT
     pg_linear: PointerProperty(type=PGLinearSettings)
     pg_tone: PointerProperty(type=PGToneSettings)
-    pg_color: PointerProperty(type=PGColorSettings)
+    pg_settings: PointerProperty(type=PGGradeSettings)
     pg_grade: PointerProperty(type=PGGradeData, poll=_poll_grade_data,
                               update=_selection_changed)
     pg_bake_image: PointerProperty(
@@ -5402,7 +5292,7 @@ class PGCompositorGrade(bpy.types.CompositorNodeCustomGroup):
     bl_translation_context = localization.CONTEXT
     pg_linear: PointerProperty(type=PGLinearSettings)
     pg_tone: PointerProperty(type=PGToneSettings)
-    pg_color: PointerProperty(type=PGColorSettings)
+    pg_settings: PointerProperty(type=PGGradeSettings)
     pg_grade: PointerProperty(type=PGGradeData, poll=_poll_grade_data,
                               update=_selection_changed)
     pg_bake_image: PointerProperty(
@@ -5460,7 +5350,7 @@ class PGShaderGradePerNode(bpy.types.ShaderNodeCustomGroup):
     __annotations__ = (
         _linear_setting_properties(animatable=True)
         | _tone_setting_properties(animatable=True)
-        | _color_setting_properties(animatable=True)
+        | _grade_setting_properties(animatable=True)
     )
 
     def init(self, _context):
@@ -5490,7 +5380,7 @@ class PGCompositorGradePerNode(bpy.types.CompositorNodeCustomGroup):
     __annotations__ = (
         _linear_setting_properties(animatable=True)
         | _tone_setting_properties(animatable=True)
-        | _color_setting_properties(animatable=True)
+        | _grade_setting_properties(animatable=True)
     )
 
     def init(self, _context):
@@ -5791,25 +5681,10 @@ def _show_gizmo_peak_menu(context, node):
     context.window_manager.popup_menu(draw, title=localization.tr("property.peak"))
 
 
-class PG_OT_color_notice(bpy.types.Operator):
-    bl_idname = "perceptual_grade.color_notice"
-    bl_label = localization.native("label.color_limited")
-    bl_options = {"INTERNAL"}
-
-    detail: StringProperty(options={"HIDDEN", "SKIP_SAVE"})
-
-    @classmethod
-    def description(cls, _context, properties):
-        return properties.detail
-
-    def execute(self, _context):
-        return {"CANCELLED"}
-
-
-class PG_OT_reset_color(bpy.types.Operator):
-    bl_idname = "perceptual_grade.reset_color"
-    bl_label = localization.native("operator.reset_color")
-    bl_description = localization.native("action.reset_color_description")
+class PG_OT_reset_grade_controls(bpy.types.Operator):
+    bl_idname = "perceptual_grade.reset_grade"
+    bl_label = localization.native("operator.reset_grade")
+    bl_description = localization.native("action.reset_grade_description")
     bl_translation_context = localization.CONTEXT
     bl_options = {"REGISTER", "UNDO"}
 
@@ -5825,10 +5700,10 @@ class PG_OT_reset_color(bpy.types.Operator):
         node = _output_node_from_context(context)
         if not _is_output_node(node):
             return {"CANCELLED"}
-        owner, settings = _color_settings_for_node(node)
+        owner, settings = _grade_settings_for_node(node)
         if settings is None or owner is None:
             return {"CANCELLED"}
-        _reset_color(settings)
+        _reset_grade_controls(settings)
         if _is_per_node_grade_node(node):
             _per_node_grade_changed(node)
         else:
@@ -6087,6 +5962,7 @@ class PG_PT_linear(bpy.types.Panel):
     bl_space_type = "NODE_EDITOR"
     bl_region_type = "UI"
     bl_category = localization.native("panel.category")
+    bl_order = 0
 
     @classmethod
     def poll(cls, context):
@@ -6151,6 +6027,7 @@ class PG_PT_tone(bpy.types.Panel):
     bl_space_type = "NODE_EDITOR"
     bl_region_type = "UI"
     bl_category = localization.native("panel.category")
+    bl_order = 2
 
     @classmethod
     def poll(cls, context):
@@ -6162,14 +6039,15 @@ class PG_PT_tone(bpy.types.Panel):
             _draw_tone_settings(node, self.layout)
 
 
-class PG_PT_color_warp(bpy.types.Panel):
-    bl_idname = "PG_PT_color_warp"
-    bl_label = localization.native("panel.color_warp")
+class PG_PT_warp(bpy.types.Panel):
+    bl_idname = "PG_PT_warp"
+    bl_label = localization.native("panel.warp")
     bl_space_type = "NODE_EDITOR"
     bl_region_type = "UI"
     bl_category = localization.native("panel.category")
     bl_translation_context = localization.CONTEXT
     bl_options = {"DEFAULT_CLOSED"}
+    bl_order = 1
 
     @classmethod
     def poll(cls, context):
@@ -6179,6 +6057,66 @@ class PG_PT_color_warp(bpy.types.Panel):
         node = _output_node_from_context(context)
         if _is_output_node(node):
             _draw_warp_settings(node, self.layout)
+
+
+class PG_PT_adaptance(bpy.types.Panel):
+    bl_idname = "PG_PT_adaptance"
+    bl_label = localization.native("panel.adaptance")
+    bl_space_type = "NODE_EDITOR"
+    bl_region_type = "UI"
+    bl_category = localization.native("panel.category")
+    bl_translation_context = localization.CONTEXT
+    bl_options = {"DEFAULT_CLOSED"}
+    bl_order = 3
+
+    @classmethod
+    def poll(cls, context):
+        return PG_PT_linear.poll(context)
+
+    def draw(self, context):
+        node = _output_node_from_context(context)
+        if _is_output_node(node):
+            _draw_adaptance_settings(node, self.layout)
+
+
+class PG_PT_appearance(bpy.types.Panel):
+    bl_idname = "PG_PT_appearance"
+    bl_label = localization.native("panel.appearance")
+    bl_space_type = "NODE_EDITOR"
+    bl_region_type = "UI"
+    bl_category = localization.native("panel.category")
+    bl_translation_context = localization.CONTEXT
+    bl_options = {"DEFAULT_CLOSED"}
+    bl_order = 4
+
+    @classmethod
+    def poll(cls, context):
+        return PG_PT_linear.poll(context)
+
+    def draw(self, context):
+        node = _output_node_from_context(context)
+        if _is_output_node(node):
+            _draw_appearance_settings(node, self.layout)
+
+
+class PG_PT_output(bpy.types.Panel):
+    bl_idname = "PG_PT_output"
+    bl_label = localization.native("panel.output")
+    bl_space_type = "NODE_EDITOR"
+    bl_region_type = "UI"
+    bl_category = localization.native("panel.category")
+    bl_translation_context = localization.CONTEXT
+    bl_options = {"DEFAULT_CLOSED"}
+    bl_order = 5
+
+    @classmethod
+    def poll(cls, context):
+        return PG_PT_linear.poll(context)
+
+    def draw(self, context):
+        node = _output_node_from_context(context)
+        if _is_output_node(node):
+            _draw_output_settings(node, self.layout)
 
 
 def convert_grade_node(node, target_kind):
@@ -6193,13 +6131,11 @@ def convert_grade_node(node, target_kind):
         return node
 
     owner = node.pg_grade if _is_shared_grade_node(node) else node
-    claims = (color_authoring.EMPTY_CLAIMS if owner is None
-              else _hue_claims(_color_controls(owner)))
-    values = (_LINEAR_DEFAULTS | TONE_DEFAULTS | _COLOR_DEFAULTS) if owner is None else {
+    values = (_LINEAR_DEFAULTS | TONE_DEFAULTS | _GRADE_DEFAULTS) if owner is None else {
         name: getattr(controls, name)
         for controls, fields in ((_linear_controls(owner), _LINEAR_FIELDS),
                                  (_tone_controls(owner), _TONE_FIELDS),
-                                 (_color_controls(owner), _COLOR_FIELDS))
+                                 (_grade_controls(owner), _GRADE_FIELDS))
         for name in fields
     }
     snapshot = _kernel_snapshot(node)
@@ -6262,14 +6198,11 @@ def convert_grade_node(node, target_kind):
         destination = grade if grade is not None else replacement
         for controls, fields in ((_linear_controls(destination), _LINEAR_FIELDS),
                                  (_tone_controls(destination), _TONE_FIELDS),
-                                 (_color_controls(destination), _COLOR_FIELDS)):
+                                 (_grade_controls(destination), _GRADE_FIELDS)):
             with _suspend(controls):
                 for field in fields:
                     setattr(controls, field, values[field])
-        _consume_color_authoring(_color_controls(destination),
-                                 color_authoring.Effects(claims=claims))
-
-        removed = ((*_LINEAR_FIELDS, *_TONE_FIELDS, *_COLOR_FIELDS)
+        removed = ((*_LINEAR_FIELDS, *_TONE_FIELDS, *_GRADE_FIELDS)
                    if target_kind == "DATABLOCK" else ())
         target_mapping = {}
         if target_kind == "DATABLOCK":
@@ -6278,8 +6211,8 @@ def convert_grade_node(node, target_kind):
                    for field in _LINEAR_FIELDS},
                 **{field: (grade, "pg_tone." + field)
                    for field in _TONE_FIELDS},
-                **{field: (grade, "pg_color." + field)
-                   for field in _COLOR_FIELDS},
+                **{field: (grade, "pg_settings." + field)
+                   for field in _GRADE_FIELDS},
             }
         else:
             target_mapping = {
@@ -6289,9 +6222,9 @@ def convert_grade_node(node, target_kind):
                 **{"pg_grade.pg_tone." + field:
                    (tree, replacement.path_from_id(field))
                    for field in _TONE_FIELDS},
-                **{"pg_grade.pg_color." + field:
+                **{"pg_grade.pg_settings." + field:
                    (tree, replacement.path_from_id(field))
-                   for field in _COLOR_FIELDS},
+                   for field in _GRADE_FIELDS},
             }
         animation = NodeAnimationConversion(
             tree, node, replacement, removed_properties=removed,
@@ -6522,8 +6455,6 @@ def _register_handlers():
 
 
 def _unregister_handlers():
-    _frame_color_keys.clear()
-    _frame_color_invalidations.clear()
     if _host_callbacks is None:
         raise RuntimeError("Grade host callbacks require the application router")
     errors = _host_callbacks.unregister_handlers("grade")
@@ -6554,7 +6485,7 @@ def register_scope(create_job, *, scheduler=None):
         raise RuntimeError("Grade services must be registered before Vectorscope")
     snapshot = partial(freeze_snapshot, bpy)
     vectorscope_ui.register(lambda: ScopeRuntime(
-        snapshot, _scope_linear_settings, _working_space,
+        snapshot, _working_space, grade_settings=_scope_grade_settings,
         create_job=create_job, gate=_grade_publication_gate,
         upstream_ready=_scope_upstream_ready,
         scheduler=scheduler, consistency_keys=_consistency_keys,
@@ -6562,6 +6493,7 @@ def register_scope(create_job, *, scheduler=None):
     ), begin=_begin_gizmo_gesture, edit=_edit_gizmo_gesture,
         finish=_end_color_gesture, cancel=_cancel_color_gesture,
         linear_settings=_scope_linear_settings, tone_settings=_scope_tone_settings,
+        appearance_settings=_scope_appearance_settings,
         peak_menu=_show_gizmo_peak_menu, timer_router=_host_callbacks,
         scheduler=scheduler)
 
@@ -6638,7 +6570,7 @@ def _register():
     classes = (
         PGLinearSettings,
         PGToneSettings,
-        PGColorSettings,
+        PGGradeSettings,
         PGGradeData,
         PGStackEntry,
         PGShaderGradeStack,
@@ -6656,8 +6588,7 @@ def _register():
         PG_OT_reset_directions,
         PG_OT_reset_tone,
         PG_OT_gizmo_set_peak,
-        PG_OT_color_notice,
-        PG_OT_reset_color,
+        PG_OT_reset_grade_controls,
         PG_OT_add_grade,
         PG_OT_convert_grade,
         PG_OT_add_stack,
@@ -6665,8 +6596,11 @@ def _register():
         PG_OT_new_stack_grade,
         PG_OT_gesture_router,
         PG_PT_linear,
+        PG_PT_warp,
         PG_PT_tone,
-        PG_PT_color_warp,
+        PG_PT_adaptance,
+        PG_PT_appearance,
+        PG_PT_output,
     )
     try:
         localization.register()

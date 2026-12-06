@@ -10,7 +10,7 @@ from .geometry import SLIDER_RANGES as _SLIDER_RANGES
 from .geometry import curve_point as _curve_point
 from .geometry import tone_anchor_levels as _tone_anchor_levels
 from .geometry import tone_model as _tone_model
-from .geometry import tone_peak_j as _tone_peak_j
+from .tone_scope import peak_j as _tone_peak_j
 
 
 _TEXTURES = {}
@@ -327,18 +327,22 @@ def _draw_tone_curve(rect, model, histogram, selected, scale, peak_j):
           8 * scale, _PALETTE["muted"], width, align=.5)
 
 
-def _draw_appearance(box, state, key, peak_j, tone, active_control):
+def _draw_appearance(box, state, key, peak_j, appearance_settings, active_control):
     rect, scale = box["appearance"], box["scale"]
     x, y, width, height = rect
     top, right = y + height, x + width
     left = box["rect"][0] + 12 * scale
     column_width = box["curve_title"][0] - left - 8 * scale
     compact = height < 55 * scale
-    appearance = None if state is None else state.appearance
+    distribution = None if state is None else state.appearance
     status = None if state is None else state.appearance_status
-    saturation_handle = geometry.saturation_crossover_point(rect, tone.saturation_crossover)
-    saturation_guide_x = geometry.saturation_crossover_guide_x(rect, tone)
-    tone_marker, above_peak = geometry.tone_crossover_point(rect, peak_j, tone.tone_crossover)
+    saturation_handle = geometry.saturation_pivot_point(
+        rect, appearance_settings.saturation_pivot,
+    )
+    saturation_guide_x = geometry.saturation_pivot_guide_x(rect, appearance_settings)
+    tone_marker, above_peak = geometry.tone_crossover_point(
+        rect, peak_j, appearance_settings.tone_crossover,
+    )
     _fill(rect, _PALETTE["plot"])
     if active_control in geometry.APPEARANCE_GAIN_FIELDS:
         highlighted = geometry.appearance_gain_regions(
@@ -364,13 +368,28 @@ def _draw_appearance(box, state, key, peak_j, tone, active_control):
     for _, py in lightness_ticks[1:]:
         guide.extend(((x, py), (right, py)))
     _lines(guide, _PALETTE["grid"], scale, cache=("appearance grid", rect, peak_j))
-    if appearance is not None:
-        appearance = appearance_scope.rescale(appearance, peak_j)
-        _draw_trace(rect, appearance.rgba, (key, "appearance"), additive=False)
+    if distribution is not None:
+        distribution = appearance_scope.rescale(distribution, peak_j)
+        _draw_trace(rect, distribution.rgba, (key, "appearance"), additive=False)
 
     _lines(((x, y), (x, top), (x, y), (right, y), (x, top), (right, top),
             (right, top), (right, y)), _PALETTE["outline"], scale,
            cache=("appearance outline", rect))
+
+    width_track = geometry.tone_crossover_width_track(rect, scale)
+    _width_x, width_y, _width_length, width_height = width_track
+    width_center_y = width_y + width_height * .5
+    width_min, width_max = geometry.TONE_CROSSOVER_WIDTH_RANGE
+    width_start = geometry.tone_crossover_width_point(rect, width_min, scale)[0]
+    width_end = geometry.tone_crossover_width_point(rect, width_max, scale)[0]
+    width_marker = geometry.tone_crossover_width_point(
+        rect, appearance_settings.tone_crossover_width, scale,
+    )
+    width_color = (*_PALETTE["orange"][:3], .95 if active_control == "tone_crossover_width" else .65)
+    width_stroke = (1.5 if active_control == "tone_crossover_width" else 1.) * scale
+    _lines(((width_start, width_center_y), (width_end, width_center_y)),
+           _PALETTE["outline"], 2 * scale)
+    _circle(width_marker, 3.5 * scale, width_color, width_stroke)
 
     last_label = y
     for tick, py in lightness_ticks:
@@ -406,7 +425,7 @@ def _draw_appearance(box, state, key, peak_j, tone, active_control):
                   y + height * .5 - 15 * scale, 8 * scale,
                   _PALETTE["muted"], width - 4 * scale, align=.5)
 
-    saturation_active = active_control == "saturation_crossover"
+    saturation_active = active_control == "saturation_pivot"
     saturation_color = (*_PALETTE["C"][:3], .92 if saturation_active else .46)
     saturation_stroke = (1.5 if saturation_active else 1.) * scale
     dash = 5 * scale
@@ -441,30 +460,41 @@ def _draw_appearance(box, state, key, peak_j, tone, active_control):
         if tone_active:
             message = localization.tr(
                 "gizmo.output_lightness_crossover",
-                value=f"{tone.tone_crossover:.2f}",
+                value=f"{appearance_settings.tone_crossover:.2f}",
             )
         elif saturation_active:
             message = localization.tr(
-                "gizmo.saturation_crossover",
-                value=f"{tone.saturation_crossover:.2f}",
+                "gizmo.saturation_pivot",
+                value=f"{appearance_settings.saturation_pivot:.2f}",
             )
-        else:
+        elif active_control == "tone_crossover_width":
             message = localization.tr(
                 "gizmo.appearance_gain",
-                name=localization.tr("property." + active_control),
-                value=f"{getattr(tone, active_control):+.2f}",
+                name=localization.tr("property.tone_crossover_width"),
+                value=f"×{appearance_settings.tone_crossover_width:.2f}",
             )
+        else:
+            value = getattr(appearance_settings, active_control)
+            name = localization.tr("property." + active_control)
+            if active_control in {"shadow_chroma", "highlight_chroma"}:
+                message = localization.tr(
+                    "gizmo.appearance_stops", name=name, value=f"{value:+.2f}",
+                )
+            else:
+                message = localization.tr(
+                    "gizmo.appearance_gain", name=name, value=f"×{value:.2f}",
+                )
         _, panel_y, panel_width, _ = box["rect"]
         _text(message, left, panel_y + 26 * scale, 9 * scale,
               _PALETTE["text"], panel_width - 24 * scale)
 
 
-def _draw_tone(box, state, key, linear, tone, selected, active_control):
+def _draw_tone(box, state, key, linear, tone, appearance, selected, active_control):
     scale = box["scale"]
     model = _tone_model(tone)
     peak_j = _tone_peak_j(tone)
     histogram = None if state is None else state.tone_histogram
-    _draw_appearance(box, state, key, peak_j, tone, active_control)
+    _draw_appearance(box, state, key, peak_j, appearance, active_control)
     _draw_tone_curve(box["curve"], model, histogram, selected, scale, peak_j)
     _slider(box["exposure"], "exposure", linear.exposure, scale, track=box["exposure_track"])
     _slider(box["fit"], "fit", tone.fit, scale, vertical=True, track=box["fit_track"])
@@ -496,7 +526,7 @@ def _draw_status(box, state):
           _PALETTE["orange" if failed else "muted"], width)
 
 
-def draw(region, box, state, key, stage, linear, tone, selected, active_control):
+def draw(region, box, state, key, stage, linear, tone, appearance, selected, active_control):
     """Draw only the supplied view, with GPU state restored on exit."""
     import gpu
     from mathutils import Matrix
@@ -516,7 +546,7 @@ def draw(region, box, state, key, stage, linear, tone, selected, active_control)
             if stage == "LINEAR":
                 _draw_linear(box, state, key, linear)
             else:
-                _draw_tone(box, state, key, linear, tone, selected, active_control)
+                _draw_tone(box, state, key, linear, tone, appearance, selected, active_control)
             _draw_status(box, state)
     finally:
         gpu.state.blend_set(blend)

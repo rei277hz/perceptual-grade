@@ -1,9 +1,9 @@
-"""Stage 1+2 appearance samples and the Tone Curve lightness histogram."""
+"""Tone Curve lightness histogram from final Grade appearance samples."""
 
 import numpy as np
 
-from ...color_core.modcam16 import encode_cones, signed_hk
-from ...kernel.prepare import nits_to_j, prepare_tone
+from ...color_core.modcam16 import signed_hk
+from ...kernel.prepare import nits_to_j
 
 
 _HISTOGRAM_BINS = 128
@@ -14,27 +14,8 @@ def peak_j(tone):
     return float(nits_to_j(tone.peak_nits, tone.reference_nits))
 
 
-def stage2_appearance(rgba, linear, tone):
-    """Return every valid source pixel after Stage 1 and Stage 2, before Stage 3."""
-    tone = prepare_tone(tone)
-    pixels = np.asarray(rgba, dtype=np.float64)
-    if pixels.ndim != 3 or pixels.shape[-1] != 4 or min(pixels.shape[:2]) < 1:
-        raise ValueError("Tone scope input must be a nonempty RGBA image")
-    valid = np.isfinite(pixels).all(axis=-1) & (pixels[..., 3] > 0.)
-    output = np.zeros(pixels.shape, dtype=np.float64)
-    if np.any(valid):
-        samples = pixels[valid]
-        cones = samples[:, :3] @ linear.linear_to_cones.T
-        encoded = encode_cones(cones, constants=(tone.fl, tone.aw))
-        points = np.concatenate((encoded.ja[..., None], encoded.q[..., 1:]), axis=-1)
-        output[valid, :3] = tone.forward(points)
-        output[valid, 3] = samples[:, 3]
-    output.setflags(write=False)
-    return output
-
-
 def histogram(appearance, tone):
-    """Bin alpha-weighted lightness from pre-Stage-3 appearance pixels."""
+    """Bin alpha-weighted lightness from final Grade appearance pixels."""
     maximum = peak_j(tone)
     pixels = np.asarray(appearance, dtype=np.float64)
     valid = np.isfinite(pixels).all(axis=-1) & (pixels[..., 3] > 0.)
@@ -50,7 +31,3 @@ def histogram(appearance, tone):
     return histogram
 
 
-def analyze(rgba, linear, tone):
-    """Bin alpha-weighted lightness after Linear and Stage 2."""
-    appearance = stage2_appearance(rgba, linear, tone)
-    return histogram(appearance, tone)

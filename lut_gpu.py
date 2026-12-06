@@ -13,19 +13,14 @@ import numpy as np
 from .kernel import lut
 from .kernel.settings import stack_directions
 from .kernel.stage2_parameters import (
-    MATRIX_BLUE_SLOT, MATRIX_NEUTRAL_SLOT, MATRIX_RED_SLOT, prepare_parameters,
+    MATRIX_BLUE_SLOT, MATRIX_NEUTRAL_SLOT, MATRIX_RED_SLOT,
+    OUTPUT_MATRIX_ROW_SLOTS, prepare_parameters,
 )
 from .lut_shader import grade_source
 
 
 DISPATCH_SAMPLES = 4096
 _LOCAL_SIZE = 64
-_ROLE_SAMPLERS = {
-    "parameter": "grade_parameters",
-    "web": "grade_web",
-    "web_toe": "grade_web_toe",
-    "adaptance": "grade_adaptance",
-}
 
 
 @dataclass(frozen=True)
@@ -38,35 +33,32 @@ class PreparedStack:
 
 
 def _signature(settings, space, directions):
-    from .kernel.color_resolution import COLOR_RESOLUTION_SCHEMA
-
-    payload = ("forward-stack", lut.STACK_COMPOSITION_SCHEMA, COLOR_RESOLUTION_SCHEMA,
-               space, tuple(asdict(item) for item in settings))
+    payload = ("six-stage-stack", lut.STACK_COMPOSITION_SCHEMA, space,
+               tuple(asdict(item) for item in settings))
     if "INVERSE" in directions:
         payload += (lut.STACK_INVERSE_SCHEMA, directions)
     return hashlib.sha256(json.dumps(payload, sort_keys=True, separators=(",", ":"),
                                      allow_nan=False).encode("utf8")).hexdigest()
 
 
-def _parameters(prepared, from_lut):
-    """Stack each fixed-shape role by grade, preserving the shared bundle ABI."""
-    roles = {role: [] for role in _ROLE_SAMPLERS}
+def _parameters(prepared, to_lut, from_lut):
+    """Bind each Grade's input and output conversion to the fixed ACEScg cube."""
+    rows = []
     for grade in prepared:
-        if grade.table is None or grade.table.cells != 256 or grade.boundary is None:
-            raise ValueError("Stack grading requires a complete Grade preparation")
         parameters = grade.parameters or prepare_parameters(grade)
-        for role in roles:
-            pixels = parameters.roles[role]
-            if role == "parameter":
-                pixels = pixels.copy()
-                packed = _neutral_columns(grade.linear_to_cones @ from_lut)
-                pixels[0, (MATRIX_RED_SLOT, MATRIX_NEUTRAL_SLOT, MATRIX_BLUE_SLOT), :3] = packed
-            if not np.isfinite(pixels).all():
-                raise ValueError("Stack grading parameters must be finite float32")
-            roles[role].append(pixels)
-    return {role: (np.concatenate(pixels, axis=0) if pixels
-                   else np.zeros((1, 1, 4), dtype=np.float32))
-            for role, pixels in roles.items()}
+        pixels = parameters.pixels.copy()
+        input_matrix = grade.linear_to_cones @ from_lut
+        output_matrix = to_lut @ grade.from_cones
+        pixels[0, (MATRIX_RED_SLOT, MATRIX_NEUTRAL_SLOT, MATRIX_BLUE_SLOT), :3] = (
+            _neutral_columns(input_matrix)
+        )
+        pixels[0, OUTPUT_MATRIX_ROW_SLOTS, :3] = output_matrix
+        neutral_gain = math.fsum(float(value) for value in output_matrix.flat) / 3.0
+        pixels[0, OUTPUT_MATRIX_ROW_SLOTS, 3] = neutral_gain
+        if not np.isfinite(pixels).all():
+            raise ValueError("Stack conversion matrices must be finite float32")
+        rows.append(pixels)
+    return np.concatenate(rows)
 
 
 def _neutral_columns(matrix):
@@ -80,27 +72,18 @@ def _neutral_columns(matrix):
 
 
 def _inverse_transforms(prepared, directions, from_lut):
-    """Invert the Linear coefficients the forward shader actually receives."""
+    """Store Linear inverses in the coefficient form used by stack_value."""
     linear = tuple(grade.linear_to_cones @ from_lut for grade in prepared)
-    effective = []
-    for matrix in linear:
-        red, neutral, blue = _neutral_columns(matrix).astype(np.float64)
-        effective.append(np.column_stack((red, neutral - red - blue, blue)))
     pixels = np.zeros((len(linear), 3, 4), dtype=np.float32)
     for index, direction in enumerate(directions):
         if direction != "INVERSE":
             continue
-        matrix = effective[index]
-        if np.linalg.matrix_rank(linear[index]) != 3 or np.linalg.matrix_rank(matrix) != 3:
+        red, neutral, blue = _neutral_columns(linear[index]).astype(np.float64)
+        matrix = np.column_stack((red, neutral - red - blue, blue))
+        if (np.linalg.matrix_rank(linear[index]) != 3
+                or np.linalg.matrix_rank(matrix) != 3):
             raise ValueError(f"Inverse Grade {index + 1} has a singular Linear transform")
-        transform = np.linalg.inv(matrix)
-        if index + 1 < len(linear) and directions[index + 1] == "FORWARD":
-            if np.array_equal(matrix, effective[index + 1]):
-                # Zero w denotes an exact appearance handoff.
-                continue
-            transform = effective[index + 1] @ transform
-        pixels[index, :, :3] = _neutral_columns(transform)
-        pixels[index, 0, 3] = 1.0
+        pixels[index, :, :3] = _neutral_columns(np.linalg.inv(matrix))
     return pixels
 
 
@@ -109,9 +92,8 @@ class StackGPUBackend:
 
     def __init__(self):
         self._gpu = None
-        self._shader = None
+        self._shaders = {}
         self._edge_shader = None
-        self._source = None
 
     def create_prepared(self, prepared, working_space, progressive, *, settings=(), directions=None):
         _require_main_thread()
@@ -124,43 +106,43 @@ class StackGPUBackend:
             _inverse_transforms(prepared, directions, basis[1])
             if "INVERSE" in directions else None
         )
-        boundary = prepared[0].boundary if prepared else None
-        self._ensure_shader(boundary, inverse_transforms is not None)
+        if len(settings) != len(prepared):
+            raise ValueError("Each prepared Grade requires its settings snapshot")
+        shaders = {}
+        for direction in set(directions or ("FORWARD",)):
+            shaders[direction] = self._ensure_shader(bool(prepared), direction == "INVERSE")
         return StackLUTBaker(
             self, prepared, working_space, progressive, tuple(settings), directions,
-            basis, inverse_transforms,
+            basis, inverse_transforms, shaders,
         )
 
-    def _ensure_shader(self, boundary, mixed):
+    def _ensure_shader(self, has_grades, mixed):
         import gpu
 
         _require_main_thread()
         gpu.init()
         if not gpu.capabilities.compute_shader_support_get():
             raise RuntimeError("Grade Stack LUT baking requires GPU compute shaders")
-        source = (grade_source(boundary) if boundary is not None
-                  else "vec3 grade_value(vec3 value, int final_grade) { return value; }")
+        source = (grade_source() if has_grades
+                  else "#define EMPTY_STACK")
         if mixed:
             source = "#define STACK_INVERSE\n" + source
-        if self._source == source and self._shader is not None:
-            return
+        if source in self._shaders:
+            return self._shaders[source]
         info = gpu.types.GPUShaderCreateInfo()
         info.local_group_size(_LOCAL_SIZE, 1, 1)
-        samplers = ("axis_values", "input_values", "boundary_seed", *_ROLE_SAMPLERS.values())
-        if mixed:
-            samplers += ("inverse_transforms",)
+        samplers = ("axis_values", "input_values")
+        if has_grades:
+            samplers += ("grade_parameters",)
         for binding, name in enumerate(samplers):
             info.sampler(binding, "FLOAT_2D", name)
         info.image(0, "RGBA32F", "FLOAT_2D", "output_pixels", qualifiers={"WRITE"})
-        for name in ("cube_size", "sample_start", "sample_count", "output_width",
-                     "grade_index", "first_grade", "final_grade"):
+        if has_grades:
+            info.push_constant("INT", "grade_index")
+        for name in ("cube_size", "sample_start", "sample_count", "output_width", "first_grade"):
             info.push_constant("INT", name)
-        if mixed:
-            info.image(1, "R32F", "FLOAT_2D", "inverse_errors", qualifiers={"WRITE"})
-            for name in ("inverse_grade", "appearance_input", "appearance_output"):
-                info.push_constant("INT", name)
         info.compute_source(source + _VALUE_SHADER)
-        self._shader = gpu.shader.create_from_info(info)
+        shader = gpu.shader.create_from_info(info)
         if self._edge_shader is None:
             edge = gpu.types.GPUShaderCreateInfo()
             edge.local_group_size(_LOCAL_SIZE, 1, 1)
@@ -171,21 +153,23 @@ class StackGPUBackend:
             edge.compute_source(_EDGE_SHADER)
             self._edge_shader = gpu.shader.create_from_info(edge)
         self._gpu = gpu
-        self._source = source
+        self._shaders[source] = shader
+        return shader
 
     def close(self):
         _require_main_thread()
-        self._shader = self._edge_shader = self._gpu = self._source = None
+        self._shaders.clear()
+        self._edge_shader = self._gpu = None
 
 
 class StackLUTBaker:
     """Dispatch ordered complete grades, then derive actual grid edge vectors."""
 
     def __init__(self, backend, prepared, space, progressive, settings, directions,
-                 basis, inverse_transforms):
+                 basis, inverse_transforms, shaders):
         self.backend = backend
         self.prepared = prepared
-        self.shader = backend._shader
+        self.shaders = shaders
         self.to_lut, self.from_lut = basis
         self.signature = _signature(settings, space, directions)
         self.space = space
@@ -197,8 +181,7 @@ class StackLUTBaker:
         self.cursor = self._grade = 0
         self._edges = False
         self._output = self._values = self._axis_texture = None
-        self._parameter_textures = {}
-        self._boundary_texture = self._inverse_texture = self._inverse_errors = None
+        self._parameter_texture = None
         self._readback_pending = self._closed = False
         self.texture_allocation_seconds = {"preview": 0.0, "full": 0.0}
         self.readback_seconds = {"preview": 0.0, "full": 0.0}
@@ -218,14 +201,13 @@ class StackLUTBaker:
         )
 
     def _create_resources(self, inverse_transforms):
-        self._parameter_textures = {
-            role: self._texture(pixels)
-            for role, pixels in _parameters(self.prepared, self.from_lut).items()
-        }
-        pixels = self.prepared[0].boundary.pixels if self.prepared else np.zeros((2, 2, 4), np.float32)
-        self._boundary_texture = self._texture(pixels)
-        if inverse_transforms is not None:
-            self._inverse_texture = self._texture(inverse_transforms)
+        if self.prepared:
+            parameters = _parameters(self.prepared, self.to_lut, self.from_lut)
+            if inverse_transforms is not None:
+                inverse_start = parameters.shape[1]
+                parameters = np.pad(parameters, ((0, 0), (0, 3), (0, 0)))
+                parameters[:, inverse_start:, :] = inverse_transforms
+            self._parameter_texture = self._texture(parameters)
 
     def _create_phase(self):
         phase = "preview" if self.size == lut.PREVIEW_SIZE else "full"
@@ -246,9 +228,6 @@ class StackLUTBaker:
             (lut.ATLAS_WIDTH, lut.atlas_height(self.size)), format="RGBA32F",
         )
         if self._mixed:
-            self._inverse_errors = gpu.types.GPUTexture(
-                (lut.ATLAS_WIDTH, height), format="R32F",
-            )
             self._inverse_max_residual = 0.0
             self._inverse_approximate = np.zeros(self.sample_count, dtype=bool)
         self.texture_allocation_seconds[phase] += time.perf_counter() - started
@@ -278,33 +257,19 @@ class StackLUTBaker:
 
         count = min(DISPATCH_SAMPLES, self.sample_count - self.cursor)
         gpu = self.backend._gpu
-        shader = self.backend._edge_shader if self._edges else self.shader
+        direction = "FORWARD" if self._edges or not self.directions else self.directions[self._grade]
+        inverse = direction == "INVERSE"
+        shader = self.backend._edge_shader if self._edges else self.shaders[direction]
         shader.bind()
-        inverse = False
         if self._edges:
             shader.uniform_sampler("input_values", self._values[(self._grade - 1) % 2])
             shader.image("output_pixels", self._output)
         else:
             shader.uniform_sampler("axis_values", self._axis_texture)
             shader.uniform_sampler("input_values", self._values[(self._grade + 1) % 2])
-            for role, sampler in _ROLE_SAMPLERS.items():
-                shader.uniform_sampler(sampler, self._parameter_textures[role])
-            shader.uniform_sampler("boundary_seed", self._boundary_texture)
             if self.prepared:
+                shader.uniform_sampler("grade_parameters", self._parameter_texture)
                 shader.uniform_int("grade_index", self._grade)
-                shader.uniform_int("final_grade", int(self._grade == len(self.prepared) - 1))
-            if self._mixed:
-                grade, directions = self._grade, self.directions
-                inverse = directions[grade] == "INVERSE"
-                shader.uniform_int("inverse_grade", int(inverse))
-                shader.uniform_int("appearance_input", int(
-                    grade > 0 and directions[grade - 1] != directions[grade],
-                ))
-                shader.uniform_int("appearance_output", int(
-                    grade + 1 < len(directions) and directions[grade + 1] != directions[grade],
-                ))
-                shader.uniform_sampler("inverse_transforms", self._inverse_texture)
-                shader.image("inverse_errors", self._inverse_errors)
             shader.uniform_int("first_grade", int(self._grade == 0))
             shader.image("output_pixels", self._values[self._grade % 2])
         for name, value in (("cube_size", self.size), ("sample_start", self.cursor),
@@ -318,8 +283,8 @@ class StackLUTBaker:
                 self._readback_pending = True
             else:
                 if inverse:
-                    errors = np.asarray(self._inverse_errors.read(), dtype=np.float32)
-                    errors = errors.reshape(-1)[:self.sample_count]
+                    rgba = np.asarray(self._values[self._grade % 2].read(), dtype=np.float32)
+                    errors = rgba.reshape(-1, 4)[:self.sample_count, 3]
                     maximum = float(np.max(errors))
                     if not math.isfinite(maximum):
                         raise ArithmeticError(f"Could not solve a finite inverse for Grade {self._grade + 1}")
@@ -350,8 +315,7 @@ class StackLUTBaker:
     def close(self):
         _require_main_thread()
         self._output = self._values = self._axis_texture = None
-        self._parameter_textures.clear()
-        self._boundary_texture = self._inverse_texture = self._inverse_errors = None
+        self._parameter_texture = None
         self._closed = True
 
 
@@ -361,54 +325,6 @@ def _require_main_thread():
 
 
 _VALUE_SHADER = r"""
-#ifdef STACK_INVERSE
-float stack_failure() {
-    return uintBitsToFloat(0x7f800000u);
-}
-
-vec3 inverse_transform(vec3 cones, vec4 first_column, int index) {
-    vec3 neutral = texelFetch(inverse_transforms, ivec2(1, index), 0).xyz;
-    vec3 third_column = texelFetch(inverse_transforms, ivec2(2, index), 0).xyz;
-    return first_column.xyz * (cones.x - cones.y) + third_column * (cones.z - cones.y)
-         + neutral * cones.y;
-}
-
-vec4 stack_value(vec4 value, out float residual) {
-    residual = 0.0;
-    if (any(isinf(value)) || any(isnan(value))) {
-        residual = stack_failure();
-        return vec4(stack_failure());
-    }
-    if (inverse_grade != 0) {
-        vec4 solved = stack_inverse(value, appearance_input != 0, residual);
-        if (appearance_output != 0) return solved;
-        vec4 first_column = texelFetch(inverse_transforms, ivec2(0, grade_index), 0);
-        vec3 cones = stack_decode_cones(solved);
-        if (any(isinf(cones)) || any(isnan(cones))) return vec4(stack_failure());
-        return vec4(inverse_transform(cones, first_column, grade_index), 1.0);
-    }
-    vec4 entered;
-    if (appearance_input == 0) {
-        if (appearance_output == 0) return vec4(grade_value(value.xyz, final_grade), 1.0);
-        entered = stack_enter(value.xyz);
-    } else {
-        entered = value;
-        int previous = grade_index - 1;
-        vec4 first_column = texelFetch(inverse_transforms, ivec2(0, previous), 0);
-        if (first_column.w != 0.0) {
-            vec3 cones = stack_decode_cones(entered);
-            if (any(isinf(cones)) || any(isnan(cones))) return vec4(stack_failure());
-            cones = inverse_transform(cones, first_column, previous);
-            if (any(isinf(cones)) || any(isnan(cones))) return vec4(stack_failure());
-            entered = stack_encode(cones);
-        }
-    }
-    vec4 graded = stack_grade(entered);
-    if (appearance_output != 0) return graded;
-    vec3 color = final_grade != 0 ? stack_project(graded) : stack_decode(graded);
-    return vec4(color, 1.0);
-}
-#endif
 
 void main() {
     int local_index = int(gl_GlobalInvocationID.x);
@@ -426,14 +342,15 @@ void main() {
     } else {
         value = texelFetch(input_values, pixel, 0);
     }
+#ifndef EMPTY_STACK
+    if (!any(isinf(value)) && !any(isnan(value))) {
 #ifdef STACK_INVERSE
-    float residual;
-    value = stack_value(value, residual);
-    if (inverse_grade != 0) imageStore(inverse_errors, pixel, vec4(residual));
+        float residual;
+        vec3 solved = stack_inverse(value.xyz, residual);
+        value = vec4(solved, residual);
 #else
-    // Carry a failed decode through to readback without evaluating another Grade.
-    if (grade_index >= 0 && !any(isinf(value)) && !any(isnan(value))) {
-        value = vec4(grade_value(value.xyz, final_grade), 1.0);
+        value = vec4(grade_value(value.xyz), 1.0);
+#endif
     }
 #endif
     imageStore(output_pixels, pixel, value);

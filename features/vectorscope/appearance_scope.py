@@ -1,4 +1,4 @@
-"""Density and hue of appearance after Stage 1+2, before Stage 3."""
+"""Density and hue analysis for final Grade appearance coordinates."""
 
 from dataclasses import dataclass
 from functools import lru_cache
@@ -110,7 +110,7 @@ def _trace(mass, hue_vector):
 
 
 def analyze(rgba, peak_j):
-    """Plot pre-Stage-3 (J_A, a, b, alpha) samples using the selected peak range."""
+    """Plot final (J_A, a, b, alpha) samples using the selected peak range."""
     pixels = np.asarray(rgba, dtype=np.float64)
     if pixels.ndim != 3 or pixels.shape[-1] != 4 or min(pixels.shape[:2]) < 1:
         raise ValueError("Appearance scope input must be a nonempty RGBA image")

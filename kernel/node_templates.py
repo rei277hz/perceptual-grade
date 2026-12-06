@@ -11,7 +11,6 @@ from dataclasses import dataclass
 import hashlib
 import json
 from importlib import resources
-import math
 from pathlib import Path
 from typing import Mapping, Optional
 
@@ -36,7 +35,7 @@ from .stage2_parameters import (
 # The receipt payload changed from raw socket values to effective socket
 # contracts.  Keep the manifest version distinct so stale generated assets
 # fail explicitly instead of being interpreted with the new canonicalization.
-SCHEMA = 7
+SCHEMA = 9
 MANIFEST_NAME = "node_templates.json"
 BLEND_NAME = "node_templates.blend"
 STACK_SHADER_NAME = "grade_stack.glsl"
@@ -56,8 +55,6 @@ TEMPLATE_SLOT = "_pg_template_slot"
 
 SLOT_PARAMETER_0 = "parameter:0"
 SLOT_PARAMETER_1 = "parameter:1"
-SLOT_BOUNDARY = "boundary"
-SLOT_ADAPTANCE_INVERSE = "adaptance_inverse"
 SLOT_LUT = "lut"
 SLOT_BASIS = "basis"
 SLOT_CONFIG = "config"
@@ -78,8 +75,6 @@ BAKE_LIVE = "_pg_next_bake_live"
 BAKE_READER = "_pg_next_bake_reader"
 FALLBACK_KERNEL = "_perceptual_grade_fallback_kernel"
 FALLBACK_MODE = "_perceptual_grade_fallback_mode"
-GRADE_BOUNDARY_CONTENT = "_perceptual_grade_boundary_content_sha256"
-GRADE_ADAPTANCE_INVERSE_CONTENT = "_perceptual_grade_adaptance_inverse_content_sha256"
 
 
 class TemplateAssetError(RuntimeError):
@@ -243,42 +238,8 @@ def grade_parameter_bindings_valid(tree, active_bank, role_bundles):
         return False
 
 
-def _fixed_grade_images(tree, record):
-    """Resolve the private immutable images and verify each reader's binding."""
-    from .boundary import SEED_HIGH_CELLS, SEED_HUE_CELLS, SEED_LOW_CELLS
-    from .layouts import ADAPTANCE_LOOKUP_CELLS, LAYOUT_SCHEMA
-
-    fixed_images = [
-        (SLOT_BOUNDARY, GRADE_BOUNDARY_CONTENT,
-         (SEED_HUE_CELLS + 1, SEED_LOW_CELLS + SEED_HIGH_CELLS + 1)),
-    ]
-    if tree.bl_idname == "ShaderNodeTree":
-        inverse_size = ADAPTANCE_LOOKUP_CELLS + 1
-        fixed_images.append(
-            (SLOT_ADAPTANCE_INVERSE, GRADE_ADAPTANCE_INVERSE_CONTENT,
-             (inverse_size, inverse_size))
-        )
-    for slot, receipt, size in fixed_images:
-        readers = tuple(tree.nodes[name] for name in record.slots.get(slot, ()))
-        image = readers[0].image if readers else None
-        if (image is None or any(node.image != image for node in readers)
-                or image.library is not None or image.packed_file is None
-                or image.is_dirty or not image.is_float
-                or image.source not in {"FILE", "GENERATED"}
-                or image.colorspace_settings.name != "Non-Color"
-                or image.alpha_mode != "CHANNEL_PACKED"
-                or image.use_half_precision or image.channels != 4
-                or tuple(image.size) != size):
-            raise TemplateAssetError(f"Grade template has an invalid {slot} image")
-        if (slot == SLOT_ADAPTANCE_INVERSE
-                and (image.get("perceptual_grade_nodes_field_role") != slot
-                     or image.get("perceptual_grade_nodes_field_schema") != LAYOUT_SCHEMA)):
-            raise TemplateAssetError("Grade template has an invalid Adaptance inverse field marker")
-        yield receipt, image
-
-
 def validate_grade_template(tree, *, store=None):
-    """Verify the manifest topology and the pixels of both fixed Grade images."""
+    """Verify the manifest topology of a current Grade template."""
     try:
         if (tree is None or tree.library is not None
                 or tree.get("_perceptual_grade_stage2_complete") is not True):
@@ -286,17 +247,9 @@ def validate_grade_template(tree, *, store=None):
         store = _STORE if store is None else store
         record = store.record(TemplateVariant("grade", tree.bl_idname))
         _validate_tree(tree, record)
-        return all(tree.get(receipt) == _image_content_sha256(image)
-                   for receipt, image in _fixed_grade_images(tree, record))
+        return True
     except (AttributeError, KeyError, ReferenceError, RuntimeError, TypeError, ValueError):
         return False
-
-
-def _finite(value, label):
-    result = float(value)
-    if not math.isfinite(result):
-        raise TemplateAssetError(f"Template context is not finite: {label}")
-    return result
 
 
 def _plain(value):
@@ -538,7 +491,7 @@ def load_manifest(package=None, name=MANIFEST_NAME):
     manifest = _read_json(package, name)
     if not isinstance(manifest, Mapping) or manifest.get("schema") != SCHEMA:
         raise TemplateAssetError(f"Unsupported template manifest schema: {name}")
-    for field in ("blend_sha256", "shader_sha256", "shader_context", "variants"):
+    for field in ("blend_sha256", "shader_sha256", "variants"):
         if field not in manifest:
             raise TemplateAssetError(f"Template manifest is missing {field}")
     if (not isinstance(manifest["blend_sha256"], str)
@@ -562,6 +515,19 @@ def load_manifest(package=None, name=MANIFEST_NAME):
     return manifest, records
 
 
+def shader_source(*, package=None, name=STACK_SHADER_NAME):
+    """Load the generated Stack shader after checking its manifest digest."""
+    package = __package__ if package is None else package
+    manifest, _ = load_manifest(package)
+    source = _read_bytes(package, name)
+    if _digest(source) != manifest["shader_sha256"]:
+        raise TemplateAssetError("Generated Stack shader digest mismatch")
+    try:
+        return source.decode("utf-8")
+    except UnicodeDecodeError as error:
+        raise TemplateAssetError(f"Generated Stack shader is not UTF-8: {name}") from error
+
+
 def _variant_record(records, variant):
     try:
         record = records[variant.key]
@@ -573,15 +539,6 @@ def _variant_record(records, variant):
             variant.mode, variant.vector):
         raise TemplateAssetError(f"Template context mismatch for {variant.key}")
     return record
-
-
-def _check_context(manifest, prepared):
-    context = manifest.get("shader_context")
-    if not isinstance(context, Mapping) or set(context) != {"fl", "aw", "gamma"}:
-        raise TemplateAssetError("Generated appearance context is incomplete")
-    for field in ("fl", "aw", "gamma"):
-        if _finite(context[field], field) != _finite(getattr(prepared, field), field):
-            raise TemplateAssetError(f"Generated appearance context mismatch: {field}")
 
 
 def _validate_tree(tree, record, *, source=False):
@@ -647,11 +604,8 @@ class TemplateStore:
     def _verify_assets(self):
         manifest, _ = self._contract()
         blend_digest = _digest(_read_bytes(self.package, self.blend_name))
-        shader_digest = _digest(_read_bytes(self.package, STACK_SHADER_NAME))
         if blend_digest != manifest["blend_sha256"]:
             raise TemplateAssetError("Node-template blend digest mismatch")
-        if shader_digest != manifest["shader_sha256"]:
-            raise TemplateAssetError("Generated Stack shader digest mismatch")
 
     def append(self, variant, *, retire=None):
         """Append exactly one private group and validate the returned ID."""
@@ -818,11 +772,8 @@ def instantiate_grade(prepared, tree_type, parameter_images=None, active_bank=0,
         raise TemplateAssetError("Grade publication metadata is invalid")
     store = _STORE if store is None else store
     if (getattr(prepared, "table", None) is None
-            or getattr(prepared, "boundary", None) is None
             or prepared.tone.reference != 203.):
-        raise TemplateAssetError("Grade templates require complete Tone and boundary preparation")
-    _check_context(store._contract()[0], prepared)
-    _check_context(store._contract()[0], prepared.boundary)
+        raise TemplateAssetError("Grade templates require complete Tone preparation")
     variant = TemplateVariant("grade", tree_type)
     record = store.record(variant)
     appended = store.append(variant, retire=retire)
@@ -833,11 +784,6 @@ def instantiate_grade(prepared, tree_type, parameter_images=None, active_bank=0,
         images.extend(image for primary in banks
                       for image in parameter_bank_images(primary).values())
         borrowed.extend(borrowed_banks)
-        # Static readers arrive bound to packed images in the authenticated
-        # library. All readers for a role share one image in this instance.
-        for receipt, image in _fixed_grade_images(tree, record):
-            image["_perceptual_grade_image"] = True
-            tree[receipt] = _image_content_sha256(image)
         bindings = {}
         for bank, primary in enumerate(banks):
             for role, image in parameter_bank_images(primary).items():
@@ -1113,29 +1059,12 @@ def validate_stack_instance(tree, *, deep=True, store=None):
         return False
 
 
-def shader_source(boundary=None, *, package=None, name=STACK_SHADER_NAME):
-    package = __package__ if package is None else package
-    manifest, _ = load_manifest(package)
-    actual = _digest(_read_bytes(package, name))
-    if actual != manifest["shader_sha256"]:
-        raise TemplateAssetError("Generated Stack shader digest mismatch")
-    context = manifest.get("shader_context", {})
-    if not isinstance(context, Mapping):
-        raise TemplateAssetError("Generated Stack shader context is invalid")
-    if boundary is not None:
-        _check_context(manifest, boundary)
-    try:
-        return _read_bytes(package, name).decode("utf-8")
-    except UnicodeDecodeError as error:
-        raise TemplateAssetError(f"Generated Stack shader is not UTF-8: {name}") from error
-
-
 def reset_cache():
     _STORE.clear()
 
 
 __all__ = (
-    "BLEND_NAME", "MANIFEST_NAME", "STACK_SHADER_NAME", "SCHEMA",
+    "BLEND_NAME", "MANIFEST_NAME", "SCHEMA", "STACK_SHADER_NAME",
     "TemplateAssetError", "TemplateInstance", "TemplateRecord", "TemplateStore",
     "TemplateVariant", "instantiate_grade", "instantiate_stack",
     "instantiate_wrapper", "instantiate_fallback", "load_manifest", "reset_cache", "shader_source",

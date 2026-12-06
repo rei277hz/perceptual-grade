@@ -10,7 +10,7 @@ from typing import TYPE_CHECKING
 import bpy
 
 from ...kernel.prepare import nits_to_j
-from ...kernel.settings import D65, LinearSettings
+from ...kernel.settings import AppearanceSettings, D65
 from ...kernel.tone_ui import TONE_DEFAULTS, TONE_LEVEL_FIELDS, TONE_LIMITS, _j_to_nits
 from ...runtime import timing_recording
 from . import editor, geometry
@@ -26,7 +26,7 @@ if TYPE_CHECKING:
 _POINTER_BUTTONS = {"LEFTMOUSE", "MIDDLEMOUSE", "RIGHTMOUSE", "BUTTON4MOUSE",
                     "BUTTON5MOUSE", "BUTTON6MOUSE", "BUTTON7MOUSE", "PEN", "ERASER"}
 _POINTER_MOVES = {"MOUSEMOVE", "INBETWEEN_MOUSEMOVE"}
-_CROSSOVERS = {"saturation_crossover", "tone_crossover"}
+_CROSSOVERS = {"saturation_pivot", "tone_crossover", "tone_crossover_width"}
 _APPEARANCE_CONTROLS = _CROSSOVERS | geometry.APPEARANCE_GAIN_FIELDS
 
 
@@ -38,6 +38,7 @@ class GestureCallbacks:
     cancel: Callable
     linear_settings: Callable
     tone_settings: Callable
+    appearance_settings: Callable
     peak_menu: Callable
 
 
@@ -45,7 +46,7 @@ class GestureCallbacks:
 class _WhiteControl:
     receipt: "WhiteDragReceipt"
     model: WhiteDrag
-    linear: LinearSettings
+    source_xy: tuple[float, float]
 
 
 @dataclass
@@ -60,11 +61,11 @@ class _Drag:
     fields: tuple[str, ...] = ()
     values: tuple[float, ...] = ()
     white: _WhiteControl | None = None
+    pivot_guide: bool = False
     last: tuple | None = None
     token: int | None = None
     panel_position: tuple | None = None
     panel_size: float | tuple | None = None
-    saturation_segment: bool = False
 
 
 def _tone_hit(rect, point, model, selected, scale, peak_j):
@@ -92,7 +93,7 @@ def _control_cursor(stage, mode):
     if (mode in {"fit", "tone_crossover"} or mode.startswith("balance_")
             or (mode == "exposure" and stage == "LINEAR")):
         return "SCROLL_Y"
-    if (mode in {"curve", "exposure", "saturation_crossover"}
+    if (mode in {"curve", "exposure", "saturation_pivot", "tone_crossover_width"}
             or mode in geometry.APPEARANCE_GAIN_FIELDS):
         return "SCROLL_X"
     return None
@@ -129,7 +130,7 @@ class Interaction:
         drag = self.drags.get(key[0])
         return drag is not None and drag.key == key and drag.token is not None
 
-    def active_appearance_control(self, key, box, tone):
+    def active_appearance_control(self, key, box, tone, appearance):
         drag = self.drags.get(key[0])
         if drag is not None:
             return (drag.mode if drag.key == key
@@ -141,7 +142,7 @@ class Interaction:
         try:
             if area.as_pointer() == key[1]:
                 return geometry.appearance_control_at(
-                    box["appearance"], tone, point, box["scale"],
+                    box["appearance"], appearance, tone_peak_j(tone), point, box["scale"],
                 )
         except (AttributeError, ReferenceError, RuntimeError):
             pass
@@ -272,7 +273,7 @@ class Interaction:
             return ((tone.fit,) if mode == "fit"
                     else (tone.input_nits[TONE_LEVEL_FIELDS.index(fields[0])],))
         if mode in _APPEARANCE_CONTROLS:
-            return (getattr(self.callbacks.tone_settings(node), mode),)
+            return (getattr(self.callbacks.appearance_settings(node), mode),)
         linear = self.callbacks.linear_settings(node)
         if mode == "scope":
             return linear.source_xy
@@ -305,8 +306,9 @@ class Interaction:
                     return "curve", (TONE_LEVEL_FIELDS[index],)
         if "appearance" in box:
             tone = self.callbacks.tone_settings(node)
+            appearance = self.callbacks.appearance_settings(node)
             appearance_control = geometry.appearance_control_at(
-                box["appearance"], tone, point, box["scale"],
+                box["appearance"], appearance, tone_peak_j(tone), point, box["scale"],
             )
             if appearance_control is not None:
                 return appearance_control, (appearance_control,)
@@ -335,9 +337,9 @@ class Interaction:
         inputs = self.runtime.begin_white_drag(key, node, frame=frame)
         if inputs is None:
             return None
-        receipt, white_target, linear, space = inputs
-        model = WhiteDrag.from_target(white_target, linear, space)
-        return None if model is None else _WhiteControl(receipt, model, linear)
+        receipt, target, settings = inputs
+        model = WhiteDrag.from_target(target, settings)
+        return None if model is None else _WhiteControl(receipt, model, settings.linear.source_xy)
 
     def _press_control(self, key, node, box, point, origin, frame):
         mode, fields = self._control_at(key, node, box, point)
@@ -349,7 +351,7 @@ class Interaction:
         if mode == "header":
             values = box["rect"][0] / box["scale"], box["rect"][1] / box["scale"]
         elif white is not None:
-            values = white.linear.source_xy
+            values = white.source_xy
         else:
             values = self._control_values(mode, node, fields) if fields else ()
         if mode in _APPEARANCE_CONTROLS:
@@ -362,16 +364,13 @@ class Interaction:
         else:
             rect = box["scope"] if mode in HANDLE_AXES else box.get(mode, box["rect"])
         resizing = mode.startswith("resize_")
-        saturation_segment = (
-            mode == "saturation_crossover" and geometry.saturation_crossover_hit(
-                rect, self.callbacks.tone_settings(node), point, box["scale"],
-            ) == "segment"
-        )
+        pivot_guide = mode == "saturation_pivot" and geometry.saturation_pivot_hit(
+            rect, self.callbacks.appearance_settings(node), point, box["scale"],
+        ) == "segment"
         return _Drag(key, editor.binding(node), frame, mode, rect, origin, box["scale"],
-                     fields, values, white,
+                     fields, values, white, pivot_guide=pivot_guide,
                      panel_position=self.editors[key].position if mode == "header" or resizing else None,
-                     panel_size=self.editors[key].sizes.get(self.editors[key].stage) if resizing else None,
-                     saturation_segment=saturation_segment)
+                     panel_size=self.editors[key].sizes.get(self.editors[key].stage) if resizing else None)
 
     def _plot_at(self, window, mouse):
         for area in window.screen.areas:
@@ -405,7 +404,7 @@ class Interaction:
         recording = _white_recording(drag)
         if recording is not None:
             recording.emit("white_drag_press", pointer=origin,
-                           source_xy=drag.white.linear.source_xy)
+                           source_xy=drag.white.source_xy)
         self._set_hover_cursor(window, _control_cursor(self.editors[key].stage, drag.mode))
         if drag.mode in _APPEARANCE_CONTROLS:
             self._set_appearance_hover(key[0], area, point)
@@ -436,10 +435,10 @@ class Interaction:
             white = drag.white
             recording = _white_recording(drag)
             if recording is None:
-                return white.model.move(white.linear, dx, dy, drag.rect[2])
+                return white.model.move(white.source_xy, dx, dy, drag.rect[2])
             started = perf_counter_ns()
             try:
-                return white.model.move(white.linear, dx, dy, drag.rect[2])
+                return white.model.move(white.source_xy, dx, dy, drag.rect[2])
             finally:
                 recording.emit("pointer_solve", start_ns=started, end_ns=perf_counter_ns(),
                                gesture_token=drag.token)
@@ -460,13 +459,20 @@ class Interaction:
             low, high = nits_to_j(limits, reference)
             return (_j_to_nits(float(min(high, max(low, level))), reference),)
         if drag.mode in geometry.APPEARANCE_GAIN_FIELDS:
-            return (geometry.drag_appearance_gain(drag.rect, drag.mode, drag.values[0], dx),)
-        if drag.mode == "saturation_crossover":
-            if drag.saturation_segment:
-                return (geometry.drag_saturation_crossover_guide(
-                    drag.rect, self.callbacks.tone_settings(node), drag.values[0], dx,
+            appearance = self.callbacks.appearance_settings(node)
+            return (geometry.drag_appearance_gain(
+                drag.rect, drag.mode, drag.values[0], dx, appearance,
+            ),)
+        if drag.mode == "saturation_pivot":
+            if drag.pivot_guide:
+                return (geometry.drag_saturation_pivot_guide(
+                    drag.rect, self.callbacks.appearance_settings(node), drag.values[0], dx,
                 ),)
-            return (geometry.drag_saturation_crossover(drag.rect, drag.values[0], dx),)
+            return (geometry.drag_saturation_pivot(drag.rect, drag.values[0], dx),)
+        if drag.mode == "tone_crossover_width":
+            return (geometry.drag_tone_crossover_width(
+                drag.rect, drag.values[0], dx, drag.scale,
+            ),)
         if drag.mode == "tone_crossover":
             return (geometry.drag_tone_crossover(
                 drag.rect, tone_peak_j(self.callbacks.tone_settings(node)), drag.values[0], dy,
@@ -486,10 +492,7 @@ class Interaction:
         if drag.token is None:
             if values == drag.values:
                 return True
-            if drag.white is not None:
-                unchanged = self.callbacks.linear_settings(node) == drag.white.linear
-            else:
-                unchanged = self._control_values(drag.mode, node, drag.fields) == drag.values
+            unchanged = self._control_values(drag.mode, node, drag.fields) == drag.values
             if unchanged:
                 drag.token = self.callbacks.begin(drag.key[0], node, drag.fields)
             if drag.token is None:
@@ -512,17 +515,19 @@ class Interaction:
                     index = TONE_LEVEL_FIELDS.index(drag.fields[0])
                     target = tone_anchor_levels(tone_model(tone))[1][index]
                     values = (_j_to_nits(float(target), tone.reference_nits),)
-            elif drag.mode == "fit" or drag.mode in _APPEARANCE_CONTROLS:
+            elif drag.mode == "fit":
                 values = (TONE_DEFAULTS[drag.mode],)
             elif drag.white is not None:
                 values = D65
+            elif drag.mode in _APPEARANCE_CONTROLS:
+                values = (getattr(AppearanceSettings(), drag.mode),)
             else:
                 values = (0.,) * len(drag.fields)
             if not self._edit_drag(drag, node, values):
                 return
             drag.values = self._control_values(drag.mode, node, drag.fields)
             if drag.white is not None:
-                drag.white = replace(drag.white, linear=self.callbacks.linear_settings(node))
+                drag.white = replace(drag.white, source_xy=drag.values)
         drag.origin = mouse
         drag.last = None
 

@@ -1,19 +1,29 @@
-"""Portable, reference-schema settings for the native forward experiment."""
+"""Authoritative settings for the six-stage native Grade."""
 from dataclasses import dataclass, field
 
+import math
+import numpy as np
+
+from .warp6 import Warp6Settings, certificate as warp6_certificate
+
 LOW_Y = 0.015507796089266005
+SATURATION_AXIS_SCALE = 34.09902169100728 / 75.0
 D65 = (.3127, .329)
 SPACES = ('Linear Rec.709', 'Linear Rec.2020', 'ACEScg')
 TONE_PEAKS = (500, 1000, 2000, 4000)
-# Picker RADIUS_K / 75; RADIUS_K comes from //libraries/hdr-color-picker-core:radius_fit.
-SATURATION_AXIS_SCALE = 34.09902169100728 / 75.
-TONE_CHROMA_LIMITS = {
-    'black_compression_nits': (0., 2.), 'muted_gain': (-4., 4.),
-    'vivid_gain': (-4., 4.), 'saturation_crossover': (0., .99),
-    'shadow_chroma': (-4., 4.), 'highlight_chroma': (-4., 4.),
-    'tone_crossover': (.1, 1.4),
+TONE_LIMITS = {
+    'black_compression_nits': (0., 10.),
 }
-ZERO46 = ((0.,) * 6,) * 4
+APPEARANCE_LIMITS = {
+    'chroma_gain': (.1, 4.), 'chroma_contrast': (.1, 4.),
+    'saturation_pivot': (.01, .99), 'shadow_chroma': (-4., 4.),
+    'highlight_chroma': (-4., 4.), 'tone_crossover': (.1, 1.4),
+    'tone_crossover_width': (.25, 2.),
+}
+OUTPUT_LIMITS = {
+    'density': (0., .6), 'density_pivot': (.05, 2.),
+    'saturation_knee': (0., 2.), 'saturation_ceiling': (0., 2.),
+}
 ZERO42 = ((0., 0.),) * 4
 
 
@@ -36,62 +46,105 @@ class LinearSettings:
 
 @dataclass(frozen=True)
 class ToneSettings:
-    """Tone curve and post-Tone Unified Chroma controls."""
+    """Tone curve controls."""
     input_nits: tuple = (LOW_Y*203., .18*203., 203., 1000.)
-    fit: float = 0.
+    fit: int = 0
     reference_nits: float = 203.
     peak_nits: float = 1000.
     black_compression_nits: float = 0.
-    muted_gain: float = 0.
-    vivid_gain: float = 0.
-    saturation_crossover: float = .5
-    shadow_chroma: float = 0.
-    highlight_chroma: float = 0.
-    tone_crossover: float = .45
 
     def __post_init__(self):
         object.__setattr__(self, 'input_nits', tuple(self.input_nits))
+        values = np.asarray(self.input_nits, dtype=np.float64)
+        if (values.shape != (4,) or not np.isfinite(values).all()
+                or np.any(values <= 0.) or np.any(np.diff(values) <= 0.)):
+            raise ValueError('Tone input levels must be four increasing positive values')
+        if self.reference_nits != 203.:
+            raise ValueError('Tone reference must be 203 nits')
+        if self.peak_nits not in TONE_PEAKS:
+            raise ValueError('Tone peak must be 500, 1000, 2000, or 4000 nits')
+        if isinstance(self.fit, bool) or self.fit not in (-2, -1, 0, 1, 2):
+            raise ValueError('Tone fit must be an integer from -2 through 2')
+        if not math.isfinite(self.black_compression_nits) or not 0. <= self.black_compression_nits <= 10.:
+            raise ValueError('Black Compression must be between 0 and 10 nits')
 
 
 @dataclass(frozen=True)
-class WebSettings:
-    """Four tonal rows of six cyclic Rec.709 hue/chroma/scale handles."""
-    log_chroma: tuple = ZERO46
-    hue_degrees: tuple = ZERO46
-    log_scale: tuple = ZERO46
+class AdaptanceSettings:
+    targets: tuple = ZERO42
+    half_saturation: float = .25
 
     def __post_init__(self):
-        for name in ('log_chroma', 'hue_degrees', 'log_scale'):
-            object.__setattr__(self, name, tuple(tuple(row) for row in getattr(self, name)))
-
-    @property
-    def active(self):
-        return any(value != 0 for name in ('log_chroma', 'hue_degrees', 'log_scale')
-                   for row in getattr(self, name) for value in row)
+        targets = np.asarray(self.targets, dtype=np.float64)
+        if targets.shape != (4, 2) or not np.isfinite(targets).all() or np.any(np.abs(targets) > 100.):
+            raise ValueError('Adaptance requires four finite a/b destinations in [-100, 100]')
+        if not math.isfinite(self.half_saturation) or not .05 <= self.half_saturation <= 1.:
+            raise ValueError('Adaptance saturation must be between .05 and 1')
+        object.__setattr__(self, 'targets', tuple(tuple(float(v) for v in row) for row in targets))
 
 
 @dataclass(frozen=True)
-class ColorSettings:
-    """Stage 3 Warp settings. Tonal J/C drivers belong to Stage 2 Tone."""
-    adaptance: tuple = ZERO42
-    adaptance_half_saturation: float = .25
-    web: WebSettings = field(default_factory=WebSettings)
+class AppearanceSettings:
+    chroma_gain: float = 1.
+    chroma_contrast: float = 1.
+    saturation_pivot: float = .5
+    shadow_chroma: float = 0.
+    highlight_chroma: float = 0.
+    tone_crossover: float = .45
+    tone_crossover_width: float = 1.
 
     def __post_init__(self):
-        object.__setattr__(self, 'adaptance', tuple(tuple(row) for row in self.adaptance))
-        if isinstance(self.web, dict):
-            object.__setattr__(self, 'web', WebSettings(**self.web))
-        if not isinstance(self.web, WebSettings):
-            raise ValueError('web must be WebSettings or a web settings object')
+        for name, (low, high) in APPEARANCE_LIMITS.items():
+            value = float(getattr(self, name))
+            if not math.isfinite(value) or not low <= value <= high:
+                raise ValueError(f'{name} must be between {low} and {high}')
+            object.__setattr__(self, name, value)
+
+
+@dataclass(frozen=True)
+class OutputSettings:
+    density: float = .05
+    density_pivot: float = .7
+    saturation_compression: bool = False
+    saturation_knee: float = .7
+    saturation_ceiling: float = .9
+
+    def __post_init__(self):
+        for name, (low, high) in OUTPUT_LIMITS.items():
+            value = float(getattr(self, name))
+            if not math.isfinite(value) or not low <= value <= high:
+                raise ValueError(f'{name} must be between {low} and {high}')
+            object.__setattr__(self, name, value)
+        if not isinstance(self.saturation_compression, bool):
+            raise ValueError('Saturation compression enable must be boolean')
+        if self.saturation_knee >= self.saturation_ceiling:
+            raise ValueError('Saturation knee must be below its ceiling')
 
 
 @dataclass(frozen=True)
 class Settings:
-    """Convenient portable aggregate; no Blender or UI state is retained."""
+    """Complete six-stage grade settings."""
     linear: LinearSettings = field(default_factory=LinearSettings)
+    warp: Warp6Settings = field(default_factory=Warp6Settings)
     tone: ToneSettings = field(default_factory=ToneSettings)
+    adaptance: AdaptanceSettings = field(default_factory=AdaptanceSettings)
+    appearance: AppearanceSettings = field(default_factory=AppearanceSettings)
+    output: OutputSettings = field(default_factory=OutputSettings)
     space: str = 'Linear Rec.709'
-    color: ColorSettings = field(default_factory=ColorSettings)
+
+    def __post_init__(self):
+        for name, kind in (('linear', LinearSettings), ('tone', ToneSettings),
+                           ('warp', Warp6Settings), ('adaptance', AdaptanceSettings),
+                           ('appearance', AppearanceSettings), ('output', OutputSettings)):
+            value = getattr(self, name)
+            if isinstance(value, dict):
+                object.__setattr__(self, name, kind(**value))
+            elif not isinstance(value, kind):
+                raise ValueError(f'{name} must be {kind.__name__}')
+        if not warp6_certificate(self.warp):
+            raise ValueError('Warp settings must define a certified invertible transform')
+        if self.space not in SPACES:
+            raise ValueError(f'Unsupported scene RGB space: {self.space}')
 
 
 @dataclass(frozen=True)

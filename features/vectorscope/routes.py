@@ -223,10 +223,15 @@ def describe_vectorscope(node, context=None, viewport=None, *, dependencies=None
         compositor=compositor, compositor_locator=locator,
         dependencies=collected_dependencies, allow_dynamic_images=True,
     )
-    walker.input(color, parents)
-    alpha = node.inputs.get("Alpha") if not compositor else None
-    if alpha is not None:
-        walker.input(alpha, parents)
+    baked = bool(getattr(node, "pg_use_bake", False)) and not node.mute
+    if baked:
+        walker.output(node, node.outputs["Color"], parents)
+        if not compositor:
+            walker.output(node, node.outputs["Alpha"], parents)
+    else:
+        walker.input(color, parents)
+        if not compositor:
+            walker.input(node.inputs["Alpha"], parents)
     walker.add_dependency(node.id_data)
     tree_pointer = getattr(node.id_data, "as_pointer", None)
     if tree_pointer is not None:
@@ -347,7 +352,7 @@ def describe_vectorscope(node, context=None, viewport=None, *, dependencies=None
         frame=int(scene.frame_current), subframe=float(scene.frame_subframe),
         owner_kind=kind, owner_name=str(owner.name), owner_key=datablock_key(bpy, owner),
         group_path=tuple(str(item.name) for item in parents), node_name=str(node.name),
-        socket_name="Color", root_key=locator.get("root_key"),
+        socket_name="Color", capture_output=baked, root_key=locator.get("root_key"),
         effect_name=locator.get("effect_name"), object_key=object_key,
         has_render_layers=bool(walker.render_layers),
         input_graph_covered=input_graph_covered,
@@ -359,7 +364,7 @@ def describe_vectorscope(node, context=None, viewport=None, *, dependencies=None
     source_observation = (
         "pg-vectorscope-source-v1", kind, route["owner_key"], route["root_key"],
         route["effect_name"], route["group_path"], semantic_identity(node),
-        structural_graph, image_sources,
+        baked, structural_graph, image_sources,
     )
     route["source_signature"] = digest(source_observation)
     route["capture_signature"] = digest((

@@ -581,7 +581,7 @@ def playback_readout(readout: EditorReadout) -> EditorReadout:
 def project(input_state: ScopeState, appearance_state: ScopeState,
             binding_matches: bool, source_valid: bool, tone: bool,
             compatible: bool, revision: Optional[int],
-            appearance_revision: Optional[int], muted: bool, baked: bool) -> EditorReadout:
+            appearance_revision: Optional[int]) -> EditorReadout:
     input_readout = status(input_state, revision, source_valid)
     input_show_plot = (
         compatible
@@ -593,13 +593,6 @@ def project(input_state: ScopeState, appearance_state: ScopeState,
     if not tone:
         return EditorReadout(True, input_readout.status, input_readout.error,
                              input_show_plot, "none", None, False)
-    if muted:
-        return EditorReadout(True, input_readout.status, input_readout.error,
-                             input_show_plot, "unavailable",
-                             "Appearance requires an unmuted Grade", False)
-    if baked:
-        return EditorReadout(True, input_readout.status, input_readout.error,
-                             input_show_plot, "bake", None, False)
     retained_any = appearance_state.published_capture_generation is not None
     if not source_valid:
         return EditorReadout(True, input_readout.status, input_readout.error,

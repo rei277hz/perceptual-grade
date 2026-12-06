@@ -1,17 +1,12 @@
 {
-  "blend_sha256": "6b3bdc7fe42c94956a6008b64a3248106332bb7406e3300d631b7883834125f5",
+  "blend_sha256": "4a86136e6a2e45c0be5661d10213db4d7684b033b84c16b3081643b338cbf04e",
   "blender_version": [
     5,
     2,
     5
   ],
-  "schema": 7,
-  "shader_context": {
-    "aw": 31.794149156527602,
-    "fl": 0.46646834500532247,
-    "gamma": 0.94301957715884
-  },
-  "shader_sha256": "1fa3fc8d0a93c4b2cfe20ea2d0e420a68ef2642a2977f29ff07ef08bfa0eb687",
+  "schema": 9,
+  "shader_sha256": "39881c65185d840b8ecb89b35665640f6c5086d89575a773012deea1839aa98b",
   "variants": {
     "fallback:error:CompositorNodeTree:0": {
       "kind": "fallback",
@@ -93,81 +88,32 @@
     },
     "grade:CompositorNodeTree": {
       "kind": "grade",
-      "link_count": 1707,
+      "link_count": 2918,
       "mode": null,
       "name": "PG Template Grade Compositor",
-      "node_count": 1045,
+      "node_count": 1717,
       "size": null,
       "slots": {
-        "adaptance:0": [
-          "Image.006"
-        ],
-        "adaptance:1": [
-          "Image.007"
-        ],
-        "boundary": [
-          "Image.008"
-        ],
         "parameter:0": [
           "Image"
         ],
         "parameter:1": [
           "Image.001"
-        ],
-        "web:0": [
-          "Image.002"
-        ],
-        "web:1": [
-          "Image.003"
-        ],
-        "web_toe:0": [
-          "Image.004"
-        ],
-        "web_toe:1": [
-          "Image.005"
         ]
       },
       "space": null,
-      "structure_sha256": "ccdb04679b432a1d1f0e7076593e825a90e83cd45b581b20b605d83d9978f412",
+      "structure_sha256": "7cc347a7f327cbcaf8123263279a56f65b463bf85b90393a355010a1b187a6e1",
       "tree_type": "CompositorNodeTree",
       "vector": null
     },
     "grade:ShaderNodeTree": {
       "kind": "grade",
-      "link_count": 1706,
+      "link_count": 3073,
       "mode": null,
       "name": "PG Template Grade Shader",
-      "node_count": 1008,
+      "node_count": 1776,
       "size": null,
       "slots": {
-        "adaptance:0": [
-          "Image Texture.036",
-          "Image Texture.038",
-          "Image Texture.050",
-          "Image Texture.052",
-          "Image Texture.054",
-          "Image Texture.056"
-        ],
-        "adaptance:1": [
-          "Image Texture.037",
-          "Image Texture.039",
-          "Image Texture.051",
-          "Image Texture.053",
-          "Image Texture.055",
-          "Image Texture.057"
-        ],
-        "adaptance_inverse": [
-          "Image Texture.040",
-          "Image Texture.041",
-          "Image Texture.042",
-          "Image Texture.043"
-        ],
-        "boundary": [
-          "Image Texture.058",
-          "Image Texture.059",
-          "Image Texture.060",
-          "Image Texture.061"
-        ],
         "parameter:0": [
           "Image Texture",
           "Image Texture.002",
@@ -179,12 +125,28 @@
           "Image Texture.014",
           "Image Texture.016",
           "Image Texture.018",
+          "Image Texture.020",
+          "Image Texture.022",
           "Image Texture.024",
+          "Image Texture.026",
+          "Image Texture.028",
+          "Image Texture.030",
+          "Image Texture.032",
           "Image Texture.034",
+          "Image Texture.036",
+          "Image Texture.038",
+          "Image Texture.040",
+          "Image Texture.042",
           "Image Texture.044",
-          "Image Texture.062",
-          "Image Texture.064",
-          "Image Texture.066"
+          "Image Texture.046",
+          "Image Texture.048",
+          "Image Texture.050",
+          "Image Texture.052",
+          "Image Texture.054",
+          "Image Texture.056",
+          "Image Texture.058",
+          "Image Texture.060",
+          "Image Texture.062"
         ],
         "parameter:1": [
           "Image Texture.001",
@@ -197,40 +159,32 @@
           "Image Texture.015",
           "Image Texture.017",
           "Image Texture.019",
-          "Image Texture.025",
-          "Image Texture.035",
-          "Image Texture.045",
-          "Image Texture.063",
-          "Image Texture.065",
-          "Image Texture.067"
-        ],
-        "web:0": [
-          "Image Texture.020",
-          "Image Texture.022",
-          "Image Texture.030",
-          "Image Texture.032",
-          "Image Texture.046",
-          "Image Texture.048"
-        ],
-        "web:1": [
           "Image Texture.021",
           "Image Texture.023",
+          "Image Texture.025",
+          "Image Texture.027",
+          "Image Texture.029",
           "Image Texture.031",
           "Image Texture.033",
+          "Image Texture.035",
+          "Image Texture.037",
+          "Image Texture.039",
+          "Image Texture.041",
+          "Image Texture.043",
+          "Image Texture.045",
           "Image Texture.047",
-          "Image Texture.049"
-        ],
-        "web_toe:0": [
-          "Image Texture.026",
-          "Image Texture.028"
-        ],
-        "web_toe:1": [
-          "Image Texture.027",
-          "Image Texture.029"
+          "Image Texture.049",
+          "Image Texture.051",
+          "Image Texture.053",
+          "Image Texture.055",
+          "Image Texture.057",
+          "Image Texture.059",
+          "Image Texture.061",
+          "Image Texture.063"
         ]
       },
       "space": null,
-      "structure_sha256": "3b3fa8cc07bc5ee02beb03fc651dba8f1123c11bf2dfde28b3fa82c8ad0694e6",
+      "structure_sha256": "a7c507915fb6ba957c8acf001df4a7834ddc99efb469f91bd7797008cccd5607",
       "tree_type": "ShaderNodeTree",
       "vector": null
     },
