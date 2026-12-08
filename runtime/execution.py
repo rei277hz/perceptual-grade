@@ -200,7 +200,7 @@ class HelperRuntime:
     def submit(self, operation, inputs, *, profile=False):
         _require_main_thread()
         if not self.gpu_ready:
-            raise HelperError("GPU helper must pass its startup probe before work")
+            raise HelperError("Helper must pass its startup probe before work")
         if not isinstance(operation, str) or not operation:
             raise TypeError("Helper operation name must be a nonempty string")
         job = self._new_job(operation, inputs, probe=False, profile=profile)
@@ -246,7 +246,7 @@ class HelperRuntime:
             except Exception as error:
                 self._transition(helper_policy.Event(
                     "failure",
-                    error=f"Could not launch Blender GPU helper: {error}",
+                    error=f"Could not launch Blender helper: {error}",
                 ))
                 if self._process is None:
                     self._process_exited()
@@ -271,7 +271,7 @@ class HelperRuntime:
             except OSError as error:
                 self._transition(helper_policy.Event(
                     "failure",
-                    error=f"GPU helper process control failed: {error}",
+                    error=f"Helper process control failed: {error}",
                 ))
         elif action.kind == "cleanup":
             try:
@@ -309,12 +309,12 @@ class HelperRuntime:
             except EOFError as error:
                 self._transition(helper_policy.Event(
                     "eof",
-                    error=f"GPU helper protocol failed: {error}",
+                    error=f"Helper protocol failed: {error}",
                 ))
             except (OSError, ValueError, KeyError, TypeError, BufferError) as error:
                 self._transition(helper_policy.Event(
                     "failure",
-                    error=f"GPU helper protocol failed: {error}",
+                    error=f"Helper protocol failed: {error}",
                 ))
         else:
             raise RuntimeError("Unknown helper effect: " + action.kind)
@@ -352,11 +352,16 @@ class HelperRuntime:
         )
 
     def _host_settings(self):
+        if self.role == "cpu":
+            return {"helper_role": self.role}
         try:
             import bpy
-            return {"gpu_backend": getattr(bpy.context.preferences.system, "gpu_backend", "")}
+            return {
+                "gpu_backend": getattr(bpy.context.preferences.system, "gpu_backend", ""),
+                "helper_role": self.role,
+            }
         except ImportError:
-            return {}
+            return {"helper_role": self.role}
 
     def _dispatch(self, identity):
         job = self._jobs.get(identity)
@@ -382,7 +387,7 @@ class HelperRuntime:
 
     def _send(self, message):
         if self._channel is None:
-            raise HelperError("GPU helper is not connected")
+            raise HelperError("Helper is not connected")
         self._channel.send(dict(message, session=self.session))
 
     def _send_or_fail(self, message):
@@ -391,7 +396,7 @@ class HelperRuntime:
         except Exception as error:
             self._transition(helper_policy.Event(
                 "failure",
-                error=f"Could not communicate with Blender GPU helper: {error}",
+                error=f"Could not communicate with Blender helper: {error}",
             ))
 
     def _next_queued(self):
@@ -415,7 +420,7 @@ class HelperRuntime:
             transport=self._transport(),
             process_alive=self._process is not None and code is None,
             exit_code=code,
-            error=f"GPU helper exited with status {code}" if code not in (None, 0) else None,
+            error=f"Helper exited with status {code}" if code not in (None, 0) else None,
         )
 
     def poll(self):
@@ -437,7 +442,7 @@ class HelperRuntime:
         kind = message.get("kind")
         if kind == "hello":
             if message.get("protocol") != PROTOCOL or message.get("token") != self.token:
-                raise ValueError("GPU helper handshake mismatch")
+                raise ValueError("Helper handshake mismatch")
             self._transition(helper_policy.Event("hello"))
             return
 
@@ -461,7 +466,11 @@ class HelperRuntime:
             job.pending_value = value
             job.pending_files = files
             if job.probe:
-                expected_backend = {"NODE_TREE"} if self.role == "bake" else {"GPU"}
+                expected_backend = {
+                    "bake": {"NODE_TREE"},
+                    "gpu": {"GPU"},
+                    "cpu": {"CPU"},
+                }.get(self.role, set())
                 valid = (isinstance(value, dict) and value.get("conformance") is True
                          and value.get("backend") in expected_backend)
                 self._transition(helper_policy.Event(
@@ -481,10 +490,10 @@ class HelperRuntime:
         elif kind == "failed":
             self._transition(helper_policy.Event(
                 "failure",
-                error=message.get("error", "GPU helper operation failed"),
+                error=message.get("error", "Helper operation failed"),
             ))
         else:
-            raise ValueError("Unknown GPU helper response")
+            raise ValueError("Unknown helper response")
 
     def _retain_files(self, names):
         for name in names:
@@ -536,14 +545,14 @@ class HelperRuntime:
         job = self._jobs.get(identity)
         if job is None:
             return
-        job.error = job.error or HelperError(error or "GPU helper failed")
+        job.error = job.error or HelperError(error or "Helper failed")
         self._finish_job(job)
 
     def _publish_cancelled(self, identity):
         job = self._jobs.get(identity)
         if job is None:
             return
-        job.error = CancelledError("GPU helper computation cancelled")
+        job.error = CancelledError("Helper computation cancelled")
         self._finish_job(job)
 
     def _fail_queued(self, error):
@@ -603,9 +612,9 @@ class HelperRuntime:
         self.payloads.owned.difference_update(
             path for path in tuple(self.payloads.owned) if not path.exists())
         if self.payloads.owned:
-            failures.append(RuntimeError("GPU helper still owns payload files"))
+            failures.append(RuntimeError("Helper still owns payload files"))
         if failures:
-            raise ExceptionGroup("GPU helper cleanup failed", failures)
+            raise ExceptionGroup("Helper cleanup failed", failures)
 
 
 def _module_name(value):

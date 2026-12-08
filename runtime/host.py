@@ -39,19 +39,21 @@ def configure_helper(settings):
         import bpy
     except ImportError:
         return {}
-    backend = settings.get("gpu_backend", "")
-    if backend:
-        try:
-            bpy.context.preferences.system.gpu_backend = backend
-        except (TypeError, ValueError):
-            pass
-    try:
-        import gpu
-        renderer = gpu.platform.renderer_get()
-    except Exception:
-        renderer = ""
-    return {
+    role = settings.get("helper_role", "gpu")
+    metadata = {
         "blender": list(bpy.app.version),
-        "gpu_backend": getattr(bpy.context.preferences.system, "gpu_backend", ""),
-        "renderer": renderer,
     }
+    if role != "cpu":
+        backend = settings.get("gpu_backend", "")
+        if backend:
+            try:
+                bpy.context.preferences.system.gpu_backend = backend
+            except (TypeError, ValueError):
+                pass
+        metadata["gpu_backend"] = getattr(bpy.context.preferences.system, "gpu_backend", "")
+        try:
+            import gpu
+            metadata["renderer"] = gpu.platform.renderer_get()
+        except Exception:
+            metadata["renderer"] = ""
+    return metadata

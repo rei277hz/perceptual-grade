@@ -294,6 +294,69 @@ def _forward_state(values, matrices, stops, mean):
     return output
 
 
+def _inverse_state_batch(values, settings, matrices, stops, mean):
+    """Invert a batch of Warp samples without a Python loop per pixel."""
+    shape = values.shape
+    flat = values.reshape(-1, 3)
+    opponent = flat[:, 1:]
+    radius = np.hypot(opponent[:, 0], opponent[:, 1])
+    neutral = radius == 0.
+    gaps = np.asarray(_radial_gaps(settings), dtype=np.float64)
+    boundaries = np.cumsum(gaps)
+    position = np.remainder(
+        np.rad2deg(np.arctan2(opponent[:, 1], opponent[:, 0]))
+        - 30. - settings.radial_hue_offset[0],
+        360.,
+    )
+    sector = np.minimum(np.searchsorted(boundaries, position, side="right"), 5)
+    prior_boundary = np.where(sector == 0, 0., boundaries[np.maximum(sector - 1, 0)])
+    wanted = position - prior_boundary
+    following = (sector + 1) % 6
+    low = np.zeros(len(flat), dtype=np.float64)
+    high = np.ones(len(flat), dtype=np.float64)
+    origin = 30. + 60. * sector
+    destination = origin + np.asarray(settings.radial_hue_offset)[sector]
+    gap = gaps[sector]
+    left = matrices[sector]
+    delta = matrices[following] - left
+
+    for _ in range(25):
+        fraction = .5 * (low + high)
+        angle = np.deg2rad(origin + 60. * fraction)
+        unit = np.stack((np.cos(angle), np.sin(angle)), axis=-1)
+        matrix = left + fraction[:, None, None] * delta
+        ray = np.einsum("nij,nj->ni", matrix, unit)
+        relative = np.rad2deg(np.arctan2(ray[:, 1], ray[:, 0])) - destination
+        relative = (np.remainder(relative - .5 * gap + 180., 360.)
+                    + .5 * gap - 180.)
+        below = relative < wanted
+        low = np.where(below, fraction, low)
+        high = np.where(below, high, fraction)
+
+    fraction = .5 * (low + high)
+    matrix = left + fraction[:, None, None] * delta
+    determinant = (matrix[:, 0, 0] * matrix[:, 1, 1]
+                   - matrix[:, 0, 1] * matrix[:, 1, 0])
+    adjusted = np.empty_like(opponent)
+    adjusted[:, 0] = (matrix[:, 1, 1] * opponent[:, 0]
+                      - matrix[:, 0, 1] * opponent[:, 1]) / determinant
+    adjusted[:, 1] = (-matrix[:, 1, 0] * opponent[:, 0]
+                      + matrix[:, 0, 0] * opponent[:, 1]) / determinant
+    adjusted_radius = np.hypot(adjusted[:, 0], adjusted[:, 1])
+    magnitude = np.hypot(flat[:, 0], adjusted_radius)
+    weight = np.minimum(1., 10. * np.divide(
+        adjusted_radius, magnitude, out=np.zeros_like(magnitude), where=magnitude > 0.
+    ))
+    weight = weight * weight * (3. - 2. * weight)
+    hue_stops = stops[sector] + fraction * (stops[following] - stops[sector])
+    gain = np.exp2(-(mean + weight * (hue_stops - mean)))
+    output = np.empty_like(flat)
+    output[:, 0] = flat[:, 0] * gain
+    output[:, 1:] = adjusted * gain[:, None]
+    output[neutral] = flat[neutral] * (2. ** -mean)
+    return output.reshape(shape)
+
+
 def apply_state(state, settings, *, invert=False):
     """Apply the DCTL Warp to a J/a/b triple or an array of triples."""
     if not isinstance(settings, Warp6Settings):
@@ -311,29 +374,7 @@ def apply_state(state, settings, *, invert=False):
     if not invert:
         return _forward_state(values, matrices, stops, mean)
 
-    source = values.reshape(-1, 3)
-    output = np.empty(source.shape, dtype=np.float64)
-    for index, point in enumerate(source):
-        opponent = point[1:]
-        if not np.any(opponent):
-            output[index] = point * 2. ** (-mean)
-            continue
-        angle = math.atan2(opponent[1], opponent[0])
-        sector, position, gap = _sector_for_output(angle, settings)
-        following = (sector + 1) % 6
-        destination = 30. + 60. * sector + settings.radial_hue_offset[sector]
-        fraction = _inverse_fraction(matrices[sector], matrices[following], sector,
-                                     destination, position, gap)
-        matrix = _matrix_at(matrices[sector], matrices[following], fraction)
-        adjusted = np.array((_cross(opponent, matrix[:, 1]),
-                             _cross(matrix[:, 0], opponent))) / _determinant(matrix)
-        radius = math.hypot(*adjusted)
-        weight = min(1., 10. * (radius / math.hypot(point[0], radius)))
-        weight = weight * weight * (3. - 2. * weight)
-        hue_stops = stops[sector] + fraction * (stops[following] - stops[sector])
-        gain = 2. ** -(mean + weight * (hue_stops - mean))
-        output[index] = np.array((point[0], adjusted[0], adjusted[1])) * gain
-    return output.reshape(values.shape)
+    return _inverse_state_batch(values, settings, matrices, stops, mean)
 
 
 def project(settings, *, active_field=None, active_index=None, requested=None):
@@ -430,4 +471,92 @@ def project(settings, *, active_field=None, active_index=None, requested=None):
         cost = sum(abs(a - b) for name in destination
                    for a, b in zip(trial.field(name), settings.field(name)))
         partial.append((distance, cost, trial))
+    return min(partial, key=lambda result: result[:2])[2]
+
+
+def project_pair(settings, *, active_fields, active_index, requested):
+    """Project one two-axis anchor edit, preserving it while rebalancing neighbors."""
+    if not isinstance(settings, Warp6Settings):
+        raise TypeError("settings must be Warp6Settings")
+    fields = tuple(active_fields)
+    values = tuple(requested)
+    if (len(fields) != 2 or len(set(fields)) != 2 or len(values) != 2
+            or any(field not in FIELD_RANGES for field in fields)
+            or type(active_index) is not int or active_index not in range(6)
+            or not all(math.isfinite(value) for value in values)):
+        raise ValueError("Warp6 pair edits require two finite fields and one anchor")
+    values = tuple(float(np.float32(min(FIELD_RANGES[field][1],
+                                       max(FIELD_RANGES[field][0], value))))
+                   for field, value in zip(fields, values, strict=True))
+    base = project(settings)
+    candidate = replace(base, **{
+        field: tuple(value if index == active_index else current
+                     for index, current in enumerate(base.field(field)))
+        for field, value in zip(fields, values, strict=True)
+    })
+    if certificate(candidate):
+        return candidate
+
+    # Keep both requested coordinates fixed while bringing nearby anchors
+    # toward them. The third cyclic neighborhood covers the whole wheel.
+    def rebalance(destination):
+        return _first_certified(lambda amount: replace(candidate, **{
+            field: _mix(candidate.field(field), row, amount)
+            for field, row in destination.items()
+        }))
+
+    distances = tuple(min((index - active_index) % 6, (active_index - index) % 6)
+                      for index in range(6))
+    for radius in range(1, 4):
+        neighborhood = {}
+        for field, value in zip(fields, values):
+            low, high = FIELD_RANGES[field]
+            change = value - base.field(field)[active_index]
+            target = list(candidate.field(field))
+            for index, distance in enumerate(distances):
+                if distance == 0 or distance > radius:
+                    continue
+                weight = 1. - distance / (radius + 1.)
+                target[index] = min(
+                    high, max(low, target[index] + weight * change),
+                )
+            neighborhood[field] = tuple(target)
+        adjusted = rebalance(neighborhood)
+        if adjusted is not None:
+            return adjusted
+
+    # A large rotation can require the other hue family to follow. Try the
+    # scalar projector's smooth rotation profile, then a uniform frame.
+    smooth = dict(neighborhood)
+    uniform = {name: (0.,) * 6 for name in FIELD_RANGES if name != "exposure_stops"}
+    uniform.update({field: (value,) * 6 for field, value in zip(fields, values)})
+    for field, other in (("radial_hue_offset", "perpendicular_hue_offset"),
+                         ("perpendicular_hue_offset", "radial_hue_offset")):
+        if field in fields and other not in fields:
+            angle = candidate.field(field)[active_index]
+            low, high = FIELD_RANGES[other]
+            smooth[field] = _smooth_hue_profile(active_index, angle)
+            smooth[other] = tuple(min(high, max(low, value))
+                                  for value in smooth[field])
+            uniform[other] = (min(high, max(low, angle)),) * 6
+    for destination in (smooth, uniform):
+        adjusted = rebalance(destination)
+        if adjusted is not None:
+            return adjusted
+
+    # A singular endpoint still allows part of the drag. Compare the direct
+    # and compensated paths back to the certified starting grade. Both axes
+    # of the selected handle travel together on every path.
+    direct = {field: candidate.field(field) for field in fields}
+    partial = []
+    for destination in (direct, neighborhood, smooth, uniform):
+        trial = _first_certified(lambda amount: replace(base, **{
+            field: _mix(row, base.field(field), amount)
+            for field, row in destination.items()
+        }))
+        remaining = sum(abs(value - trial.field(field)[active_index])
+                        for field, value in zip(fields, values))
+        cost = sum(abs(a - b) for field in destination
+                   for a, b in zip(trial.field(field), base.field(field)))
+        partial.append((remaining, cost, trial))
     return min(partial, key=lambda result: result[:2])[2]

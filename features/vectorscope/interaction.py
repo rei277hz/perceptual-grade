@@ -12,8 +12,9 @@ import bpy
 from ...kernel.prepare import nits_to_j
 from ...kernel.settings import AppearanceSettings, D65
 from ...kernel.tone_ui import TONE_DEFAULTS, TONE_LEVEL_FIELDS, TONE_LIMITS, _j_to_nits
+from ...kernel.warp6 import FIELD_RANGES as WARP_FIELD_RANGES
 from ...runtime import timing_recording
-from . import editor, geometry
+from . import editor, geometry, warp_geometry
 from .geometry import (
     HANDLE_AXES, SLIDER_RANGES, curve_point, tone_anchor_levels, tone_model, tone_peak_j,
 )
@@ -28,6 +29,10 @@ _POINTER_BUTTONS = {"LEFTMOUSE", "MIDDLEMOUSE", "RIGHTMOUSE", "BUTTON4MOUSE",
 _POINTER_MOVES = {"MOUSEMOVE", "INBETWEEN_MOUSEMOVE"}
 _CROSSOVERS = {"saturation_pivot", "tone_crossover", "tone_crossover_width"}
 _APPEARANCE_CONTROLS = _CROSSOVERS | geometry.APPEARANCE_GAIN_FIELDS
+_WARP_FAMILIES = {
+    "radial": ("warp_radial_spread", "warp_radial_hue_offset"),
+    "perpendicular": ("warp_perpendicular_spread", "warp_perpendicular_hue_offset"),
+}
 
 
 @dataclass(frozen=True)
@@ -39,6 +44,8 @@ class GestureCallbacks:
     linear_settings: Callable
     tone_settings: Callable
     appearance_settings: Callable
+    warp_settings: Callable
+    adaptance_settings: Callable
     peak_menu: Callable
 
 
@@ -66,6 +73,7 @@ class _Drag:
     token: int | None = None
     panel_position: tuple | None = None
     panel_size: float | tuple | None = None
+    chart_origin: tuple | None = None
 
 
 def _tone_hit(rect, point, model, selected, scale, peak_j):
@@ -82,9 +90,13 @@ def _tone_hit(rect, point, model, selected, scale, peak_j):
 
 
 def _control_cursor(stage, mode):
-    if mode in {"close", "linear_tab", "tone_tab", "peak"}:
+    if (mode in {"close", "linear_tab", "warp_tab", "tone_tab", "peak"}
+            or mode.startswith("warp_tone_")):
         return "HAND_POINT"
-    if mode in {"header", "scope"} or mode in HANDLE_AXES:
+    if mode in {"warp_field", "adaptance_half_saturation"}:
+        return "SCROLL_X"
+    if (mode in {"header", "scope", "warp_center", "warp_radial", "warp_perpendicular"}
+            or mode in HANDLE_AXES):
         return "SCROLL_XY"
     if mode.startswith("resize_"):
         handle = mode.removeprefix("resize_")
@@ -274,6 +286,15 @@ class Interaction:
                     else (tone.input_nits[TONE_LEVEL_FIELDS.index(fields[0])],))
         if mode in _APPEARANCE_CONTROLS:
             return (getattr(self.callbacks.appearance_settings(node), mode),)
+        if mode == "warp_center":
+            index = int(fields[0].rsplit("_", 1)[1])
+            return self.callbacks.adaptance_settings(node).targets[index]
+        if mode == "adaptance_half_saturation":
+            return (self.callbacks.adaptance_settings(node).half_saturation,)
+        if mode.startswith("warp_"):
+            settings = self.callbacks.warp_settings(node)
+            index = int(fields[0].rsplit("_", 1)[1])
+            return tuple(settings.field(field[5:].rsplit("_", 1)[0])[index] for field in fields)
         linear = self.callbacks.linear_settings(node)
         if mode == "scope":
             return linear.source_xy
@@ -286,7 +307,7 @@ class Interaction:
         return (-linear.balance[int(fields[0] == "yb_balance")],)
 
     def _control_at(self, key, node, box, point):
-        for item in ("close", "linear_tab", "tone_tab"):
+        for item in ("close", "linear_tab", "warp_tab", "tone_tab"):
             if geometry.contains(box[item], point):
                 return item, ()
         for handle, rect in box["resize_grips"].items():
@@ -294,6 +315,32 @@ class Interaction:
                 return "resize_" + handle, ()
         if geometry.contains(box["header"], point):
             return "header", ()
+        if "warp_controls" in box:
+            for index, rect in enumerate(box["warp_tones"]):
+                if geometry.contains(rect, point):
+                    return f"warp_tone_{index}", ()
+            preferences = self.editors[key]
+            if preferences.warp_anchor is not None:
+                for field, rect in box["warp_sliders"].items():
+                    if geometry.contains(rect, point):
+                        return "warp_field", (f"warp_{field}_{preferences.warp_anchor}",)
+            if (preferences.warp_tone != 4
+                    and geometry.contains(box["adaptance_half_saturation"], point)):
+                return "adaptance_half_saturation", ("adaptance_half_saturation",)
+            if geometry.contains(box["scope"], point):
+                hit = warp_geometry.handle_at(
+                    box["scope"], self.callbacks.warp_settings(node),
+                    None if preferences.warp_tone == 4 else preferences.warp_tone,
+                    point, box["scale"], adaptance=self.callbacks.adaptance_settings(node),
+                    tone=self.callbacks.tone_settings(node),
+                )
+                if hit is not None:
+                    family, index = hit
+                    if family == "center":
+                        return "warp_center", (f"adaptance_a_{index}", f"adaptance_b_{index}")
+                    return "warp_" + family, tuple(f"{field}_{index}"
+                                                   for field in _WARP_FAMILIES[family])
+            return "body", ()
         if "curve" in box:
             x, y, w, h = box["curve"]
             # Endpoint markers straddle the plot border and the edge sliders.
@@ -356,6 +403,13 @@ class Interaction:
             values = self._control_values(mode, node, fields) if fields else ()
         if mode in _APPEARANCE_CONTROLS:
             rect = box["appearance"]
+        elif mode in {"warp_radial", "warp_perpendicular", "warp_center"}:
+            rect = box["scope"]
+        elif mode == "warp_field":
+            field = fields[0].removeprefix("warp_").rsplit("_", 1)[0]
+            rect = box["warp_sliders"][field]
+        elif mode.startswith("warp_tone_"):
+            rect = box["warp_tones"][int(mode.rsplit("_", 1)[1])]
         elif mode.startswith("balance_"):
             linear = self.callbacks.linear_settings(node)
             positions = geometry.handle_positions(box["scope"], linear, box["scale"])
@@ -367,8 +421,15 @@ class Interaction:
         pivot_guide = mode == "saturation_pivot" and geometry.saturation_pivot_hit(
             rect, self.callbacks.appearance_settings(node), point, box["scale"],
         ) == "segment"
+        chart_origin = None
+        if mode in {"warp_radial", "warp_perpendicular", "warp_center"}:
+            index = int(fields[0].rsplit("_", 1)[1])
+            if mode != "warp_center":
+                self.editors[key].warp_anchor = index
+                self.editors[key].warp_family = mode.removeprefix("warp_")
+            chart_origin = self._chart_origin(key, node, mode, index)
         return _Drag(key, editor.binding(node), frame, mode, rect, origin, box["scale"],
-                     fields, values, white, pivot_guide=pivot_guide,
+                     fields, values, white, pivot_guide=pivot_guide, chart_origin=chart_origin,
                      panel_position=self.editors[key].position if mode == "header" or resizing else None,
                      panel_size=self.editors[key].sizes.get(self.editors[key].stage) if resizing else None)
 
@@ -429,6 +490,16 @@ class Interaction:
             self._set_appearance_hover(key[0])
         return True
 
+    def _chart_origin(self, key, node, mode, index):
+        warp = self.callbacks.warp_settings(node)
+        if mode == "warp_center":
+            preferences = self.editors[key]
+            view = warp_geometry.web(warp, self.callbacks.adaptance_settings(node),
+                                     self.callbacks.tone_settings(node),
+                                     preferences.warp_tone)
+            return view.centers[index]
+        return warp_geometry.warp_point(warp, index, mode.removeprefix("warp_"))
+
     def _drag_values(self, drag, node, mouse):
         dx, dy = mouse[0] - drag.origin[0], mouse[1] - drag.origin[1]
         if drag.white is not None:
@@ -448,6 +519,26 @@ class Interaction:
             drag.last = mouse
             return geometry.drag_handle(drag.rect, drag.mode, *start,
                                         mouse[0] - last[0], mouse[1] - last[1])
+        if drag.chart_origin is not None:
+            point = (drag.chart_origin[0] + 2. * dx / drag.rect[2],
+                     drag.chart_origin[1] + 2. * dy / drag.rect[3])
+            index = int(drag.fields[0].rsplit("_", 1)[1])
+            if drag.mode == "warp_center":
+                return warp_geometry.center_values(
+                    index, point=point,
+                    tone=self.callbacks.tone_settings(node),
+                )
+            warp = self.callbacks.warp_settings(node)
+            solve = (warp_geometry.radial_values if drag.mode == "warp_radial"
+                     else warp_geometry.tangent_values)
+            return solve(warp, index, point)
+        if drag.mode in {"warp_field", "adaptance_half_saturation"}:
+            low, high = (.05, 1.)
+            if drag.mode == "warp_field":
+                field = drag.fields[0].removeprefix("warp_").rsplit("_", 1)[0]
+                low, high = WARP_FIELD_RANGES[field]
+            delta = dx / drag.rect[2]
+            return (min(high, max(low, drag.values[0] + delta * (high - low))),)
         if drag.mode == "curve":
             tone = self.callbacks.tone_settings(node)
             reference = tone.reference_nits
@@ -517,6 +608,8 @@ class Interaction:
                     values = (_j_to_nits(float(target), tone.reference_nits),)
             elif drag.mode == "fit":
                 values = (TONE_DEFAULTS[drag.mode],)
+            elif drag.mode == "adaptance_half_saturation":
+                values = (.25,)
             elif drag.white is not None:
                 values = D65
             elif drag.mode in _APPEARANCE_CONTROLS:
@@ -526,23 +619,31 @@ class Interaction:
             if not self._edit_drag(drag, node, values):
                 return
             drag.values = self._control_values(drag.mode, node, drag.fields)
+            if drag.chart_origin is not None:
+                index = int(drag.fields[0].rsplit("_", 1)[1])
+                drag.chart_origin = self._chart_origin(drag.key, node, drag.mode, index)
             if drag.white is not None:
                 drag.white = replace(drag.white, source_xy=drag.values)
         drag.origin = mouse
         drag.last = None
 
     def _release_button(self, drag, area, region, click, node):
-        if drag.mode not in ("close", "linear_tab", "tone_tab", "peak"):
+        if (drag.mode not in {"close", "linear_tab", "warp_tab", "tone_tab", "peak"}
+                and not drag.mode.startswith("warp_tone_")):
             return
         point = click[0] - region.x, click[1] - region.y
         if not geometry.contains(drag.rect, point):
             return
-        if drag.mode == "close":
+        if drag.mode.startswith("warp_tone_"):
+            self.editors[drag.key].warp_tone = int(drag.mode.rsplit("_", 1)[1])
+        elif drag.mode == "close":
             self.close_editor(drag.key)
         elif drag.mode == "peak":
             self.callbacks.peak_menu(bpy.context, node)
         else:
-            self.change_stage(drag.key, "LINEAR" if drag.mode == "linear_tab" else "TONE")
+            stage = {"linear_tab": "LINEAR", "warp_tab": "WARP",
+                     "tone_tab": "TONE"}[drag.mode]
+            self.change_stage(drag.key, stage)
         area.tag_redraw()
 
     def _drag_event(self, window, event, drag):

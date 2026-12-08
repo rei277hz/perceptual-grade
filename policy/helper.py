@@ -70,9 +70,9 @@ def close_pending(state: State) -> bool:
 
 def close_problem(state: State) -> Optional[str]:
     if state.phase == "unretired":
-        return "GPU helper did not physically retire"
+        return "Helper did not physically retire"
     if state.phase == "retiring":
-        return "GPU helper cleanup is incomplete"
+        return "Helper cleanup is incomplete"
     return None
 
 
@@ -83,7 +83,7 @@ def _dispatch_next(state: State, next_id: Optional[int]) -> State:
 
 def _failure(state: State, error: Optional[str]) -> tuple[State, Effects]:
     failure = state.error if state.error is not None else error
-    failure = failure if failure is not None else "GPU helper failed"
+    failure = failure if failure is not None else "Helper failed"
     if state.phase in ("starting", "probing", "ready", "stopping"):
         return (
             State("terminating", state.probe_id, state.active_id,
@@ -119,7 +119,7 @@ def _exited(state: State, event: Event) -> tuple[State, Effects]:
                     or (state.phase in ("terminating", "killing", "unretired")
                         and event.exit_code is not None and event.exit_code < 0)))
     error = state.error if state.error is not None else event.error
-    error = error if error is not None else "GPU helper exited unexpectedly"
+    error = error if error is not None else "Helper exited unexpectedly"
     publish_kind = "cancelled" if planned else "failure"
     publish_error = None if planned else error
     publish_id = state.active_id if state.active_id is not None else state.probe_id
@@ -201,7 +201,7 @@ def step(state: State, event: Event) -> tuple[State, Effects]:
                 or event.job_id != state.active_id):
             return state, Effects()
         if not event.success:
-            error = event.error if event.error is not None else "GPU probe failed"
+            error = event.error if event.error is not None else "Helper probe failed"
             return _failure(state, error)
         return State("ready", None, None, None), Effects(
             publish_kind="result", publish_id=event.job_id,
@@ -244,9 +244,9 @@ def step(state: State, event: Event) -> tuple[State, Effects]:
         if event.stage != state.phase:
             return state, Effects()
         if state.phase == "starting":
-            return _failure(state, "GPU helper startup timed out")
+            return _failure(state, "Helper startup timed out")
         if state.phase == "stopping":
-            return _failure(state, "GPU helper shutdown timed out")
+            return _failure(state, "Helper shutdown timed out")
         if state.phase == "terminating":
             return (
                 State("killing", state.probe_id, state.active_id,

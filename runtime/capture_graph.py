@@ -374,11 +374,13 @@ def grade_settings(node):
                        if entry.enabled and entry.grade is not None)
         entries = tuple(_grade_values(entry.grade) for entry in active)
         directions = tuple(getattr(entry, "direction", "FORWARD") for entry in active)
+        backend = getattr(node, "pg_stack_backend", "GPU")
         if "INVERSE" in directions:
-            return ("stack_composition", STACK_COMPOSITION_SCHEMA, entries, STACK_INVERSE_SCHEMA, directions)
+            return ("stack_composition", STACK_COMPOSITION_SCHEMA, backend, entries,
+                    STACK_INVERSE_SCHEMA, directions)
         if len(entries) > 1:
-            return ("stack_composition", STACK_COMPOSITION_SCHEMA, entries)
-        return entries
+            return ("stack_composition", STACK_COMPOSITION_SCHEMA, backend, entries)
+        return ("stack_solver", backend, entries)
     owner = getattr(node, "pg_grade", None) if kind in GRADE_TYPES else node
     return _grade_values(owner if owner is not None else node)
 

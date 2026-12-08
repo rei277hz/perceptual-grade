@@ -9,6 +9,7 @@ import math
 
 from ...kernel.prepare import prepare_tone
 from ...kernel.settings import APPEARANCE_LIMITS
+from ...kernel.warp6 import FIELD_RANGES
 from . import appearance_scope
 from .tone_scope import peak_j as tone_peak_j
 from .analysis import CHROMA_LIMIT, color_bar_targets
@@ -20,6 +21,7 @@ BALANCE_SIGNS = {"R": 1., "C": -1., "B": 1., "Y": -1.}
 SLIDER_RANGES = {"exposure": (-6., 6.), "fit": (-2., 2.)}
 BALANCE_RANGE = (-2., 2.)
 DEFAULT_LINEAR_SIZE = 300.
+DEFAULT_WARP_SIZE = 340.
 DEFAULT_TONE_SIZE = (500., 340.)
 MIN_LINEAR_SIZE = 160.
 MAX_LINEAR_SIZE = 900.
@@ -279,22 +281,24 @@ def layout(stage, width, height, scale=1.0, position=(24.0, 24.0), size=None):
     clamped to the available region while keeping the caller's requested
     bottom-left origin whenever there is enough space.
     """
-    if stage not in ("LINEAR", "TONE"):
-        raise ValueError("Gizmo stage must be LINEAR or TONE")
+    if stage not in ("LINEAR", "WARP", "TONE"):
+        raise ValueError("Unknown Gizmo stage")
     width, height, scale = float(width), float(height), float(scale)
     if width <= 0 or height <= 0 or scale <= 0:
         return None
     available_width = width - 24 * scale
     available_height = height - 24 * scale
-    # Both tabs must fit before either can offer the stage switch.
+    # All stages must fit before any can offer the stage switch.
     if available_width < 280 * scale or available_height < 232 * scale:
         return None
-    if stage == "LINEAR":
-        requested_side = DEFAULT_LINEAR_SIZE if size is None else float(size)
-        max_side = min(MAX_LINEAR_SIZE * scale, available_width - 168 * scale,
+    if stage in {"LINEAR", "WARP"}:
+        default_side = DEFAULT_LINEAR_SIZE if stage == "LINEAR" else DEFAULT_WARP_SIZE
+        requested_side = default_side if size is None else float(size)
+        width_reserve = 168. if stage == "LINEAR" else 184.
+        max_side = min(MAX_LINEAR_SIZE * scale, available_width - width_reserve * scale,
                        available_height - 120 * scale)
         side = min(max_side, max(MIN_LINEAR_SIZE * scale, requested_side * scale))
-        panel_width = side + 168 * scale
+        panel_width = side + width_reserve * scale
         panel_height = side + 120 * scale
     else:
         requested_size = DEFAULT_TONE_SIZE if size is None else tuple(map(float, size))
@@ -311,29 +315,57 @@ def layout(stage, width, height, scale=1.0, position=(24.0, 24.0), size=None):
     result = {
         "rect": _rect(px, py, panel_width, panel_height),
         "bounds": _rect(12 * scale, 12 * scale, available_width, available_height),
-        "size": (side / scale if stage == "LINEAR"
+        "size": (side / scale if stage in {"LINEAR", "WARP"}
                  else (panel_width / scale, panel_height / scale)),
         "header": _rect(px, py + panel_height - header_height,
                          panel_width, header_height),
         "close": _rect(px + panel_width - 28.0 * scale,
                         py + panel_height - 27.0 * scale,
                         22.0 * scale, 22.0 * scale),
-        "linear_tab": _rect(px + 135.0 * scale,
-                             py + panel_height - 27.0 * scale,
-                             54.0 * scale, 22.0 * scale),
-        "tone_tab": _rect(px + 192.0 * scale,
-                           py + panel_height - 27.0 * scale,
-                           54.0 * scale, 22.0 * scale),
+        "linear_tab": _rect(px + 112.0 * scale,
+                            py + panel_height - 27.0 * scale,
+                            42.0 * scale, 22.0 * scale),
+        "warp_tab": _rect(px + 157.0 * scale,
+                          py + panel_height - 27.0 * scale,
+                          38.0 * scale, 22.0 * scale),
+        "tone_tab": _rect(px + 198.0 * scale,
+                          py + panel_height - 27.0 * scale,
+                          42.0 * scale, 22.0 * scale),
         "scale": scale,
         "status": _rect(inner_x, py + 5 * scale, inner_width, 20 * scale),
     }
-    if stage == "LINEAR":
-        scope_x = px + 84 * scale
+    if stage in {"LINEAR", "WARP"}:
+        scope_x = px + (84 if stage == "LINEAR" else 24) * scale
         scope_y = py + 72 * scale
         result.update({
             "scope": _rect(scope_x, scope_y, side, side),
-            "exposure": _rect(inner_x, scope_y, 62 * scale, side),
         })
+        if stage == "LINEAR":
+            result["exposure"] = _rect(inner_x, scope_y, 62 * scale, side)
+        else:
+            controls_x = scope_x + side + 12 * scale
+            controls_width = max(0., px + panel_width - 12 * scale - controls_x)
+            selector = _rect(controls_x, scope_y + side - 28 * scale,
+                             controls_width, 22 * scale)
+            selector_gap = 2 * scale
+            selector_width = max(0., (controls_width - 4 * selector_gap) / 5.)
+            row_top = selector[1] - 18 * scale
+            row_height = min(36 * scale, (row_top - py - 27 * scale) / 6)
+            result.update({
+                "warp_controls": _rect(controls_x, scope_y, controls_width, side),
+                "warp_tones": tuple(_rect(
+                    controls_x + index * (selector_width + selector_gap), selector[1],
+                    selector_width, selector[3],
+                ) for index in range(5)),
+                "warp_anchor_title": _rect(controls_x, row_top, controls_width, 14 * scale),
+                "warp_sliders": {
+                    field: _rect(controls_x, row_top - (index + 1) * row_height,
+                                 controls_width, row_height)
+                    for index, field in enumerate(FIELD_RANGES)
+                },
+                "adaptance_half_saturation": _rect(controls_x, row_top - 6 * row_height,
+                                                  controls_width, row_height),
+            })
     else:
         # Both plots reserve a left gutter for their vertical tick labels.
         appearance_column = 104 * scale + .45 * (inner_width - 256 * scale)
@@ -394,8 +426,8 @@ def resize(stage, rect, bounds, handle, dx, dy, scale):
         x, width, (bx, bx + bw), dx / scale, "w" in handle, "e" in handle)
     vertical, room_y, anchor_y = _resize_axis(
         y, height, (by, by + bh), dy / scale, "s" in handle, "n" in handle)
-    if stage == "LINEAR":
-        side = width - 168
+    if stage in {"LINEAR", "WARP"}:
+        side = width - (168 if stage == "LINEAR" else 184)
         changes = [value for value in (horizontal, vertical) if value is not None]
         delta = min(sum(changes) / len(changes), room_x, room_y)
         size = min(MAX_LINEAR_SIZE, max(min(MIN_LINEAR_SIZE, side), side + delta))
@@ -407,7 +439,7 @@ def resize(stage, rect, bounds, handle, dx, dy, scale):
                          (horizontal, vertical), (room_x, room_y)))
         dw, dh = size[0] - width, size[1] - height
     else:
-        raise ValueError("Gizmo stage must be LINEAR or TONE")
+        raise ValueError("Unknown Gizmo stage")
     x = max(bx, min(x - dw * anchor_x, bx + bw - width - dw))
     y = max(by, min(y - dh * anchor_y, by + bh - height - dh))
     return (x, y), size

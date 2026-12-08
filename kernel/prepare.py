@@ -201,13 +201,13 @@ def _adaptance_targets_at(anchors, targets, height):
     return result
 
 
-def _adaptance_displacement(ab, targets, reach):
-    """Vectorized float64 form of the DCTL constant-speed solver."""
+def adaptance_displacement(ab, targets, reach):
+    """Apply the DCTL Adaptance displacement in raw opponent coordinates."""
     length = np.linalg.norm(targets, axis=-1)
     direction = np.divide(targets, length[..., None], out=np.zeros_like(targets),
                           where=length[..., None] > 0.)
     exact = np.all(ab == 0., axis=-1)
-    normalizer = np.maximum.reduce((np.max(np.abs(ab), axis=-1), length, reach))
+    normalizer = np.maximum(np.maximum(np.max(np.abs(ab), axis=-1), length), reach)
     normalizer = np.where(normalizer == 0., 1., normalizer)
     normalized = ab / normalizer[..., None]
     along = np.sum(normalized * direction, axis=-1)
@@ -236,13 +236,22 @@ def _adaptance_displacement(ab, targets, reach):
     return np.where((length == 0.)[..., None], ab, output)
 
 
-def _picker_saturation(position):
-    return (SATURATION_AXIS_SCALE * position
-            / np.sqrt((1. - position) * (1. + position)))
+def saturation_position(s):
+    """Compress raw C/|J_A| into picker coordinates, including infinity."""
+    saturation = np.clip(np.asarray(s, dtype=np.float64), 0., np.finfo(np.float64).max)
+    return saturation / np.hypot(SATURATION_AXIS_SCALE, saturation)
+
+
+def saturation_value(position):
+    """Expand picker coordinates to raw C/|J_A|, including the unit rim."""
+    position = np.clip(np.asarray(position, dtype=np.float64), 0., 1.)
+    denominator = np.sqrt((1. - position) * (1. + position))
+    return np.divide(SATURATION_AXIS_SCALE * position, denominator,
+                     out=np.full_like(position, np.inf), where=denominator > 0.)
 
 
 def _appearance_radius(chroma, height, settings):
-    pivot = height * _picker_saturation(settings.saturation_pivot)
+    pivot = height * saturation_value(settings.saturation_pivot)
     crossover = 100. * settings.tone_crossover
     offset = (height / crossover - 1.) / settings.tone_crossover_width
     weight = np.clip(np.abs(offset), 0., 1.)
@@ -584,7 +593,7 @@ class PreparedGrade:
         anchors = 100. * np.asarray(self.tone.target[1:], dtype=np.float64)
         target = _adaptance_targets_at(anchors, targets, height)
         reach = settings.half_saturation * height
-        ab = _adaptance_displacement(q[..., 1:], target, reach)
+        ab = adaptance_displacement(q[..., 1:], target, reach)
         return np.concatenate((q[..., :1], ab), axis=-1)
 
     @staticmethod

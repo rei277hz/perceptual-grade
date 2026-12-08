@@ -1,12 +1,12 @@
-"""Value-only snapshots crossing the private Stack GPU helper boundary."""
+"""Value-only snapshots crossing the private Stack solver helper boundary."""
 
 from dataclasses import asdict
 import math
 
 import numpy as np
 
-from .kernel import lut
-from .kernel.settings import (
+from ....kernel import lut
+from ....kernel.settings import (
     AdaptanceSettings, AppearanceSettings, LinearSettings, OutputSettings,
     Settings, SPACES, ToneSettings, Warp6Settings, stack_directions,
 )
@@ -39,7 +39,11 @@ def thaw_settings(settings):
 
 def freeze_prepared(prepared, diagnostics=None):
     cube = prepared.cube
+    backend = prepared.backend
+    if not isinstance(backend, str) or backend not in {"GPU", "CPU"}:
+        raise ValueError("Invalid Stack helper solver backend")
     return {
+        "backend": backend,
         "settings": freeze_settings(prepared.settings),
         "directions": stack_directions(len(prepared.settings), prepared.directions or None),
         "working_space": prepared.space,
@@ -76,6 +80,9 @@ def _validate_inverse_diagnostics(diagnostics, size):
 
 def thaw_prepared(payload):
     """Validate a complete receipt before it can authorize graph installation."""
+    backend = payload["backend"]
+    if not isinstance(backend, str) or backend not in {"GPU", "CPU"}:
+        raise ValueError("Invalid Stack helper solver backend")
     size = payload["size"]
     if type(size) is not int or size not in (lut.PREVIEW_SIZE, lut.SIZE):
         raise ValueError("Invalid Stack helper cube size")
@@ -98,4 +105,4 @@ def thaw_prepared(payload):
     diagnostics = payload.get("diagnostics")
     if "INVERSE" in directions:
         _validate_inverse_diagnostics(diagnostics, size)
-    return PreparedStack(settings, space, cube, diagnostics, directions)
+    return PreparedStack(settings, space, cube, diagnostics, directions, backend)

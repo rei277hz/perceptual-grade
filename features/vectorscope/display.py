@@ -1,11 +1,12 @@
-"""GPU renderer for the Linear and Tone Gizmo tabs."""
+"""GPU renderer for the Grade Gizmo."""
 
 import math
 
 import numpy as np
 
 from ... import localization
-from . import appearance_scope, geometry
+from ...kernel.warp6 import ANCHOR_DEGREES, FIELD_RANGES
+from . import appearance_scope, geometry, warp_geometry
 from .geometry import SLIDER_RANGES as _SLIDER_RANGES
 from .geometry import curve_point as _curve_point
 from .geometry import tone_anchor_levels as _tone_anchor_levels
@@ -216,7 +217,7 @@ def _draw_header(box, stage):
     _fill(box["header"], _PALETTE["header"])
     _text(localization.tr("gizmo.wordmark"), x + 12 * scale, y + 10 * scale,
           10 * scale, _PALETTE["text"], 119 * scale)
-    for value, name in (("LINEAR", "linear"), ("TONE", "tone")):
+    for value, name in (("LINEAR", "linear"), ("WARP", "warp"), ("TONE", "tone")):
         rect = box[name + "_tab"]
         active = stage == value
         if active:
@@ -512,6 +513,87 @@ def _draw_tone(box, state, key, linear, tone, appearance, selected, active_contr
            _PALETTE["muted"], scale)
 
 
+def _warp_slider(rect, label, value, limits, scale):
+    x, y, width, height = rect
+    low, high = limits
+    size = min(9 * scale, height * .48)
+    _text(label, x, y + height * .45, size, _PALETTE["text"], width - 32 * scale)
+    _text(f"{value:.2f}", x + width, y + height * .45, size, _PALETTE["muted"],
+          32 * scale, align=1.)
+    rail = y + height * .18
+    knob = x + width * (value - low) / (high - low)
+    _lines(((x, rail), (x + width, rail)), _PALETTE["outline"], 2 * scale)
+    _lines(((knob, rail - 2 * scale), (knob, rail + 2 * scale)), _PALETTE["orange"], 2 * scale)
+
+
+def _draw_warp(box, state, key, warp, adaptance, tone, selection, anchor, family):
+    rect, scale = box["scope"], box["scale"]
+    x, y, side, _ = rect
+    radius = side * .5
+    center = (x + radius, y + radius)
+    tone_index = None if selection == 4 else selection
+    view = warp_geometry.web(warp, adaptance, tone, tone_index)
+
+    def screen(point):
+        return center[0] + radius * point[0], center[1] + radius * point[1]
+
+    def paths(curves, color, width):
+        segments = [screen(point) for curve in curves
+                    for segment in zip(curve, curve[1:]) for point in segment]
+        if segments:
+            _lines(segments, color, width * scale)
+
+    _fill(rect, _PALETTE["plot"])
+    _circle(center, radius, _PALETTE["outline"], scale, cache=("warp rim", rect))
+    _lines(((x, center[1]), (x + side, center[1]), (center[0], y), (center[0], y + side)),
+           _PALETTE["grid"], scale, cache=("warp axes", rect))
+    if state is not None and state.warp is not None:
+        _draw_trace(rect, state.warp[selection], (key, "warp"))
+    paths(view.contours, (*_PALETTE["orange"][:3], .48), .8)
+    paths(view.spokes, (*_PALETTE["reference"][:3], .43), .8)
+    paths(view.edges, _PALETTE["orange"], 1.)
+    for point in view.reference:
+        _lines(_target_corners(screen(point), 6 * scale, 2.5 * scale),
+               _PALETTE["reference"], scale)
+    for index, (corner, tangent) in enumerate(zip(view.corners, view.tangents)):
+        radial_color = _PALETTE["text" if index == anchor and family == "radial" else "orange"]
+        _circle(screen(corner), 4 * scale, radial_color, 2 * scale)
+        px, py = screen(tangent)
+        r = 3.5 * scale
+        diamond = ((px, py + r), (px + r, py), (px, py - r), (px - r, py))
+        tangent_color = _PALETTE[
+            "text" if index == anchor and family == "perpendicular" else "orange"
+        ]
+        _lines([point for edge in zip(diamond, diamond[1:] + diamond[:1]) for point in edge],
+               tangent_color, scale)
+    if tone_index is not None:
+        _circle(screen(view.centers[tone_index]), 5 * scale, _PALETTE["C"], 2 * scale)
+    for label, px, py in (("+a", center[0] + 4 * scale, y + side - 11 * scale),
+                          ("−a", center[0] + 4 * scale, y + 3 * scale),
+                          ("+b", x + 3 * scale, center[1] + 4 * scale),
+                          ("−b", x + side - 14 * scale, center[1] + 4 * scale)):
+        _text(label, px, py, 8 * scale, _PALETTE["muted"], 16 * scale)
+    _text(localization.tr("scope.warp.title"), x, y - 20 * scale, 10 * scale,
+          _PALETTE["text"], side)
+    filters = ("shadows", "midtones", "white", "highlights", "all")
+    for index, (button, band) in enumerate(zip(box["warp_tones"], filters)):
+        bx, by, bw, bh = button
+        label = localization.tr("scope.warp.filter_" + band)
+        _fill(button, _PALETTE["blue" if index == selection else "header"])
+        _text(label, bx + bw * .5, by + bh * .3, 9 * scale, _PALETTE["text"], bw, align=.5)
+    if anchor is not None:
+        label = localization.tr("scope.warp.anchor", angle=f"{ANCHOR_DEGREES[anchor]:g}")
+        title_x, title_y, width, _ = box["warp_anchor_title"]
+        _text(label, title_x, title_y, 9 * scale, _PALETTE["text"], width)
+        for field, rail in box["warp_sliders"].items():
+            _warp_slider(rail, localization.tr("property.warp_" + field),
+                         warp.field(field)[anchor], FIELD_RANGES[field], scale)
+    if tone_index is not None:
+        _warp_slider(box["adaptance_half_saturation"],
+                     localization.tr("property.adaptance_half_saturation"),
+                     adaptance.half_saturation, (.05, 1.), scale)
+
+
 def _draw_status(box, state):
     if state is not None and state.status == "current":
         return
@@ -526,7 +608,8 @@ def _draw_status(box, state):
           _PALETTE["orange" if failed else "muted"], width)
 
 
-def draw(region, box, state, key, stage, linear, tone, appearance, selected, active_control):
+def draw(region, box, state, key, stage, linear, tone, appearance, selected, active_control,
+         warp=None, adaptance=None, warp_tone=4, warp_anchor=None, warp_family="radial"):
     """Draw only the supplied view, with GPU state restored on exit."""
     import gpu
     from mathutils import Matrix
@@ -545,6 +628,9 @@ def draw(region, box, state, key, stage, linear, tone, appearance, selected, act
             _draw_header(box, stage)
             if stage == "LINEAR":
                 _draw_linear(box, state, key, linear)
+            elif stage == "WARP":
+                _draw_warp(box, state, key, warp, adaptance, tone, warp_tone, warp_anchor,
+                           warp_family)
             else:
                 _draw_tone(box, state, key, linear, tone, appearance, selected, active_control)
             _draw_status(box, state)
@@ -557,6 +643,7 @@ def release(key, *, appearance_only=False):
     _TEXTURES.pop((key, "appearance"), None)
     if not appearance_only:
         _TEXTURES.pop(key, None)
+        _TEXTURES.pop((key, "warp"), None)
 
 
 def reset():

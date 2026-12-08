@@ -10,9 +10,9 @@ from typing import Optional
 
 import numpy as np
 
-from .kernel import lut
-from .kernel.settings import stack_directions
-from .kernel.stage2_parameters import (
+from ....kernel import lut
+from ....kernel.settings import stack_directions
+from ....kernel.stage2_parameters import (
     MATRIX_BLUE_SLOT, MATRIX_NEUTRAL_SLOT, MATRIX_RED_SLOT,
     OUTPUT_MATRIX_ROW_SLOTS, prepare_parameters,
 )
@@ -30,6 +30,7 @@ class PreparedStack:
     cube: object
     diagnostics: Optional[object] = None
     directions: tuple = ()
+    backend: str = "GPU"
 
 
 def _signature(settings, space, directions):

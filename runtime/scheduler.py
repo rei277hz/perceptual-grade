@@ -215,6 +215,11 @@ class WorkScheduler:
         task = self._tasks.get(key)
         return () if task is None else task.prerequisites
 
+    def resources(self, key):
+        """Return the resources reserved by a submitted task."""
+        task = self._tasks.get(key)
+        return () if task is None else task.resources
+
     def is_promoted(self, key):
         """Whether a plot currently promotes this prerequisite key."""
         promoted = self._plot_prerequisites(tuple(self._tasks.values()))

@@ -126,7 +126,7 @@ def _viewport_descriptor(window, context):
 
 def _change_stage(key, stage):
     _editors[key].stage = stage
-    if stage == "LINEAR":
+    if stage != "TONE":
         _runtime.release_appearance(key)
         display.release(key, appearance_only=True)
 
@@ -182,6 +182,7 @@ def _display_changed(before, after):
         or before.status != after.status or before.error != after.error
         or before.appearance_status != after.appearance_status
         or before.appearance_error != after.appearance_error
+        or before.warp is not after.warp
     )
 
 
@@ -253,13 +254,17 @@ def _draw():
     state = _readout(key, node, context.scene)
     callbacks = _interaction.callbacks
     linear = callbacks.linear_settings(node)
-    tone = callbacks.tone_settings(node) if preferences.stage == "TONE" else None
+    tone = callbacks.tone_settings(node) if preferences.stage in {"TONE", "WARP"} else None
     appearance = (callbacks.appearance_settings(node)
                   if preferences.stage == "TONE" else None)
-    active_control = (None if tone is None else
+    warp = callbacks.warp_settings(node) if preferences.stage == "WARP" else None
+    adaptance = callbacks.adaptance_settings(node) if preferences.stage == "WARP" else None
+    active_control = (None if appearance is None else
                       _interaction.active_appearance_control(key, box, tone, appearance))
     display.draw(region, box, state, key, preferences.stage, linear, tone, appearance,
-                 preferences.tone_anchor, active_control)
+                 preferences.tone_anchor, active_control, warp, adaptance,
+                 preferences.warp_tone, preferences.warp_anchor,
+                 preferences.warp_family)
     if (_runtime.timing is not None and state is not None
             and state.status == "current" and state.rgba is not None):
         _runtime.record_draw(key, state.rgba)
@@ -377,7 +382,8 @@ def reset(*, preserve_preferences=False):
 
 
 def register(create_runtime, *, begin, edit, finish, cancel,
-             linear_settings, tone_settings, appearance_settings, peak_menu, timer_router,
+             linear_settings, tone_settings, appearance_settings, warp_settings,
+             adaptance_settings, peak_menu, timer_router,
              scheduler=None):
     global _runtime, _interaction, _draw_handle, _shutting_down, _timer_router
     _timer_router = timer_router
@@ -387,7 +393,11 @@ def register(create_runtime, *, begin, edit, finish, cancel,
             raise ValueError("Vectorscope runtime must share the application scheduler")
         _runtime.on_display = _tag_redraw
         callbacks = GestureCallbacks(begin, edit, finish, cancel, linear_settings,
-                                     tone_settings, appearance_settings, peak_menu)
+                                     tone_settings=tone_settings,
+                                     appearance_settings=appearance_settings,
+                                     warp_settings=warp_settings,
+                                     adaptance_settings=adaptance_settings,
+                                     peak_menu=peak_menu)
         _interaction = Interaction(_runtime, callbacks, _editors, _close, _change_stage, _observe)
     _shutting_down = False
     if not PG_OT_toggle_vectorscope.is_registered:

@@ -38,6 +38,7 @@ from ...kernel import (
     project_source_white,
     project_source_white_component,
 )
+from ...kernel.warp6 import project_pair as project_warp_pair
 from ...kernel.node_templates import (
     FALLBACK_KERNEL,
     instantiate_grade,
@@ -63,8 +64,8 @@ from ...kernel.stage2_parameters import (
     parameter_image_matches, parameter_bundle_receipt_matches,
     set_parameter_bundle_signature,
 )
-from ...lut_gpu import PreparedStack as _PreparedStack
-from ...lut_helper import StackHelperBackend
+from .stack.lut_gpu import PreparedStack as _PreparedStack
+from .stack.lut_helper import StackHelperBackend
 from ...kernel.lut import STACK_COMPOSITION_SCHEMA, STACK_INVERSE_SCHEMA
 from ...kernel.settings import D65, SPACES, StackEntrySettings, split_stack_entries, stack_directions
 from ...kernel.tone_ui import (
@@ -75,6 +76,8 @@ from ...kernel.grade_ui import (
     GRADE_DEFAULTS as _GRADE_UI_DEFAULTS,
     APPEARANCE_FIELDS as _APPEARANCE_FIELDS, OUTPUT_FIELDS as _OUTPUT_FIELDS,
     GRADE_FIELDS as _ALL_GRADE_FIELDS,
+    WARP_FIELDS as _WARP_FIELDS,
+    ADAPTANCE_FIELDS as _ADAPTANCE_FIELDS,
 )
 from ...kernel.settings import APPEARANCE_LIMITS, OUTPUT_LIMITS
 from .policy import node as node_policy
@@ -206,6 +209,25 @@ _TONE_FIELDS = TONE_FIELDS
 _ANIMATABLE_TONE_FIELDS = tuple(name for name in _TONE_FIELDS if name != "peak_nits")
 _GIZMO_TONE_FIELDS = (*TONE_LEVEL_FIELDS, "fit")
 _ADAPTANCE_TONES = ("shadows", "midtones", "white", "highlights")
+_WARP_GESTURE_PAIRS = {
+    tuple(f"warp_{field}_{anchor}" for field in pair)
+    for anchor in range(6)
+    for pair in (("radial_spread", "radial_hue_offset"),
+                 ("perpendicular_spread", "perpendicular_hue_offset"))
+}
+_ADAPTANCE_GESTURE_PAIRS = {
+    (f"adaptance_a_{tone}", f"adaptance_b_{tone}") for tone in range(len(_ADAPTANCE_TONES))
+}
+_ADAPTANCE_GESTURE_FIELDS = {("adaptance_half_saturation",)}
+_WARP_GESTURE_FIELD_INFO = {
+    f"warp_{field}_{anchor}": (field, anchor)
+    for field in FIELD_RANGES
+    for anchor in range(len(ANCHOR_DEGREES))
+}
+_GIZMO_COLOR_FIELDS = (_WARP_GESTURE_PAIRS | _ADAPTANCE_GESTURE_PAIRS
+                       | _ADAPTANCE_GESTURE_FIELDS
+                       | {(name,) for name in (*_WARP_GESTURE_FIELD_INFO,
+                                                *_APPEARANCE_FIELDS)})
 _GRADE_FIELDS = _ALL_GRADE_FIELDS
 _GRADE_DEFAULTS = _GRADE_UI_DEFAULTS
 _ANIMATABLE_GRADE_FIELDS = _GRADE_FIELDS
@@ -659,6 +681,22 @@ def _scope_appearance_settings(node):
     return _stage2_settings(settings)[2]
 
 
+def _scope_warp_settings(node):
+    """Return the projected Warp settings used by the Warp Gizmo."""
+    _owner, settings = _grade_settings_for_node(node)
+    if settings is None:
+        return Warp6Settings()
+    return _stage2_settings(settings)[0]
+
+
+def _scope_adaptance_settings(node):
+    """Return the authoritative Adaptance settings used by the Warp Gizmo."""
+    _owner, settings = _grade_settings_for_node(node)
+    if settings is None:
+        return AdaptanceSettings()
+    return _stage2_settings(settings)[1]
+
+
 def _kernel_signature(tree_type, settings, working_space):
     if isinstance(settings, Settings):
         return _signature(tree_type, _snapshot_values(settings), working_space)
@@ -809,15 +847,17 @@ def _kernel(tree_type, prepared, working_space, signature, parameter_images=None
     return tree
 
 
-def _stack_signature(entries, working_space):
+def _stack_signature(entries, working_space, backend="GPU"):
     settings, directions = split_stack_entries(entries)
-    return _stack_settings_signature(settings, working_space, directions)
+    return _stack_settings_signature(settings, working_space, directions, backend)
 
 
-def _stack_settings_signature(settings, working_space, directions):
+def _stack_settings_signature(settings, working_space, directions, backend="GPU"):
+    if backend not in {"GPU", "CPU"}:
+        raise ValueError("Grade Stack solver must be GPU or CPU")
     directions = stack_directions(len(settings), directions or None)
     values = tuple(_snapshot_values(item) for item in settings)
-    payload = (STACK_COMPOSITION_SCHEMA, values)
+    payload = (STACK_COMPOSITION_SCHEMA, backend, values)
     if "INVERSE" in directions:
         payload += (STACK_INVERSE_SCHEMA, directions)
     return _signature("forward-stack", payload, working_space)
@@ -1514,7 +1554,8 @@ def _record_for(node, desired_signature=None, source=None):
     )
     record = {"node": node, "state": state, "source": source,
               "stack": _is_stack_node(node),
-              "stack_entries": stack_entries}
+              "stack_entries": stack_entries,
+              "stack_backend": node.pg_stack_backend if _is_stack_node(node) else None}
     _node_stores[pointer] = record
     return record
 
@@ -1568,10 +1609,10 @@ def _consume_effects(node, effects, preparation=None, record=None, defer_build=F
         try:
             if preparation is None or _preparation_runtime is None:
                 raise RuntimeError("Grade preparation inputs or runtime are unavailable")
-            source, signature, settings, working_space, lane, progressive = preparation
+            source, signature, settings, working_space, lane, progressive, backend = preparation
             if signature != effects.prepare_signature:
                 raise RuntimeError("Preparation effect does not match its snapshot")
-            payload = settings if lane == "grade" else (settings, working_space)
+            payload = settings if lane == "grade" else (settings, working_space, backend)
             request = (signature, payload, lane, progressive, record.get("playback_session"))
             if _scheduler is not None and recovery is None:
                 _schedule_preparation(source, request)
@@ -1647,10 +1688,12 @@ def _request_node(node, working_space, snapshots=None, *, frame_scene=None, reco
             snapshots[source] = snapshot
     if _is_stack_node(node):
         snapshot = tuple(snapshot)
-        signature = _stack_signature(snapshot, working_space)
+        backend = node.pg_stack_backend
+        signature = _stack_signature(snapshot, working_space, backend)
         preparation_signature = signature
         lane = "lut"
     else:
+        backend = None
         values = _snapshot_values(snapshot)
         signature = _signature(node.id_data.bl_idname, values, working_space)
         preparation_signature = _preparation_signature(values, working_space)
@@ -1705,7 +1748,7 @@ def _request_node(node, working_space, snapshots=None, *, frame_scene=None, reco
             preparation_signature=preparation_signature,
         ),
         (source, preparation_signature, snapshot, working_space, lane,
-         lane == "lut" and bool(state.gesture_active)),
+         lane == "lut" and bool(state.gesture_active), backend),
         recovery=recovery,
     ))
     if ((getattr(node, "pg_use_bake", False)
@@ -1720,7 +1763,9 @@ def _publication_signature(record, prepared):
     if record["stack"]:
         if not isinstance(prepared, _PreparedStack):
             raise TypeError("LUT preparation returned an invalid Stack result")
-        return _stack_settings_signature(prepared.settings, prepared.space, prepared.directions)
+        return _stack_settings_signature(
+            prepared.settings, prepared.space, prepared.directions, prepared.backend,
+        )
     prepared_settings = Settings(
         linear=prepared.linear.settings,
         tone=prepared.tone.settings,
@@ -1753,6 +1798,11 @@ def _publication_records(source, lane):
         except ReferenceError:
             continue
     return tuple(records)
+
+
+def _stack_backend_for_source(source):
+    records = _publication_records(source, "lut")
+    return records[0]["node"].pg_stack_backend if records else "GPU"
 
 
 def _handle_preparation_result(source, preparation_signature, prepared, error,
@@ -2458,8 +2508,10 @@ def _ensure_consistency_task(source, lane):
     prerequisites = (
         _consistency_keys(_stack_grade_users(source)) if lane == "lut" else ()
     )
+    resources = ("gpu",) if lane == "lut" and _stack_backend_for_source(source) == "GPU" else ()
     if (not _scheduler.has(key)
-            or _scheduler.prerequisites(key) != prerequisites):
+            or _scheduler.prerequisites(key) != prerequisites
+            or _scheduler.resources(key) != resources):
         _scheduler.submit(
             key, "consistency", lambda: _advance_preparation(source, lane),
             ready=lambda: _preparation_turn_ready(source, lane),
@@ -2469,7 +2521,7 @@ def _ensure_consistency_task(source, lane):
             ),
             on_error=lambda error: _retry_preparation(source, lane, error),
             pause_group="stack-preparation" if lane in {"grade", "lut"} else None,
-            resources=("gpu",) if lane == "lut" else (),
+            resources=resources,
             prerequisites=prerequisites,
             promotion_satisfied=(
                 lambda: _stack_preview_current(source) if lane == "lut" else False
@@ -3011,6 +3063,11 @@ def _stack_changed(entry, _context):
         _refresh_stack_policy(node)
 
 
+def _stack_backend_changed(node, _context):
+    if _is_stack_node(node) and not _lifecycle.reset_pending:
+        _refresh_stack_policy(node)
+
+
 def _refresh_stack_policy(node):
     _index_output_node(node)
     _cancel_stale_color_gestures(node)
@@ -3022,10 +3079,15 @@ def _refresh_stack_policy(node):
 def _dispatch_stack_replacement(node):
     if _lifecycle.reset_pending:
         return ()
+    had_record = node.as_pointer() in _node_stores
     record = _record_for(node)
     entries = _stack_entry_observations(node)
-    changed = stack_changed(record["stack_entries"], entries)
+    backend = node.pg_stack_backend
+    changed = (not had_record
+               or stack_changed(record["stack_entries"], entries)
+               or record.get("stack_backend", "GPU") != backend)
     record["stack_entries"] = entries
+    record["stack_backend"] = backend
     return _dispatch(node, node_policy.Event("stack_replace", stack_changed=changed))
 
 
@@ -3193,7 +3255,7 @@ def _settings_signature_for(node):
         space = _working_space()
         settings = _settings_for_node(node, space)
         if _is_stack_node(node):
-            return _stack_signature(settings, space)
+            return _stack_signature(settings, space, node.pg_stack_backend)
         return _signature(
             node.id_data.bl_idname,
             _snapshot_values(settings),
@@ -3268,6 +3330,7 @@ class _ColorGesture:
     owner: object
     entry_identity: str | int | None
     baseline: tuple[tuple[str, float | None], ...]
+    active_fields: tuple[str, ...]
 
     @property
     def stage(self):
@@ -3286,10 +3349,8 @@ def _color_gesture_entry(node):
 
 def _begin_color_gesture(window_key, node, fields):
     """Bind one Adaptance a/b pair to its settings owner."""
-    if fields not in {
-        (f"adaptance_a_{tone}", f"adaptance_b_{tone}")
-        for tone in range(len(_ADAPTANCE_TONES))
-    }:
+    fields = tuple(fields)
+    if fields not in _ADAPTANCE_GESTURE_PAIRS:
         raise ValueError("Invalid Warp gesture fields")
     if not _is_output_node(node):
         return None
@@ -3299,13 +3360,14 @@ def _begin_color_gesture(window_key, node, fields):
 
 def _begin_gizmo_gesture(window_key, node, fields):
     """Bind one supported Gizmo control to the current Grade owner."""
+    fields = tuple(fields)
     if fields in {("source_x", "source_y"), ("exposure",),
                   ("cr_balance",), ("yb_balance",),
                   ("cr_spread", "cr_heading"), ("yb_spread", "yb_heading")}:
         get_controls = _linear_controls
     elif len(fields) == 1 and fields[0] in _GIZMO_TONE_FIELDS:
         get_controls = _tone_controls
-    elif len(fields) == 1 and fields[0] in APPEARANCE_LIMITS:
+    elif fields in _GIZMO_COLOR_FIELDS:
         if not _is_output_node(node):
             return None
         owner, settings = _grade_settings_for_node(node)
@@ -3322,13 +3384,16 @@ def _begin_pair_gesture(window_key, node, owner, settings, fields):
     if (owner is None or _gesture_token(window_key) in _color_gestures
             or any(gesture.owner == owner for gesture in _color_gestures.values())):
         return None
+    fields = tuple(fields)
     entry = _color_gesture_entry(node)
+    baseline_fields = _WARP_FIELDS if fields[0] in _WARP_GESTURE_FIELD_INFO else fields
     baseline = tuple((name, getattr(settings, name)
-                      if settings.is_property_set(name) else None) for name in fields)
-    token = _press_gesture(window_key, node, (0, 0), bpy.context.scene, fields=fields)
+                      if settings.is_property_set(name) else None) for name in baseline_fields)
+    token = _press_gesture(window_key, node, (0, 0), bpy.context.scene,
+                           fields=baseline_fields)
     if token is not None:
         _color_gestures[token] = _ColorGesture(
-            _gesture_identity(node), owner, entry, baseline,
+            _gesture_identity(node), owner, entry, baseline, fields,
         )
         _activate_gesture(window_key, token)
     return token
@@ -3382,10 +3447,10 @@ def _edit_gizmo_gesture(window_key, token, node, values):
         return False
     gesture = _color_gestures[token]
     values = tuple(map(float, values))
-    if len(values) != len(gesture.baseline) or not all(map(math.isfinite, values)):
+    fields = gesture.active_fields
+    if len(values) != len(fields) or not all(map(math.isfinite, values)):
         raise ValueError("Gesture values must match its settings fields and be finite")
     if gesture.stage != "color":
-        fields = tuple(name for name, _value in gesture.baseline)
         controls = (_linear_controls if gesture.stage == "linear" else _tone_controls)(
             gesture.owner,
         )
@@ -3429,11 +3494,32 @@ def _write_color_gesture(gesture, values, *, token=None):
     except ReferenceError:
         # A deleted owner has no surviving settings to restore.
         return
+    active_fields = gesture.active_fields
     if values is None:
         writes = gesture.baseline
+    elif active_fields[0] in _WARP_GESTURE_FIELD_INFO:
+        current = _warp_settings(settings)
+        names = tuple(_WARP_GESTURE_FIELD_INFO[name][0] for name in active_fields)
+        anchors = tuple(_WARP_GESTURE_FIELD_INFO[name][1] for name in active_fields)
+        if len(set(anchors)) != 1:
+            raise ValueError("Warp gesture fields must share an anchor")
+        anchor = anchors[0]
+        if len(active_fields) == 1:
+            projected = project_warp(current, active_field=names[0], active_index=anchor,
+                                     requested=values[0])
+        else:
+            projected = project_warp_pair(current, active_fields=names, active_index=anchor,
+                                          requested=values)
+        projected_values = (value for field in FIELD_RANGES for value in projected.field(field))
+        writes = tuple(zip(_WARP_FIELDS, projected_values, strict=True))
     else:
-        writes = tuple((name, value) for (name, _baseline), value
-                       in zip(gesture.baseline, values, strict=True))
+        if active_fields[0] in _ADAPTANCE_FIELDS:
+            values = tuple(
+                max(settings.bl_rna.properties[name].hard_min,
+                    min(settings.bl_rna.properties[name].hard_max, value))
+                for name, value in zip(active_fields, values, strict=True)
+            )
+        writes = tuple(zip(active_fields, values, strict=True))
     previous = tuple((name, getattr(settings, name)
                       if settings.is_property_set(name) else None)
                      for name, _value in writes)
@@ -4952,6 +5038,7 @@ class PGStackEntry(bpy.types.PropertyGroup):
 
 def _draw_stack_node(node, context, layout):
     layout.context_pointer_set("pg_stack_node", node)
+    layout.prop(node, "pg_stack_backend")
     for index, entry in enumerate(node.pg_stack_entries):
         row = layout.row(align=True)
         row.alignment = "EXPAND"
@@ -5133,6 +5220,14 @@ class PGShaderGradeStack(bpy.types.ShaderNodeCustomGroup):
     bl_width_default = 320
     pg_stack_entries: CollectionProperty(type=PGStackEntry)
     pg_active_index: IntProperty(default=0, min=0, update=_stack_focus_changed)
+    pg_stack_backend: EnumProperty(
+        name=localization.native("property.stack_backend"),
+        description=localization.native("tooltip.stack_backend"),
+        translation_context=localization.CONTEXT,
+        items=(("GPU", localization.native("enum.stack_backend.gpu"), ""),
+               ("CPU", localization.native("enum.stack_backend.cpu"), "")),
+        default="GPU", options=set(), update=_stack_backend_changed,
+    )
     pg_bake_image: PointerProperty(
         type=bpy.types.Image, name=localization.native("property.bake_image"),
         description=localization.native("tooltip.bake_image"),
@@ -5185,6 +5280,14 @@ class PGCompositorGradeStack(bpy.types.CompositorNodeCustomGroup):
     bl_width_default = 320
     pg_stack_entries: CollectionProperty(type=PGStackEntry)
     pg_active_index: IntProperty(default=0, min=0, update=_stack_focus_changed)
+    pg_stack_backend: EnumProperty(
+        name=localization.native("property.stack_backend"),
+        description=localization.native("tooltip.stack_backend"),
+        translation_context=localization.CONTEXT,
+        items=(("GPU", localization.native("enum.stack_backend.gpu"), ""),
+               ("CPU", localization.native("enum.stack_backend.cpu"), "")),
+        default="GPU", options=set(), update=_stack_backend_changed,
+    )
     pg_bake_image: PointerProperty(
         type=bpy.types.Image, name=localization.native("property.bake_image"),
         description=localization.native("tooltip.bake_image"),
@@ -6494,6 +6597,8 @@ def register_scope(create_job, *, scheduler=None):
         finish=_end_color_gesture, cancel=_cancel_color_gesture,
         linear_settings=_scope_linear_settings, tone_settings=_scope_tone_settings,
         appearance_settings=_scope_appearance_settings,
+        warp_settings=_scope_warp_settings,
+        adaptance_settings=_scope_adaptance_settings,
         peak_menu=_show_gizmo_peak_menu, timer_router=_host_callbacks,
         scheduler=scheduler)
 

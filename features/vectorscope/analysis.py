@@ -1,6 +1,7 @@
 """Rec.709 Cb/Cr density analysis for the Linear Gizmo scope."""
 
 from dataclasses import dataclass
+from math import prod
 
 import numpy as np
 
@@ -52,14 +53,20 @@ def _project_linear_rgb(rgb, matrix, to_rec709):
         return (rgb @ matrix.T) @ to_rec709.T
 
 
-def _code_chroma(rgb):
+def rec709_code(rgb):
+    """Convert signed linear Rec.709 to the code RGB used to tint density bins."""
     with np.errstate(over="ignore", invalid="ignore"):
         magnitude = np.abs(rgb)
-        code = np.sign(rgb) * np.where(
+        return np.sign(rgb) * np.where(
             magnitude < 0.018,
             4.5 * magnitude,
             1.099 * np.power(magnitude, 0.45) - 0.099,
         )
+
+
+def _code_chroma(rgb):
+    code = rec709_code(rgb)
+    with np.errstate(over="ignore", invalid="ignore"):
         cb, cr = chroma(code)
         return code, cb, cr
 
@@ -95,14 +102,19 @@ class _PlotSamples:
 
     def histogram(self, bins):
         size = len(self.edges) - 1
-        weights = self.weights()
-        rgb_energy = weights[:, None] * np.clip(self.code[self.inside], 0.0, 1.0)
-        mass = np.bincount(bins, weights=weights, minlength=size * size).reshape(size, size)
-        energy = np.stack([
-            np.bincount(bins, weights=channel, minlength=size * size).reshape(size, size)
-            for channel in rgb_energy.T
-        ], axis=-1)
-        return mass, energy
+        return bin_colors(bins, (size, size), self.weights(), self.code[self.inside])
+
+
+def bin_colors(bins, shape, weights, code):
+    """Sum alpha mass and alpha-weighted Rec.709 display RGB into the same bins."""
+    count = prod(shape)
+    rgb_energy = weights[:, None] * np.clip(code, 0., 1.)
+    mass = np.bincount(bins, weights=weights, minlength=count).reshape(shape)
+    energy = np.stack([
+        np.bincount(bins, weights=channel, minlength=count).reshape(shape)
+        for channel in rgb_energy.T
+    ], axis=-1)
+    return mass, energy
 
 
 def _plot_samples(rgba, linear_matrix, space, size):
@@ -235,7 +247,7 @@ def analyze_with_white_target(rgba, linear_matrix, space, *, sources=None, size=
     return trace_rgba(mass, energy), target
 
 
-__all__ = ("CHROMA_LIMIT", "SIZE", "accumulate", "analyze", "analyze_with_white_target",
+__all__ = ("CHROMA_LIMIT", "SIZE", "accumulate", "analyze", "analyze_with_white_target", "bin_colors",
            "chroma", "chroma_samples", "color_bar_targets", "color_histogram", "density",
-           "linear_to_rec709", "normalize_histogram", "splat_components", "trace_components",
+           "linear_to_rec709", "normalize_histogram", "rec709_code", "splat_components", "trace_components",
            "trace_rgba")

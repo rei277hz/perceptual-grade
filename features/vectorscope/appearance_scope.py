@@ -7,8 +7,7 @@ import numpy as np
 
 from ...color_core.linear import rgb_to_xyz
 from ...color_core.modcam16 import encode_cones, signed_hk
-from ...kernel.prepare import prepare_linear
-from ...kernel.settings import SATURATION_AXIS_SCALE
+from ...kernel.prepare import prepare_linear, saturation_position
 from .analysis import normalize_histogram, splat_components
 
 
@@ -73,10 +72,18 @@ def lightness_at_position(position, peak_j):
     return .5 * (low + high)
 
 
-def saturation_position(s):
-    """Compress raw C/|J_A| into picker coordinates, including infinity."""
-    saturation = np.clip(np.asarray(s, dtype=np.float64), 0., np.finfo(np.float64).max)
-    return saturation / np.hypot(SATURATION_AXIS_SCALE, saturation)
+def saturation_coordinates(ja, ab):
+    """Project modCAM16 samples onto the Warp unit disk (+a up, +b left)."""
+    ab = np.asarray(ab, dtype=np.float64)
+    a, b = ab[..., 0], ab[..., 1]
+    chroma = np.hypot(a, b)
+    saturation = np.where(chroma > 0., np.inf, 0.)
+    with np.errstate(over="ignore"):
+        np.divide(chroma, np.abs(ja), out=saturation, where=np.asarray(ja) != 0.)
+    xy = np.stack((-b, a), axis=-1)
+    direction = np.divide(xy, chroma[..., None], out=np.zeros_like(xy),
+                          where=chroma[..., None] > 0.)
+    return direction * saturation_position(saturation)[..., None]
 
 
 def _palette_anchors():
