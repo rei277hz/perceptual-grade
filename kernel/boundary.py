@@ -1,15 +1,20 @@
-"""Packaged fixed D65/AP1 output-boundary geometry and analysis helpers.
+"""Packaged fixed D65/AP1 output-boundary geometry and search helpers.
 
-The two-dimensional table stores the three tangent radii indexed by neutral
-response and hue. The smallest radius identifies the limiting AP1 channel.
+The two-dimensional table supplies three face-radius seeds indexed by neutral
+response and hue. The output guard brackets the fixed-J_A, fixed-hue ray with
+those seeds, then decodes candidate radii and returns the last legal AP1 value.
+The seed is an acceleration hint. It does not define the projected color.
 """
 from dataclasses import dataclass
+from functools import cached_property
 from importlib import resources
 import numpy as np
 from ..color_core import linear
 from .tables import readonly
 
 P = 1/.42
+MAXIMUM = 1024.
+BISECTION_STEPS = 24
 SEED_SPLIT = .9
 SEED_LOW_CELLS = 128
 SEED_HIGH_CELLS = 192
@@ -45,6 +50,35 @@ class PreparedBoundary:
     seed_high_cells: int = SEED_HIGH_CELLS
     seed_hue_cells: int = SEED_HUE_CELLS
     correction_steps: int = CORRECTION_STEPS
+
+    @cached_property
+    def response_bounds(self):
+        """Cone-response box enclosing the native AP1 cube.
+
+        Applying the inverse neutral-preserving AP1 matrix to every cube
+        channel gives a component-wise cone interval. Encoding its endpoints
+        bounds every response along a fixed-J_A, fixed-hue ray. The interval
+        can be looser than the AP1 cube, so candidates still need full RGB
+        legality checks.
+        """
+        cone_low = MAXIMUM * np.minimum(self.inverse, 0.).sum(axis=1)
+        cone_high = MAXIMUM * np.maximum(self.inverse, 0.).sum(axis=1)
+
+        def response(cone):
+            power = (self.fl * abs(cone)) ** .42
+            return np.sign(cone) * 400. * power / (27.13 + power)
+
+        low = tuple(map(float, response(cone_low)))
+        high = tuple(map(float, response(cone_high)))
+        return low, high
+
+    @property
+    def response_low(self):
+        return self.response_bounds[0]
+
+    @property
+    def response_high(self):
+        return self.response_bounds[1]
 
     def direction(self,hue):
         hue=np.asarray(hue)
@@ -113,6 +147,7 @@ class PreparedBoundary:
         return lo
 
     def seed(self,t,hue):
+        """Sample the normalized face-radius seed for neutral response and hue."""
         x=np.mod(hue/(2*np.pi),1.)*self.seed_hue_cells
         t=np.clip(t,0,1)
         split=self.seed_split

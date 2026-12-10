@@ -460,7 +460,7 @@ def _draw_appearance(box, state, key, peak_j, appearance_settings, active_contro
     if active_control is not None:
         if tone_active:
             message = localization.tr(
-                "gizmo.output_lightness_crossover",
+                "gizmo.tone_crossover",
                 value=f"{appearance_settings.tone_crossover:.2f}",
             )
         elif saturation_active:
@@ -555,17 +555,19 @@ def _draw_warp(box, state, key, warp, adaptance, tone, selection, anchor, family
     for point in view.reference:
         _lines(_target_corners(screen(point), 6 * scale, 2.5 * scale),
                _PALETTE["reference"], scale)
-    for index, (corner, tangent) in enumerate(zip(view.corners, view.tangents)):
+    for index, pair in enumerate(view.perpendicular_segments):
+        color = _PALETTE["text" if index == anchor and family == "perpendicular" else "orange"]
+        endpoints = [screen(point) for point in pair]
+        strokes = endpoints.copy()
+        r = 3.5 * scale
+        for px, py in endpoints:
+            diamond = ((px, py + r), (px + r, py), (px, py - r), (px - r, py))
+            for start, end in zip(diamond, diamond[1:] + diamond[:1]):
+                strokes.extend((start, end))
+        _lines(strokes, color, scale)
+    for index, corner in enumerate(view.corners):
         radial_color = _PALETTE["text" if index == anchor and family == "radial" else "orange"]
         _circle(screen(corner), 4 * scale, radial_color, 2 * scale)
-        px, py = screen(tangent)
-        r = 3.5 * scale
-        diamond = ((px, py + r), (px + r, py), (px, py - r), (px - r, py))
-        tangent_color = _PALETTE[
-            "text" if index == anchor and family == "perpendicular" else "orange"
-        ]
-        _lines([point for edge in zip(diamond, diamond[1:] + diamond[:1]) for point in edge],
-               tangent_color, scale)
     if tone_index is not None:
         _circle(screen(view.centers[tone_index]), 5 * scale, _PALETTE["C"], 2 * scale)
     for label, px, py in (("+a", center[0] + 4 * scale, y + side - 11 * scale),
@@ -589,9 +591,9 @@ def _draw_warp(box, state, key, warp, adaptance, tone, selection, anchor, family
             _warp_slider(rail, localization.tr("property.warp_" + field),
                          warp.field(field)[anchor], FIELD_RANGES[field], scale)
     if tone_index is not None:
-        _warp_slider(box["adaptance_half_saturation"],
-                     localization.tr("property.adaptance_half_saturation"),
-                     adaptance.half_saturation, (.05, 1.), scale)
+        _warp_slider(box["adaptance_half_influence_saturation"],
+                     localization.tr("property.adaptance_half_influence_saturation"),
+                     adaptance.half_influence_saturation, (.05, 1.), scale)
 
 
 def _draw_status(box, state):

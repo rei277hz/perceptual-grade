@@ -45,6 +45,7 @@ class GestureCallbacks:
     tone_settings: Callable
     appearance_settings: Callable
     warp_settings: Callable
+    warp_origin: Callable
     adaptance_settings: Callable
     peak_menu: Callable
 
@@ -54,6 +55,13 @@ class _WhiteControl:
     receipt: "WhiteDragReceipt"
     model: WhiteDrag
     source_xy: tuple[float, float]
+
+
+@dataclass(frozen=True)
+class _ControlHit:
+    mode: str
+    fields: tuple[str, ...] = ()
+    perpendicular_side: int | None = None
 
 
 @dataclass
@@ -74,6 +82,8 @@ class _Drag:
     panel_position: tuple | None = None
     panel_size: float | tuple | None = None
     chart_origin: tuple | None = None
+    perpendicular_side: int | None = None
+    warp_origin: object | None = None
 
 
 def _tone_hit(rect, point, model, selected, scale, peak_j):
@@ -93,7 +103,7 @@ def _control_cursor(stage, mode):
     if (mode in {"close", "linear_tab", "warp_tab", "tone_tab", "peak"}
             or mode.startswith("warp_tone_")):
         return "HAND_POINT"
-    if mode in {"warp_field", "adaptance_half_saturation"}:
+    if mode in {"warp_field", "adaptance_half_influence_saturation"}:
         return "SCROLL_X"
     if (mode in {"header", "scope", "warp_center", "warp_radial", "warp_perpendicular"}
             or mode in HANDLE_AXES):
@@ -289,8 +299,8 @@ class Interaction:
         if mode == "warp_center":
             index = int(fields[0].rsplit("_", 1)[1])
             return self.callbacks.adaptance_settings(node).targets[index]
-        if mode == "adaptance_half_saturation":
-            return (self.callbacks.adaptance_settings(node).half_saturation,)
+        if mode == "adaptance_half_influence_saturation":
+            return (self.callbacks.adaptance_settings(node).half_influence_saturation,)
         if mode.startswith("warp_"):
             settings = self.callbacks.warp_settings(node)
             index = int(fields[0].rsplit("_", 1)[1])
@@ -309,24 +319,24 @@ class Interaction:
     def _control_at(self, key, node, box, point):
         for item in ("close", "linear_tab", "warp_tab", "tone_tab"):
             if geometry.contains(box[item], point):
-                return item, ()
+                return _ControlHit(item)
         for handle, rect in box["resize_grips"].items():
             if geometry.contains(rect, point):
-                return "resize_" + handle, ()
+                return _ControlHit("resize_" + handle)
         if geometry.contains(box["header"], point):
-            return "header", ()
+            return _ControlHit("header")
         if "warp_controls" in box:
             for index, rect in enumerate(box["warp_tones"]):
                 if geometry.contains(rect, point):
-                    return f"warp_tone_{index}", ()
+                    return _ControlHit(f"warp_tone_{index}")
             preferences = self.editors[key]
             if preferences.warp_anchor is not None:
                 for field, rect in box["warp_sliders"].items():
                     if geometry.contains(rect, point):
-                        return "warp_field", (f"warp_{field}_{preferences.warp_anchor}",)
+                        return _ControlHit("warp_field", (f"warp_{field}_{preferences.warp_anchor}",))
             if (preferences.warp_tone != 4
-                    and geometry.contains(box["adaptance_half_saturation"], point)):
-                return "adaptance_half_saturation", ("adaptance_half_saturation",)
+                    and geometry.contains(box["adaptance_half_influence_saturation"], point)):
+                return _ControlHit("adaptance_half_influence_saturation", ("adaptance_half_influence_saturation",))
             if geometry.contains(box["scope"], point):
                 hit = warp_geometry.handle_at(
                     box["scope"], self.callbacks.warp_settings(node),
@@ -335,12 +345,13 @@ class Interaction:
                     tone=self.callbacks.tone_settings(node),
                 )
                 if hit is not None:
-                    family, index = hit
+                    family, index, side = hit
                     if family == "center":
-                        return "warp_center", (f"adaptance_a_{index}", f"adaptance_b_{index}")
-                    return "warp_" + family, tuple(f"{field}_{index}"
-                                                   for field in _WARP_FAMILIES[family])
-            return "body", ()
+                        return _ControlHit("warp_center",
+                                           (f"adaptance_a_{index}", f"adaptance_b_{index}"))
+                    fields = tuple(f"{field}_{index}" for field in _WARP_FAMILIES[family])
+                    return _ControlHit("warp_" + family, fields, side)
+            return _ControlHit("body")
         if "curve" in box:
             x, y, w, h = box["curve"]
             # Endpoint markers straddle the plot border and the edge sliders.
@@ -350,7 +361,7 @@ class Interaction:
                 index = _tone_hit(box["curve"], point, tone_model(tone),
                                   self.editors[key].tone_anchor, box["scale"], tone_peak_j(tone))
                 if index is not None:
-                    return "curve", (TONE_LEVEL_FIELDS[index],)
+                    return _ControlHit("curve", (TONE_LEVEL_FIELDS[index],))
         if "appearance" in box:
             tone = self.callbacks.tone_settings(node)
             appearance = self.callbacks.appearance_settings(node)
@@ -358,10 +369,10 @@ class Interaction:
                 box["appearance"], appearance, tone_peak_j(tone), point, box["scale"],
             )
             if appearance_control is not None:
-                return appearance_control, (appearance_control,)
+                return _ControlHit(appearance_control, (appearance_control,))
         for item in SLIDER_RANGES:
             if item in box and geometry.contains(box[item], point):
-                return item, (item,)
+                return _ControlHit(item, (item,))
         if "scope" in box:
             positions = geometry.handle_positions(
                 box["scope"], self.callbacks.linear_settings(node), box["scale"],
@@ -370,15 +381,15 @@ class Interaction:
             handle = geometry.linear_handle_at(positions, rails, point, box["scale"])
             if handle in HANDLE_AXES:
                 axis = HANDLE_AXES[handle]
-                return handle, (axis + "_spread", axis + "_heading")
+                return _ControlHit(handle, (axis + "_spread", axis + "_heading"))
             if handle is not None:
                 axis = HANDLE_AXES[handle.removeprefix("balance_")]
-                return handle, (axis + "_balance",)
+                return _ControlHit(handle, (axis + "_balance",))
             if geometry.contains(box["scope"], point):
-                return "scope", ("source_x", "source_y")
+                return _ControlHit("scope", ("source_x", "source_y"))
         elif geometry.contains(box["peak"], point):
-            return "peak", ()
-        return "body", ()
+            return _ControlHit("peak")
+        return _ControlHit("body")
 
     def _white_control(self, key, node, frame):
         inputs = self.runtime.begin_white_drag(key, node, frame=frame)
@@ -389,7 +400,8 @@ class Interaction:
         return None if model is None else _WhiteControl(receipt, model, settings.linear.source_xy)
 
     def _press_control(self, key, node, box, point, origin, frame):
-        mode, fields = self._control_at(key, node, box, point)
+        hit = self._control_at(key, node, box, point)
+        mode, fields = hit.mode, hit.fields
         white = self._white_control(key, node, frame) if mode == "scope" else None
         if mode == "scope" and white is None:
             mode, fields = "body", ()
@@ -427,9 +439,11 @@ class Interaction:
             if mode != "warp_center":
                 self.editors[key].warp_anchor = index
                 self.editors[key].warp_family = mode.removeprefix("warp_")
-            chart_origin = self._chart_origin(key, node, mode, index)
+            chart_origin = self._chart_origin(key, node, mode, index, hit.perpendicular_side)
         return _Drag(key, editor.binding(node), frame, mode, rect, origin, box["scale"],
                      fields, values, white, pivot_guide=pivot_guide, chart_origin=chart_origin,
+                     perpendicular_side=hit.perpendicular_side,
+                     warp_origin=self.callbacks.warp_origin(node) if self._warp_shape(mode, fields) else None,
                      panel_position=self.editors[key].position if mode == "header" or resizing else None,
                      panel_size=self.editors[key].sizes.get(self.editors[key].stage) if resizing else None)
 
@@ -482,7 +496,7 @@ class Interaction:
             return False
         key, area, region, node, box, point = hit
         with bpy.context.temp_override(window=window, area=area, region=region):
-            mode, _ = self._control_at(key, node, box, point)
+            mode = self._control_at(key, node, box, point).mode
         self._set_hover_cursor(window, _control_cursor(self.editors[key].stage, mode))
         if mode in _APPEARANCE_CONTROLS:
             self._set_appearance_hover(key[0], area, point)
@@ -490,7 +504,7 @@ class Interaction:
             self._set_appearance_hover(key[0])
         return True
 
-    def _chart_origin(self, key, node, mode, index):
+    def _chart_origin(self, key, node, mode, index, perpendicular_side):
         warp = self.callbacks.warp_settings(node)
         if mode == "warp_center":
             preferences = self.editors[key]
@@ -498,7 +512,9 @@ class Interaction:
                                      self.callbacks.tone_settings(node),
                                      preferences.warp_tone)
             return view.centers[index]
-        return warp_geometry.warp_point(warp, index, mode.removeprefix("warp_"))
+        if mode == "warp_perpendicular":
+            return warp_geometry.perpendicular_point(warp, index, perpendicular_side)
+        return warp_geometry.radial_point(warp, index)
 
     def _drag_values(self, drag, node, mouse):
         dx, dy = mouse[0] - drag.origin[0], mouse[1] - drag.origin[1]
@@ -522,17 +538,14 @@ class Interaction:
         if drag.chart_origin is not None:
             point = (drag.chart_origin[0] + 2. * dx / drag.rect[2],
                      drag.chart_origin[1] + 2. * dy / drag.rect[3])
-            index = int(drag.fields[0].rsplit("_", 1)[1])
             if drag.mode == "warp_center":
+                index = int(drag.fields[0].rsplit("_", 1)[1])
                 return warp_geometry.center_values(
                     index, point=point,
                     tone=self.callbacks.tone_settings(node),
                 )
-            warp = self.callbacks.warp_settings(node)
-            solve = (warp_geometry.radial_values if drag.mode == "warp_radial"
-                     else warp_geometry.tangent_values)
-            return solve(warp, index, point)
-        if drag.mode in {"warp_field", "adaptance_half_saturation"}:
+            return point
+        if drag.mode in {"warp_field", "adaptance_half_influence_saturation"}:
             low, high = (.05, 1.)
             if drag.mode == "warp_field":
                 field = drag.fields[0].removeprefix("warp_").rsplit("_", 1)[0]
@@ -579,17 +592,32 @@ class Interaction:
         delta = dy / drag.rect[3] if vertical else dx / drag.rect[2]
         return (min(hi, max(lo, drag.values[0] + delta * (hi - lo))),)
 
-    def _edit_drag(self, drag, node, values):
+    @staticmethod
+    def _warp_shape(mode, fields):
+        return (mode in {"warp_radial", "warp_perpendicular"} or
+                (mode == "warp_field" and not fields[0].startswith("warp_exposure")))
+
+    def _edit_drag(self, drag, node, values, *, handle_point=False, rebase=False):
         if drag.token is None:
-            if values == drag.values:
+            start = tuple(drag.chart_origin) if handle_point else drag.values
+            if values == start:
                 return True
-            unchanged = self._control_values(drag.mode, node, drag.fields) == drag.values
+            if drag.warp_origin is not None:
+                unchanged = self.callbacks.warp_origin(node) == drag.warp_origin
+            else:
+                unchanged = self._control_values(drag.mode, node, drag.fields) == drag.values
             if unchanged:
                 drag.token = self.callbacks.begin(drag.key[0], node, drag.fields)
             if drag.token is None:
                 self._cancel_drag(drag.key[0])
                 return False
-        if not self.callbacks.edit(drag.key[0], drag.token, node, values):
+        options = {}
+        if handle_point:
+            options = {"warp_point": values, "perpendicular_side": drag.perpendicular_side}
+            values = ()
+        elif rebase:
+            options = {"rebase": True}
+        if not self.callbacks.edit(drag.key[0], drag.token, node, values, **options):
             self._cancel_drag(drag.key[0])
             return False
         return True
@@ -608,7 +636,7 @@ class Interaction:
                     values = (_j_to_nits(float(target), tone.reference_nits),)
             elif drag.mode == "fit":
                 values = (TONE_DEFAULTS[drag.mode],)
-            elif drag.mode == "adaptance_half_saturation":
+            elif drag.mode == "adaptance_half_influence_saturation":
                 values = (.25,)
             elif drag.white is not None:
                 values = D65
@@ -616,12 +644,14 @@ class Interaction:
                 values = (getattr(AppearanceSettings(), drag.mode),)
             else:
                 values = (0.,) * len(drag.fields)
-            if not self._edit_drag(drag, node, values):
+            rebase = drag.warp_origin is not None
+            if not self._edit_drag(drag, node, values, rebase=rebase):
                 return
             drag.values = self._control_values(drag.mode, node, drag.fields)
             if drag.chart_origin is not None:
                 index = int(drag.fields[0].rsplit("_", 1)[1])
-                drag.chart_origin = self._chart_origin(drag.key, node, drag.mode, index)
+                drag.chart_origin = self._chart_origin(drag.key, node, drag.mode, index,
+                                                       drag.perpendicular_side)
             if drag.white is not None:
                 drag.white = replace(drag.white, source_xy=drag.values)
         drag.origin = mouse
@@ -701,7 +731,8 @@ class Interaction:
                 else:
                     distance = math.dist(mouse, drag.origin)
                 if drag.token is not None or distance >= 3 * drag.scale:
-                    self._edit_drag(drag, node, self._drag_values(drag, node, mouse))
+                    self._edit_drag(drag, node, self._drag_values(drag, node, mouse),
+                                    handle_point=drag.mode in {"warp_radial", "warp_perpendicular"})
             if releasing and self.drags.pop(window_key, None) is drag:
                 recording = _white_recording(drag)
                 if recording is not None:

@@ -7,6 +7,7 @@ validated before a grade kernel is published.
 
 # pg-book: technical-report/en#grade-policy.warp-projection
 
+import cmath
 from dataclasses import dataclass, replace
 from functools import lru_cache
 import math
@@ -17,10 +18,10 @@ import numpy as np
 
 ANCHOR_DEGREES = (30., 90., 150., 210., 270., 330.)
 FIELD_RANGES = {
-    "exposure_stops": (-1., 1.),
-    "radial_spread": (-100., 150.),
+    "exposure_stops": (-.5, .5),
+    "radial_spread": (-100., 200.),
     "radial_hue_offset": (-180., 180.),
-    "perpendicular_spread": (-90., 90.),
+    "perpendicular_spread": (-95., 95.),
     "perpendicular_hue_offset": (-90., 90.),
 }
 _DEG = math.pi / 180.
@@ -52,10 +53,13 @@ class Warp6Settings:
     radial_hue_offset: tuple = (0.,) * 6
     perpendicular_spread: tuple = (0.,) * 6
     perpendicular_hue_offset: tuple = (0.,) * 6
+    half_influence_saturation: float = .25
 
     def __post_init__(self):
         for name in FIELD_RANGES:
             object.__setattr__(self, name, _array(getattr(self, name), name))
+        if not .05 <= self.half_influence_saturation <= 1.:
+            raise ValueError("half_influence_saturation must be between 0.05 and 1")
 
     @property
     def active(self):
@@ -79,16 +83,28 @@ def _direction(angle):
 
 def anchor_matrix(settings, index):
     """Return the 2x2 matrix at one fixed hue anchor."""
-    radial_offset = settings.radial_hue_offset[index] * _DEG
-    tangent_offset = settings.perpendicular_hue_offset[index] * _DEG
-    radial_gain = 1. + .01 * settings.radial_spread[index]
-    tangent_gain = 1. + .01 * settings.perpendicular_spread[index]
+    return np.array(_columns_at(settings, index)).T
+
+
+def _columns_at(settings, index):
+    return _anchor_columns(
+        index, settings.radial_spread[index], settings.radial_hue_offset[index],
+        settings.perpendicular_spread[index], settings.perpendicular_hue_offset[index],
+    )
+
+
+@lru_cache(maxsize=2048)
+def _anchor_columns(index, radial_spread, radial_hue, tangent_spread, tangent_hue):
+    radial_offset = radial_hue * _DEG
+    tangent_offset = tangent_hue * _DEG
+    radial_gain = 1. + .01 * radial_spread
+    tangent_gain = 1. + .01 * tangent_spread
     axis = _direction(_ORIGIN + index * _SECTOR)
     radial = _direction(_ORIGIN + index * _SECTOR + radial_offset) * radial_gain
     turned = _direction(_ORIGIN + index * _SECTOR + tangent_offset) * tangent_gain
     tangent = np.array((-turned[1], turned[0]))
-    return np.array((radial * axis[0] - tangent * axis[1],
-                     radial * axis[1] + tangent * axis[0])).T
+    return (tuple(radial * axis[0] - tangent * axis[1]),
+            tuple(radial * axis[1] + tangent * axis[0]))
 
 
 def _matrix_at(left, right, fraction):
@@ -97,10 +113,6 @@ def _matrix_at(left, right, fraction):
 
 def _cross(left, right):
     return left[0] * right[1] - left[1] * right[0]
-
-
-def _determinant(matrix):
-    return float(np.linalg.det(matrix))
 
 
 def _minimum_quadratic(coefficients, low, high):
@@ -121,6 +133,11 @@ def sector_certificate(left, right, sector):
     lower bound uses the eight DCTL intervals and a Lipschitz bound for the
     sinusoidal term, so narrow folds cannot pass between samples.
     """
+    return _sector_margin(left, right, sector, sign_only=True) > 0.
+
+
+def _sector_margin(left, right, sector, *, sign_only=False):
+    """Signed slack of the existing determinant and angular-derivative tests."""
     dx = right[:, 0] - left[:, 0]
     dy = right[:, 1] - left[:, 1]
     determinant = (_cross(left[:, 0], left[:, 1]),
@@ -134,8 +151,10 @@ def sector_certificate(left, right, sector):
         (_EPSILON + 128. * _FLOAT32_EPSILON) * scale * scale,
         math.inf,
     )
-    if _minimum_quadratic(determinant, 0., 1.) <= epsilon:
-        return False
+    minimum = _minimum_quadratic(determinant, 0., 1.)
+    determinant_margin = minimum - epsilon
+    if sign_only and determinant_margin <= 0.:
+        return determinant_margin
 
     xx = _cross(left[:, 0], dx)
     yy = _cross(left[:, 1], dy)
@@ -143,9 +162,11 @@ def sector_certificate(left, right, sector):
     qc = .5 * (xx - yy)
     qs = .5 * (_cross(left[:, 0], dy) + _cross(left[:, 1], dx))
     amplitude = math.hypot(qc, qs)
-    if _SECTOR * _minimum_quadratic(determinant, 0., 1.) + q0 - amplitude > epsilon:
-        return True
+    global_margin = _SECTOR * minimum + q0 - amplitude - epsilon
+    if sign_only and global_margin > 0.:
+        return global_margin
 
+    interval_margin = math.inf
     for interval in range(8):
         low = interval / 8.
         high = (interval + 1) / 8.
@@ -154,9 +175,10 @@ def sector_certificate(left, right, sector):
         angle_twice = 2. * (_ORIGIN + (sector + middle) * _SECTOR)
         q = q0 + qc * math.cos(angle_twice) + qs * math.sin(angle_twice)
         lower_bound = _SECTOR * det_minimum + q - .125 * _SECTOR * amplitude
-        if lower_bound <= epsilon:
-            return False
-    return True
+        interval_margin = min(interval_margin, lower_bound - epsilon)
+        if sign_only and interval_margin <= 0.:
+            return interval_margin
+    return min(determinant_margin, max(global_margin, interval_margin))
 
 
 def _radial_gaps(settings):
@@ -179,12 +201,19 @@ def certificate(settings):
     """Return whether all sectors and the cyclic radial winding are valid."""
     if _radial_gaps(settings) is None:
         return False
-    matrices = tuple(anchor_matrix(settings, index) for index in range(6))
-    for index, matrix in enumerate(matrices):
-        next_matrix = matrices[(index + 1) % 6]
-        if not sector_certificate(matrix, next_matrix, index):
-            return False
-    return True
+    return all(_certified_sector(settings, i) for i in range(6))
+
+
+def _certified_sector(settings, index):
+    return _certified_edge(index, _columns_at(settings, index),
+                           _columns_at(settings, (index + 1) % 6))
+
+
+@lru_cache(maxsize=4096)
+def _certified_edge(sector, left, right):
+    # Editing one spoke changes at most two sectors. A cascade reuses the
+    # earlier edge checks as it opens the next sector around the wheel.
+    return sector_certificate(np.array(left).T, np.array(right).T, sector)
 
 
 def _wrap_degrees(value):
@@ -254,21 +283,19 @@ def _mix(start, end, amount):
     return tuple(a + amount * (b - a) for a, b in zip(start, end))
 
 
-def _smooth_hue_profile(active_index, requested):
-    """Bound neighboring hue-offset changes to preserve a smooth rotation."""
-    direction = math.copysign(1., requested) if requested else 0.
-    magnitude = abs(requested)
-    return tuple(
-        requested if index == active_index else
-        direction * max(0., magnitude - 50. * min(
-            (index - active_index) % 6,
-            (active_index - index) % 6,
-        ))
-        for index in range(6)
-    )
+def _exposure_weight(ja, opponent, half_influence_saturation):
+    # Scale before taking the norm so the weight is independent of chart units
+    # even when the unscaled chroma would overflow.
+    a, b = opponent[..., 0], opponent[..., 1]
+    scale = np.maximum(np.abs(ja), np.maximum(np.abs(a), np.abs(b)))
+    scale = np.where(scale > 0., scale, 1.)
+    chroma_squared = np.square(a / scale) + np.square(b / scale)
+    half_squared = np.square(half_influence_saturation * (ja / scale))
+    total = chroma_squared + half_squared
+    return np.divide(chroma_squared, total, out=np.zeros_like(total), where=total > 0.)
 
 
-def _forward_state(values, matrices, stops, mean):
+def _forward_state(values, matrices, stops, half_influence_saturation):
     opponent = values[..., 1:]
     angle = np.arctan2(opponent[..., 1], opponent[..., 0])
     position = np.remainder(np.rad2deg(angle) - 30., 360.) / 60.
@@ -284,23 +311,19 @@ def _forward_state(values, matrices, stops, mean):
         right = x[following] * opponent[..., 0] + y[following] * opponent[..., 1]
         output[..., axis + 1] = left + fraction * (right - left)
     if np.any(stops):
-        radius = np.hypot(opponent[..., 0], opponent[..., 1])
-        magnitude = np.hypot(values[..., 0], radius)
-        ratio = np.divide(radius, magnitude, out=np.zeros_like(radius), where=magnitude > 0.)
-        weight = np.minimum(1., 10. * ratio)
-        weight = weight * weight * (3. - 2. * weight)
+        weight = _exposure_weight(values[..., 0], opponent, half_influence_saturation)
         hue_stops = stops[sector] + fraction * (stops[following] - stops[sector])
-        output *= np.exp2(mean + weight * (hue_stops - mean))[..., None]
-    return output
+        output *= np.exp2(weight * hue_stops)[..., None]
+    neutral = (opponent[..., 0] == 0.) & (opponent[..., 1] == 0.)
+    return np.where(neutral[..., None], values, output)
 
 
-def _inverse_state_batch(values, settings, matrices, stops, mean):
+def _inverse_state_batch(values, settings, matrices, stops):
     """Invert a batch of Warp samples without a Python loop per pixel."""
     shape = values.shape
     flat = values.reshape(-1, 3)
     opponent = flat[:, 1:]
-    radius = np.hypot(opponent[:, 0], opponent[:, 1])
-    neutral = radius == 0.
+    neutral = (opponent[:, 0] == 0.) & (opponent[:, 1] == 0.)
     gaps = np.asarray(_radial_gaps(settings), dtype=np.float64)
     boundaries = np.cumsum(gaps)
     position = np.remainder(
@@ -342,18 +365,14 @@ def _inverse_state_batch(values, settings, matrices, stops, mean):
                       - matrix[:, 0, 1] * opponent[:, 1]) / determinant
     adjusted[:, 1] = (-matrix[:, 1, 0] * opponent[:, 0]
                       + matrix[:, 0, 0] * opponent[:, 1]) / determinant
-    adjusted_radius = np.hypot(adjusted[:, 0], adjusted[:, 1])
-    magnitude = np.hypot(flat[:, 0], adjusted_radius)
-    weight = np.minimum(1., 10. * np.divide(
-        adjusted_radius, magnitude, out=np.zeros_like(magnitude), where=magnitude > 0.
-    ))
-    weight = weight * weight * (3. - 2. * weight)
+    # Undoing the matrix recovers source a/b up to the same gain as J_A.
+    weight = _exposure_weight(flat[:, 0], adjusted, settings.half_influence_saturation)
     hue_stops = stops[sector] + fraction * (stops[following] - stops[sector])
-    gain = np.exp2(-(mean + weight * (hue_stops - mean)))
+    gain = np.exp2(-weight * hue_stops)
     output = np.empty_like(flat)
     output[:, 0] = flat[:, 0] * gain
     output[:, 1:] = adjusted * gain[:, None]
-    output[neutral] = flat[neutral] * (2. ** -mean)
+    output[neutral] = flat[neutral]
     return output.reshape(shape)
 
 
@@ -370,11 +389,10 @@ def apply_state(state, settings, *, invert=False):
         raise ValueError("Warp6 settings must define a certified invertible transform")
     matrices = np.stack([anchor_matrix(settings, index) for index in range(6)])
     stops = np.asarray(settings.exposure_stops)
-    mean = sum(settings.exposure_stops) / 6.
     if not invert:
-        return _forward_state(values, matrices, stops, mean)
+        return _forward_state(values, matrices, stops, settings.half_influence_saturation)
 
-    return _inverse_state_batch(values, settings, matrices, stops, mean)
+    return _inverse_state_batch(values, settings, matrices, stops)
 
 
 def project(settings, *, active_field=None, active_index=None, requested=None):
@@ -393,170 +411,286 @@ def project(settings, *, active_field=None, active_index=None, requested=None):
 
         # Identity shape and any allowed exposure row always pass.
         return _first_certified(toward_identity)
-    if active_field not in FIELD_RANGES or active_index not in range(6) or requested is None:
+    if active_field not in FIELD_RANGES or requested is None:
         raise ValueError("Unknown active Warp6 control")
-    low, high = FIELD_RANGES[active_field]
-    if not math.isfinite(requested):
-        raise ValueError("Requested Warp6 value must be finite")
-    requested = float(np.float32(min(high, max(low, requested))))
-    # RNA update callbacks see the edited scalar after Blender has stored it.
-    # Preserve the surrounding authored controls while trying to retain that edit.
-    row = settings.field(active_field)
-    candidate_row = tuple(requested if index == active_index else value
-                          for index, value in enumerate(row))
-    candidate = settings.replace_field(active_field, candidate_row)
-    if certificate(candidate):
-        return candidate
-
-    matrix = anchor_matrix(candidate, active_index)
-    scale = max(1., float(np.abs(matrix).max()))
-    margin = (_EPSILON + 128. * _FLOAT32_EPSILON) * scale * scale
-    best = None
-    best_cost = math.inf
-    if _determinant(matrix) > margin:
-        for radius in range(1, 4):
-            target = tuple(requested if min((i - active_index) % 6, (active_index - i) % 6)
-                           <= radius else value for i, value in enumerate(candidate_row))
-            adjusted = _first_certified(lambda amount: candidate.replace_field(
-                active_field, _mix(candidate_row, target, amount)))
-            if adjusted is not None:
-                cost = sum(abs(a - b) for a, b in zip(row, adjusted.field(active_field)))
-                if cost < best_cost:
-                    best, best_cost = adjusted, cost
-        if best is not None:
-            return best
-
-    # A skewed radial/tangent frame can fold even when the radial destinations
-    # are ordered. Try a smooth rotation with the other hue family only after
-    # moving neighboring handles in the edited family failed.
-    other = {"radial_hue_offset": "perpendicular_hue_offset",
-             "perpendicular_hue_offset": "radial_hue_offset"}.get(active_field)
-    targets = {active_field: (requested,) * 6}
-    if other is not None:
-        target = _smooth_hue_profile(active_index, requested)
-        other_low, other_high = FIELD_RANGES[other]
-        targets = {active_field: target,
-                   other: tuple(min(other_high, max(other_low, value)) for value in target)}
-        paired = _first_certified(lambda amount: replace(candidate, **{
-            name: _mix(candidate.field(name), end, amount) for name, end in targets.items()
-        }))
-        if paired is not None:
-            return paired
-
-    # The local neighborhood can be exhausted by a previous edit. A uniform
-    # rotation or scaling of the whole wheel gives the active handle another
-    # feasible destination. Preserve exposure and move the other shape controls
-    # only as far toward that configuration as the certificate requires.
-    uniform = {name: (0.,) * 6 for name in FIELD_RANGES if name != "exposure_stops"}
-    uniform[active_field] = (requested,) * 6
-    if other is not None:
-        other_low, other_high = FIELD_RANGES[other]
-        uniform[other] = (min(other_high, max(other_low, requested)),) * 6
-    expanded = _first_certified(lambda amount: replace(candidate, **{
-        name: _mix(candidate.field(name), end, amount) for name, end in uniform.items()
-    }))
-    if expanded is not None:
-        return expanded
-
-    # A control endpoint can itself be singular. Compare the direct and
-    # compensated paths back to the original grade, preferring the least
-    # collateral movement when both reach the same active value.
-    settings = project(settings)
-    partial = []
-    for destination in ({active_field: candidate_row}, targets, uniform):
-        trial = _first_certified(lambda amount: replace(settings, **{
-            name: _mix(end, settings.field(name), amount) for name, end in destination.items()
-        }))
-        distance = abs(requested - trial.field(active_field)[active_index])
-        cost = sum(abs(a - b) for name in destination
-                   for a, b in zip(trial.field(name), settings.field(name)))
-        partial.append((distance, cost, trial))
-    return min(partial, key=lambda result: result[:2])[2]
+    return _author_edit(settings, active_index, (active_field,), (requested,))
 
 
-def project_pair(settings, *, active_fields, active_index, requested):
-    """Project one two-axis anchor edit, preserving it while rebalancing neighbors."""
-    if not isinstance(settings, Warp6Settings):
-        raise TypeError("settings must be Warp6Settings")
+def project_pair(settings, *, active_fields, active_index, requested, target_for_spoke=None):
+    """Project a two-axis gesture from its original geometry.
+
+    For a dragged diamond, target_for_spoke(spread, hue) returns the raw
+    perpendicular values needed at that trial spoke to reach the same pointer.
+    Scalar entry and numeric pairs specify control values directly.
+    """
     fields = tuple(active_fields)
-    values = tuple(requested)
-    if (len(fields) != 2 or len(set(fields)) != 2 or len(values) != 2
-            or any(field not in FIELD_RANGES for field in fields)
-            or type(active_index) is not int or active_index not in range(6)
-            or not all(math.isfinite(value) for value in values)):
-        raise ValueError("Warp6 pair edits require two finite fields and one anchor")
-    values = tuple(float(np.float32(min(FIELD_RANGES[field][1],
-                                       max(FIELD_RANGES[field][0], value))))
-                   for field, value in zip(fields, values, strict=True))
-    base = project(settings)
-    candidate = replace(base, **{
-        field: tuple(value if index == active_index else current
-                     for index, current in enumerate(base.field(field)))
-        for field, value in zip(fields, values, strict=True)
+    if (len(fields) != 2 or len(set(fields)) != 2
+            or any(field not in FIELD_RANGES for field in fields)):
+        raise ValueError("Warp6 pair edits require two distinct Warp fields")
+    return _author_edit(settings, active_index, fields, tuple(requested), target_for_spoke)
+
+
+def _set_anchor(settings, index, edits):
+    return replace(settings, **{
+        name: settings.field(name)[:index] + (value,) + settings.field(name)[index + 1:]
+        for name, value in edits.items()
     })
-    if certificate(candidate):
-        return candidate
 
-    # Keep both requested coordinates fixed while bringing nearby anchors
-    # toward them. The third cyclic neighborhood covers the whole wheel.
-    def rebalance(destination):
-        return _first_certified(lambda amount: replace(candidate, **{
-            field: _mix(candidate.field(field), row, amount)
-            for field, row in destination.items()
-        }))
 
-    distances = tuple(min((index - active_index) % 6, (active_index - index) % 6)
-                      for index in range(6))
-    for radius in range(1, 4):
-        neighborhood = {}
-        for field, value in zip(fields, values):
-            low, high = FIELD_RANGES[field]
-            change = value - base.field(field)[active_index]
-            target = list(candidate.field(field))
-            for index, distance in enumerate(distances):
-                if distance == 0 or distance > radius:
-                    continue
-                weight = 1. - distance / (radius + 1.)
-                target[index] = min(
-                    high, max(low, target[index] + weight * change),
-                )
-            neighborhood[field] = tuple(target)
-        adjusted = rebalance(neighborhood)
-        if adjusted is not None:
-            return adjusted
+def _edge_valid(settings, sector, initial_gaps):
+    left, right = sector, (sector + 1) % 6
+    # Continue on the original winding branch. Reducing a negative gap modulo
+    # 360 would mistake an overtaken neighbor for one almost a full turn away.
+    gap = initial_gaps[sector] + settings.radial_hue_offset[right] - settings.radial_hue_offset[left]
+    return 0. < gap < 360. and _certified_sector(settings, sector)
 
-    # A large rotation can require the other hue family to follow. Try the
-    # scalar projector's smooth rotation profile, then a uniform frame.
-    smooth = dict(neighborhood)
-    uniform = {name: (0.,) * 6 for name in FIELD_RANGES if name != "exposure_stops"}
-    uniform.update({field: (value,) * 6 for field, value in zip(fields, values)})
-    for field, other in (("radial_hue_offset", "perpendicular_hue_offset"),
-                         ("perpendicular_hue_offset", "radial_hue_offset")):
-        if field in fields and other not in fields:
-            angle = candidate.field(field)[active_index]
-            low, high = FIELD_RANGES[other]
-            smooth[field] = _smooth_hue_profile(active_index, angle)
-            smooth[other] = tuple(min(high, max(low, value))
-                                  for value in smooth[field])
-            uniform[other] = (min(high, max(low, angle)),) * 6
-    for destination in (smooth, uniform):
-        adjusted = rebalance(destination)
-        if adjusted is not None:
-            return adjusted
 
-    # A singular endpoint still allows part of the drag. Compare the direct
-    # and compensated paths back to the certified starting grade. Both axes
-    # of the selected handle travel together on every path.
-    direct = {field: candidate.field(field) for field in fields}
-    partial = []
-    for destination in (direct, neighborhood, smooth, uniform):
-        trial = _first_certified(lambda amount: replace(base, **{
-            field: _mix(row, base.field(field), amount)
-            for field, row in destination.items()
-        }))
-        remaining = sum(abs(value - trial.field(field)[active_index])
-                        for field, value in zip(fields, values))
-        cost = sum(abs(a - b) for field in destination
-                   for a, b in zip(trial.field(field), base.field(field)))
-        partial.append((remaining, cost, trial))
-    return min(partial, key=lambda result: result[:2])[2]
+def _first_feasible(probe, *, samples=12):
+    """Find the first sampled feasible bracket on a bounded assistance ray."""
+    for step in range(1, samples + 1):
+        high = step / samples
+        found = probe(high)
+        if found is not None:
+            low = (step - 1) / samples
+            for _ in range(10):
+                middle = .5 * (low + high)
+                trial = probe(middle)
+                if trial is None:
+                    low = middle
+                else:
+                    high, found = middle, trial
+            return found
+    return None
+
+
+def _push_hues(candidate, index, direction, gap_origins, max_push):
+    """Push one immediate radial neighbor within its damped hue budget."""
+    if direction == 0:
+        return None
+    neighbor = (index + direction) % 6
+    edge = index if direction > 0 else neighbor
+    if _edge_valid(candidate, edge, gap_origins):
+        return candidate if certificate(candidate) else None
+    hue = candidate.radial_hue_offset[neighbor]
+    bound = 180. if direction > 0 else -180.
+    # Beyond a quarter turn from its own tangent, the neighbor would itself
+    # fold. Lift its tangent onto the same angular branch as hue.
+    tangent = candidate.perpendicular_hue_offset[neighbor]
+    tangent = hue + (tangent - hue + 180.) % 360. - 180.
+    travel = max(0., min(direction * (bound - hue),
+                         90. + direction * (tangent - hue), max_push))
+    if travel == 0.:
+        return None
+
+    def open_edge(amount):
+        moved = _set_anchor(candidate, neighbor, {
+            "radial_hue_offset": hue + direction * travel * amount,
+        })
+        return moved if _edge_valid(moved, edge, gap_origins) else None
+
+    moved = _first_feasible(open_edge)
+    return moved if moved is not None and certificate(moved) else None
+
+
+def _perpendicular_numeric(base, index, fields, start, wanted):
+    """Walk the authored coordinates to their first certification limit."""
+    def at(fraction):
+        return _set_anchor(base, index, dict(zip(fields, _mix(start, wanted, fraction))))
+
+    previous = base
+    for step in range(1, 25):
+        high = step / 24.
+        trial = at(high)
+        if certificate(trial):
+            previous = trial
+            continue
+        low = (step - 1) / 24.
+        for _ in range(18):
+            middle = .5 * (low + high)
+            trial = at(middle)
+            if certificate(trial):
+                low, previous = middle, trial
+            else:
+                high = middle
+        break
+    return previous
+
+
+def _diamond_target(point, press_hue):
+    """Route a Cartesian pointer continuously through the legal half-annulus."""
+    inner, outer = (1. + .01 * value for value in FIELD_RANGES["perpendicular_spread"])
+    low, high = FIELD_RANGES["perpendicular_hue_offset"]
+    # Behind the midpoint, the nearest point in the legal half-plane lies
+    # on its vertical diameter. Keep its height to follow either hue limit.
+    front = complex(max(0., point.real), point.imag)
+    radius = abs(front)
+    hue = math.degrees(cmath.phase(front))
+    if radius < inner:
+        # At zero the pointer supplies no direction. Crossing straight
+        # through it spends further pointer travel on the inner arc. Turn
+        # toward the limit with more room (positive for a centered press).
+        behind = max(0., -point.real)
+        turn = math.degrees(behind / inner)
+        center = min(high, press_hue + turn) if press_hue <= 0. else max(low, press_hue - turn)
+        hue = center + (hue - center) * (radius / inner)
+    return cmath.rect(max(inner, min(outer, radius)), hue * _DEG)
+
+
+def _project_diamond(base, index, spread, hue):
+    """Continue from the press-time tangent, in units of neutral handle length."""
+    press_hue = base.perpendicular_hue_offset[index]
+    start = cmath.rect(1. + .01 * base.perpendicular_spread[index], press_hue * _DEG)
+    pointer = cmath.rect(max(0., 1. + .01 * spread), hue * _DEG)
+    left = (index - 1) % 6
+    previous_matrix = anchor_matrix(base, left)
+    following_matrix = anchor_matrix(base, (index + 1) % 6)
+
+    def controls(point):
+        angle = math.degrees(cmath.phase(point))
+        if abs(angle - press_hue) <= 8. * math.ulp(360.):
+            angle = press_hue
+        spread_min, spread_max = FIELD_RANGES["perpendicular_spread"]
+        angle_min, angle_max = FIELD_RANGES["perpendicular_hue_offset"]
+        return {"perpendicular_spread": min(spread_max, max(spread_min, (abs(point) - 1.) * 100.)),
+                "perpendicular_hue_offset": min(angle_max, max(angle_min, angle))}
+
+    def margin(point):
+        columns = _anchor_columns(index, base.radial_spread[index], base.radial_hue_offset[index],
+                                  (abs(point) - 1.) * 100., math.degrees(cmath.phase(point)))
+        matrix = np.array(columns).T
+        return min(_sector_margin(previous_matrix, matrix, left),
+                   _sector_margin(matrix, following_matrix, index))
+
+    def advance(current, destination, previous, travel):
+        # A single move is local even if a pointer event crosses the entire
+        # chart. Correct the attempted step along the inward certificate
+        # normal so the remaining motion follows the boundary.
+        delta = destination - current
+        trial = current + delta / max(1., abs(delta) / travel)
+        for _ in range(8):
+            trial = _diamond_target(trial, press_hue)
+            candidate = _set_anchor(base, index, controls(trial))
+            if certificate(candidate):
+                return candidate
+            slack = margin(trial)
+            epsilon = 1.e-5
+            normal = complex(margin(trial + epsilon) - margin(trial - epsilon),
+                             margin(trial + epsilon * 1j) - margin(trial - epsilon * 1j))
+            normal /= 2. * epsilon
+            if abs(normal) < 1.e-12:
+                break
+            # Leave enough interior slack for the final binary32 controls.
+            correction = max(0., -slack) / abs(normal) + 2. * _FLOAT32_EPSILON
+            corrected = trial + normal / abs(normal) * correction
+            if abs(corrected - current) > 1.01 * travel:
+                break
+            trial = corrected
+
+        # At a corner the limiting normal can change within the correction.
+        # Keep the certified portion of this local step.
+        low, high = 0., 1.
+        for _ in range(16):
+            middle = .5 * (low + high)
+            point = _diamond_target(current + middle * (trial - current), press_hue)
+            candidate = _set_anchor(base, index, controls(point))
+            if certificate(candidate):
+                low, previous = middle, candidate
+            else:
+                high = middle
+        return previous
+
+    step_length = .08
+    current = start
+    accepted = base
+    distance = abs(pointer - start)
+    direction = (pointer - start) / distance if distance else 0j
+    full_steps = min(64, int(distance / step_length))
+    for step in range(1, full_steps + 1):
+        destination = _diamond_target(start + direction * (step * step_length), press_hue)
+        accepted = advance(current, destination, accepted, step_length)
+        current = cmath.rect(1. + .01 * accepted.perpendicular_spread[index],
+                             accepted.perpendicular_hue_offset[index] * _DEG)
+    remaining = distance - full_steps * step_length
+    if remaining > 0.:
+        destination = _diamond_target(pointer, press_hue)
+        accepted = advance(current, destination, accepted, min(remaining, step_length))
+    return accepted
+
+
+def _author_edit(settings, index, fields, values, target_for_spoke=None):
+    if (not isinstance(settings, Warp6Settings) or type(index) is not int or index not in range(6)
+            or len(fields) != len(values) or not all(math.isfinite(value) for value in values)):
+        raise ValueError("Warp6 authoring requires finite values and a valid anchor")
+    base = project(settings)
+    start = tuple(base.field(field)[index] for field in fields)
+    limits = tuple(FIELD_RANGES[field] for field in fields)
+
+    def bounded(values):
+        return tuple(min(high, max(low, value)) for value, (low, high) in zip(values, limits))
+
+    wanted = bounded(values)
+    if all(field.startswith("perpendicular_") for field in fields):
+        if target_for_spoke is not None:
+            return _project_diamond(base, index, *target_for_spoke(
+                base.radial_spread[index], base.radial_hue_offset[index]))
+        return _perpendicular_numeric(base, index, fields, start, wanted)
+    direct = _set_anchor(base, index, dict(zip(fields, wanted)))
+    if certificate(direct):
+        return direct
+    radial_hue = base.radial_hue_offset[index]
+    gaps = _radial_gaps(base)
+    gap_origins = tuple(gap - base.radial_hue_offset[(i + 1) % 6] + base.radial_hue_offset[i]
+                        for i, gap in enumerate(gaps))
+
+    def distance(candidate):
+        return sum(((candidate.field(field)[index] - value) / (high - low)) ** 2
+                   for field, value, (low, high) in zip(fields, wanted, limits))
+
+    closest = base
+    smallest_error = distance(base)
+
+    def remember(candidate):
+        nonlocal closest, smallest_error
+        error = distance(candidate)
+        if error < smallest_error:
+            closest, smallest_error = candidate, error
+
+    def solve(target):
+        candidate = _set_anchor(base, index, dict(zip(fields, target)))
+        if certificate(candidate):
+            return candidate
+        radial_delta = candidate.radial_hue_offset[index] - radial_hue
+        if not all(field.startswith("radial_") for field in fields):
+            return None
+        direction = (radial_delta > 0.) - (radial_delta < 0.)
+        damping = min(1., max(0., 1. + .01 * candidate.radial_spread[index]))
+        max_push = abs(radial_delta) * damping
+        return _push_hues(candidate, index, direction, gap_origins, max_push)
+
+    accepted = solve(wanted)
+    if accepted is not None:
+        return accepted
+
+    # Follow safe motion at a hard limit. Try the full spread first so a
+    # blocked hue cannot freeze the size of a dragged handle (and vice versa).
+    paths = [start]
+    if len(fields) == 2:
+        paths.extend(((wanted[0], start[1]), (start[0], wanted[1])))
+    for end in paths:
+        final = solve(end)
+        if final is None:
+            continue
+        if end == wanted:
+            remember(final)
+            continue
+        low, high = 0., 1.
+        for _ in range(11):
+            fraction = (low + high) * .5
+            target = tuple(a + fraction * (b - a) for a, b in zip(end, wanted))
+            trial = solve(target)
+            if trial is None:
+                high = fraction
+            else:
+                low, final = fraction, trial
+        remember(final)
+    return closest

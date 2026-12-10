@@ -1,12 +1,12 @@
 {
-  "blend_sha256": "525292cb2dc42c4702b18be267cb3ef12de8934af2ad4ff1413bdf19528ee5c3",
+  "blend_sha256": "b65f95311349d67150b5b77f6140f3ed71eb93c24d8bb6d4d2e533e022ea627e",
   "blender_version": [
     5,
     2,
     5
   ],
-  "schema": 9,
-  "shader_sha256": "39881c65185d840b8ecb89b35665640f6c5086d89575a773012deea1839aa98b",
+  "schema": 12,
+  "shader_sha256": "da631a6c97c439a2a28917c37844e1cd9b6da11a7924ee43e2ada5ef5996c563",
   "variants": {
     "fallback:error:CompositorNodeTree:0": {
       "kind": "fallback",
@@ -87,13 +87,17 @@
       "vector": true
     },
     "grade:CompositorNodeTree": {
+      "boundary_sha256": "436f29844451be80160494007ddd36f6a1f785c37276c61116c1682e2e592512",
       "kind": "grade",
-      "link_count": 2918,
+      "link_count": 3780,
       "mode": null,
       "name": "PG Template Grade Compositor",
-      "node_count": 1717,
+      "node_count": 2262,
       "size": null,
       "slots": {
+        "boundary": [
+          "Image.002"
+        ],
         "parameter:0": [
           "Image"
         ],
@@ -102,18 +106,25 @@
         ]
       },
       "space": null,
-      "structure_sha256": "7cc347a7f327cbcaf8123263279a56f65b463bf85b90393a355010a1b187a6e1",
+      "structure_sha256": "569426f6b91059ffcd578453ed281233915ec40839246941afaf18e4ce2f8144",
       "tree_type": "CompositorNodeTree",
       "vector": null
     },
     "grade:ShaderNodeTree": {
+      "boundary_sha256": "436f29844451be80160494007ddd36f6a1f785c37276c61116c1682e2e592512",
       "kind": "grade",
-      "link_count": 3073,
+      "link_count": 3951,
       "mode": null,
       "name": "PG Template Grade Shader",
-      "node_count": 1776,
+      "node_count": 2332,
       "size": null,
       "slots": {
+        "boundary": [
+          "Image Texture.058",
+          "Image Texture.059",
+          "Image Texture.060",
+          "Image Texture.061"
+        ],
         "parameter:0": [
           "Image Texture",
           "Image Texture.002",
@@ -144,9 +155,8 @@
           "Image Texture.052",
           "Image Texture.054",
           "Image Texture.056",
-          "Image Texture.058",
-          "Image Texture.060",
-          "Image Texture.062"
+          "Image Texture.062",
+          "Image Texture.064"
         ],
         "parameter:1": [
           "Image Texture.001",
@@ -178,13 +188,12 @@
           "Image Texture.053",
           "Image Texture.055",
           "Image Texture.057",
-          "Image Texture.059",
-          "Image Texture.061",
-          "Image Texture.063"
+          "Image Texture.063",
+          "Image Texture.065"
         ]
       },
       "space": null,
-      "structure_sha256": "a7c507915fb6ba957c8acf001df4a7834ddc99efb469f91bd7797008cccd5607",
+      "structure_sha256": "85e2a30de8cb4c0bf309d99ae0be36ef9c916691d2f320923d26a1cc261fd8dc",
       "tree_type": "ShaderNodeTree",
       "vector": null
     },

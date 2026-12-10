@@ -382,7 +382,7 @@ def reset(*, preserve_preferences=False):
 
 
 def register(create_runtime, *, begin, edit, finish, cancel,
-             linear_settings, tone_settings, appearance_settings, warp_settings,
+             linear_settings, tone_settings, appearance_settings, warp_settings, warp_origin,
              adaptance_settings, peak_menu, timer_router,
              scheduler=None):
     global _runtime, _interaction, _draw_handle, _shutting_down, _timer_router
@@ -396,6 +396,7 @@ def register(create_runtime, *, begin, edit, finish, cancel,
                                      tone_settings=tone_settings,
                                      appearance_settings=appearance_settings,
                                      warp_settings=warp_settings,
+                                     warp_origin=warp_origin,
                                      adaptance_settings=adaptance_settings,
                                      peak_menu=peak_menu)
         _interaction = Interaction(_runtime, callbacks, _editors, _close, _change_stage, _observe)

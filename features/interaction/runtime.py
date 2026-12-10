@@ -46,7 +46,7 @@ class Action:
     kind: Literal[
         "invoke_observer", "schedule_handoff", "schedule_finish", "node_begin",
         "node_release", "refresh", "keyframe", "forget_node", "clear_registry",
-        "report_install_failure", "write_color_pair", "restore_color_pair",
+        "report_install_failure", "write_color_pair", "restore_color_pair", "restore_native_warp",
     ]
     window_id: Optional[int] = None
     token: Optional[int] = None
@@ -54,6 +54,9 @@ class Action:
     node_id: Optional[int] = None
     frame: Optional[float] = None
     color_values: Optional[tuple[float, ...]] = None
+    warp_point: Optional[tuple[float, float]] = None
+    perpendicular_side: Optional[int] = None
+    rebase: bool = False
 
 
 @dataclass(frozen=True)
@@ -69,7 +72,7 @@ class Event:
         "window_seen", "window_gone", "observer_install_result", "observer_lost",
         "press", "move", "activate", "finish", "finish_requested", "finish_observed",
         "handoff_due", "node_disposed", "edit_color_pair", "cancel_color_pair",
-        "discard_color_pair", "reset",
+        "discard_color_pair", "cancel_native_warp", "reset",
     ]
     window_id: Optional[int] = None
     token: Optional[int] = None
@@ -85,6 +88,9 @@ class Event:
     frame: Optional[float] = None
     color_values: Optional[tuple[float, ...]] = None
     color_pair: bool = False
+    warp_point: Optional[tuple[float, float]] = None
+    perpendicular_side: Optional[int] = None
+    rebase: bool = False
 
 
 def new() -> State:
@@ -367,6 +373,17 @@ def step(state: State, event: Event) -> tuple[State, Effects]:
         return finish(state, window, event.gesture_token, event.observed)
     if event.kind == "finish":
         return finish(state, window, event.gesture_token, event.observed)
+    if event.kind == "cancel_native_warp":
+        index = gesture_index(state.gestures, window)
+        if index is None:
+            return state, Effects()
+        gesture = state.gestures[index]
+        if (gesture.undo_owner != "native"
+                or not policy.finish_allowed(gesture.token, event.gesture_token)):
+            return state, Effects()
+        updated, effects = finish(state, window, gesture.token, event.observed, confirmed=False)
+        restore = Action("restore_native_warp", gesture_token=gesture.token)
+        return updated, Effects((restore, *effects.actions))
     if event.kind in ("edit_color_pair", "cancel_color_pair", "discard_color_pair"):
         index = gesture_index(state.gestures, window)
         if index is None:
@@ -379,6 +396,8 @@ def step(state: State, event: Event) -> tuple[State, Effects]:
                 return state, Effects()
             return state, Effects((Action(
                 "write_color_pair", gesture_token=gesture.token, color_values=event.color_values,
+                warp_point=event.warp_point, perpendicular_side=event.perpendicular_side,
+                rebase=event.rebase,
             ),))
         return cancel_color(
             state, window, gesture.token, event.observed,

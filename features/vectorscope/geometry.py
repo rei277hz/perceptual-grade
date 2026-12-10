@@ -34,8 +34,8 @@ _SATURATION_PIVOT_MIN, _SATURATION_PIVOT_MAX = APPEARANCE_LIMITS["saturation_piv
 _TONE_CROSSOVER_MIN, _TONE_CROSSOVER_MAX = APPEARANCE_LIMITS["tone_crossover"]
 _TONE_CROSSOVER_WIDTH_MIN, _TONE_CROSSOVER_WIDTH_MAX = APPEARANCE_LIMITS["tone_crossover_width"]
 TONE_CROSSOVER_WIDTH_RANGE = (_TONE_CROSSOVER_WIDTH_MIN, _TONE_CROSSOVER_WIDTH_MAX)
-CHROMA_GAIN_FIELDS = frozenset(("chroma_gain", "chroma_contrast"))
-APPEARANCE_GAIN_FIELDS = CHROMA_GAIN_FIELDS | frozenset(("shadow_chroma", "highlight_chroma"))
+SATURATION_GAIN_FIELDS = frozenset(("saturation_gain", "saturation_contrast"))
+APPEARANCE_GAIN_FIELDS = SATURATION_GAIN_FIELDS | frozenset(("shadow_chroma", "highlight_chroma"))
 _APPEARANCE_EDGE_FRACTION = .12
 _LINEAR_HANDLE_HIT_RADIUS = 7.
 _BALANCE_RAIL_WIDTH = 12.
@@ -91,10 +91,10 @@ def _gained_saturation_position(position, gain):
 
 
 def saturation_pivot_guide_x(rect, appearance):
-    """Return the post-Chroma-Gain position of the contrast pivot."""
+    """Return the contrast pivot's position after Saturation Gain."""
     x, _y, width, _height = rect
     return x + width * _gained_saturation_position(appearance.saturation_pivot,
-                                                   appearance.chroma_gain)
+                                                   appearance.saturation_gain)
 
 
 def saturation_pivot_hit(rect, appearance, point, scale):
@@ -119,7 +119,7 @@ def drag_saturation_pivot_guide(rect, appearance, value, dx):
     """Invert the displayed pivot after moving its dashed guide in screen space."""
     if dx == 0.:
         return value
-    gain = appearance.chroma_gain
+    gain = appearance.saturation_gain
     position = _gained_saturation_position(value, gain) + dx / rect[2]
     position = min(1., max(0., position))
     authored = _gained_saturation_position(position, 1. / gain)
@@ -210,15 +210,15 @@ def appearance_control_at(rect, appearance, peak_j, point, scale):
         if contains(strip, point):
             return field
     saturation_x = saturation_pivot_guide_x(rect, appearance)
-    return "chroma_gain" if point[0] < saturation_x else "chroma_contrast"
+    return "saturation_gain" if point[0] < saturation_x else "saturation_contrast"
 
 
 def appearance_gain_regions(rect, saturation_x, tone_y):
     """Return the four highlight rectangles bounded by the visible guides."""
     x, y, width, height = rect
     return {
-        "chroma_gain": (x, y, saturation_x - x, height),
-        "chroma_contrast": (saturation_x, y, x + width - saturation_x, height),
+        "saturation_gain": (x, y, saturation_x - x, height),
+        "saturation_contrast": (saturation_x, y, x + width - saturation_x, height),
         "shadow_chroma": (x, y, width, tone_y - y),
         "highlight_chroma": (x, tone_y, width, y + height - tone_y),
     }
@@ -242,14 +242,14 @@ def appearance_gain_strips(rect, tone_y, scale):
 def drag_appearance_gain(rect, field, value, dx, appearance=None):
     """Map a horizontal drag to its chroma or tonal appearance control."""
     low, high = APPEARANCE_LIMITS[field]
-    if field in CHROMA_GAIN_FIELDS:
+    if field in SATURATION_GAIN_FIELDS:
         _x, _y, width, _height = rect
         pivot = .5
         if appearance is not None:
             # Keep the drag's sensitivity fixed to the region width at press.
-            gain = value if field == "chroma_gain" else appearance.chroma_gain
+            gain = value if field == "saturation_gain" else appearance.saturation_gain
             pivot = _gained_saturation_position(appearance.saturation_pivot, gain)
-        width = max(1., width * (pivot if field == "chroma_gain" else 1. - pivot))
+        width = max(1., width * (pivot if field == "saturation_gain" else 1. - pivot))
         position = math.log(value / low) / math.log(high / low)
         position = min(1., max(0., position + dx / width))
         return low * math.exp(position * math.log(high / low))
@@ -363,7 +363,7 @@ def layout(stage, width, height, scale=1.0, position=(24.0, 24.0), size=None):
                                  controls_width, row_height)
                     for index, field in enumerate(FIELD_RANGES)
                 },
-                "adaptance_half_saturation": _rect(controls_x, row_top - 6 * row_height,
+                "adaptance_half_influence_saturation": _rect(controls_x, row_top - 6 * row_height,
                                                   controls_width, row_height),
             })
     else:

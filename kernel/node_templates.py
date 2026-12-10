@@ -20,6 +20,7 @@ from .stage2_bindings import (
     PARAMETER_READER_ROLE, PARAMETER_ROLE,
     PARAMETER_SAMPLE_BANK, PARAMETER_SAMPLE_ID, PARAMETER_SAMPLE_KIND,
     PARAMETER_SAMPLE_SELECTOR, PARAMETER_SELECTOR,
+    TEMPLATE_IMAGE_ROLE, TEMPLATE_IMAGE_ROLE_BOUNDARY,
     TEMPLATE_KIND as TEMPLATE_KIND_KEY,
     TEMPLATE_SCHEMA as TEMPLATE_MARKER_SCHEMA,
     TEMPLATE_VARIANT as TEMPLATE_VARIANT_KEY,
@@ -32,10 +33,8 @@ from .stage2_parameters import (
 )
 
 
-# The receipt payload changed from raw socket values to effective socket
-# contracts.  Keep the manifest version distinct so stale generated assets
-# fail explicitly instead of being interpreted with the new canonicalization.
-SCHEMA = 9
+# Grade receipts include the immutable AP1 boundary image used at export.
+SCHEMA = 12
 MANIFEST_NAME = "node_templates.json"
 BLEND_NAME = "node_templates.blend"
 STACK_SHADER_NAME = "grade_stack.glsl"
@@ -119,6 +118,7 @@ class TemplateRecord:
     link_count: int
     structure_sha256: str
     slots: Mapping[str, tuple[str, ...]]
+    boundary_sha256: Optional[str]
 
 
 @dataclass
@@ -192,6 +192,26 @@ def _image_content_sha256(image):
     pixels = np.empty(len(source), dtype=np.float32)
     source.foreach_get(pixels)
     return _digest(pixels)
+
+
+def grade_boundary_image(tree, slots):
+    """Resolve the single packed AP1 seed image sampled by all boundary readers."""
+    from .boundary import SEED_HIGH_CELLS, SEED_HUE_CELLS, SEED_LOW_CELLS
+
+    names = slots.get(TEMPLATE_IMAGE_ROLE_BOUNDARY)
+    if not names:
+        raise TemplateAssetError("Grade template is missing its AP1 boundary readers")
+    readers = [tree.nodes[name] for name in names]
+    image = readers[0].image
+    if (image is None or any(reader.image != image for reader in readers)
+            or image.get(TEMPLATE_IMAGE_ROLE) != TEMPLATE_IMAGE_ROLE_BOUNDARY
+            or image.library is not None or image.packed_file is None
+            or image.source not in {"FILE", "GENERATED"} or image.is_dirty
+            or not image.is_float or image.use_half_precision or image.channels != 4
+            or image.colorspace_settings.name != "Non-Color" or image.alpha_mode != "CHANNEL_PACKED"
+            or tuple(image.size) != (SEED_HUE_CELLS + 1, SEED_LOW_CELLS + SEED_HIGH_CELLS + 1)):
+        raise TemplateAssetError("Grade template has an invalid AP1 boundary image")
+    return image
 
 
 def grade_parameter_bindings_valid(tree, active_bank, role_bundles):
@@ -477,11 +497,17 @@ def _record(key, raw):
             or type(link_count) is not int or link_count < 0
             or not isinstance(digest, str) or len(digest) != 64):
         raise TemplateAssetError(f"Invalid template structure receipt: {key}")
+    slots = _slots(raw.get("slots"))
+    boundary_sha256 = raw.get("boundary_sha256")
+    if kind == "grade" and (
+            not slots.get(TEMPLATE_IMAGE_ROLE_BOUNDARY)
+            or not isinstance(boundary_sha256, str) or len(boundary_sha256) != 64):
+        raise TemplateAssetError(f"Missing AP1 boundary receipt: {key}")
     return TemplateRecord(
         key=key, name=str(raw["name"]), kind=kind, tree_type=tree_type,
         space=space, size=size, mode=mode, vector=vector,
         node_count=node_count, link_count=link_count,
-        structure_sha256=digest, slots=_slots(raw.get("slots")),
+        structure_sha256=digest, slots=slots, boundary_sha256=boundary_sha256,
     )
 
 
@@ -566,6 +592,10 @@ def _validate_tree(tree, record, *, source=False):
                     raise TemplateAssetError(f"Template {record.key} lost slot {name}")
         if structure_digest(tree) != record.structure_sha256:
             raise TemplateAssetError(f"Template {record.key} structure receipt changed")
+        if record.kind == "grade":
+            image = grade_boundary_image(tree, record.slots)
+            if _image_content_sha256(image) != record.boundary_sha256:
+                raise TemplateAssetError(f"Template {record.key} AP1 boundary pixels changed")
         if source and tree.get(TEMPLATE_SOURCE) is not True:
             raise TemplateAssetError(f"Template {record.key} is not a source asset")
     except TemplateAssetError:

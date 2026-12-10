@@ -14,24 +14,55 @@ model. Regular Grade controls remain disabled until a Grade datablock is selecte
 The [Perceptual Grade handbook](../perceptual-grade-book/README.md) follows the
 latest mathematical reference in English and Simplified Chinese, with HTML,
 PDF, and EPUB editions. Its bilingual User Manual describes current Next
-behavior. Warp has six hue anchors. Exposure ranges from −1 to +1 stops.
-Perpendicular spread ranges from −90% to +90% and perpendicular hue offset from −90° to +90°.
-Radial hue offset ranges from −180° to +180°. Grade edits use certified
-per-grade limits with neighboring handles rebalanced to keep movement fluent.
+behavior. Warp has six hue anchors. Exposure ranges from −0.5 to +0.5 stop.
+Exact neutrals retain their input exposure. Warp’s **Half-Influence Saturation**
+sets the source `C / |J_A|` where half the hue-interpolated exposure in stops
+applies. The Warp panel exposes this setting for Grades and selected
+Stack entries. It defaults to 0.25 and ranges from 0.05 to 1. Older files
+with exposure stops beyond ±0.5 evaluate at the nearest limit, including
+animated frames.
+Radial spread ranges from −100% to +200%, and perpendicular spread from −95% to +95%.
+Radial hue offset ranges from −180° to +180°, and perpendicular hue offset from
+−90° to +90°. Grade edits use certified per-grade limits. Dragging a
+perpendicular diamond changes only the selected
+anchor's perpendicular spread and hue offset. When the pointer reaches a
+limit, the diamond slides along the reachable boundary for as long as it can
+follow the drag. Each perpendicular slider adjusts its own value up to the
+first limit.
+
+Radial controls may push the immediate neighboring radial hue when required
+to preserve invertibility. The maximum push is the selected hue movement times
+`clamp(1 + radial spread / 100, 0, 1)`, measured from the drag's starting
+settings. The cap is zero at −100% radial spread and reaches one-to-one at 0%
+and above. Only the selected anchor and its immediate neighbor can change
+shape settings. If this cap cannot preserve invertibility, the selected radial
+edit clamps. Retracing unwinds adjustments. Release keeps them and Escape
+restores the starting settings. The same rules apply to the Warp sliders.
 The reference model proves that all six anchors can independently use ±10% spread,
-±12° hue offsets and the full ±1-stop range simultaneously. Larger settings
+±12° hue offsets and the full ±0.5-stop range simultaneously. Larger shape settings
 are accepted when all six sectors pass the grade-specific certificate.
 
 Tone includes the four input anchors, Fit, Peak, and Black Compression, whose
-range extends to 10 nits. Appearance contains Chroma Gain, Chroma Contrast,
-Chroma Tone shadow and highlight controls, and the crossover point. Crossover
-width ranges from 0.25× to 2× and defaults to 1×. The Output section includes
+range extends to 10 nits. Adaptance’s **Half-Influence Saturation** measures
+where the displacement from a small tint falls to half its neutral value.
+For larger tints, its direct rational falloff broadens to preserve invertibility.
+Appearance applies Saturation Contrast around Saturation Pivot, followed by
+Saturation Gain. Shadow Chroma and Highlight Chroma then apply their
+adjustments in stops, weighted by lightness and saturation. Tone Crossover
+Width ranges from 0.25× to 2× and defaults to 1×. The Output section includes
 density controls and optional saturation compression. Density saturation
 midpoint and saturation knee default to 0.7, saturation ceiling defaults to 0.9,
 and their upper limits are 2.0. Subtractive density defaults to 0.05.
 
-Appearance Distribution uses its left region for Chroma Gain and its right
-region for Chroma Contrast. Vectorscope, Tone, and Appearance scopes analyze the
+Standalone Grade maps out-of-bounds colors to the ACEScg/AP1 cube after
+density and saturation compression. It measures hue around D65 and tests
+the RGB boundary at ACES white. In ACEScg, each output channel is in
+`[0, 1024]`. In Linear Rec.2020 and Linear Rec.709, Blender receives the
+same mapped color converted to the scene working space, where channels can
+be negative. Grade Stack uses signed, open-range forward and inverse transforms.
+
+Appearance Distribution uses its left region for Saturation Gain and its right
+region for Saturation Contrast. Vectorscope, Tone, and Appearance scopes analyze the
 final Grade result, including the Linear vectorscope.
 
 Preparation uses one frozen settings snapshot to produce the complete Grade.

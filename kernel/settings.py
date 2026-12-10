@@ -15,7 +15,7 @@ TONE_LIMITS = {
     'black_compression_nits': (0., 10.),
 }
 APPEARANCE_LIMITS = {
-    'chroma_gain': (.1, 4.), 'chroma_contrast': (.1, 4.),
+    'saturation_gain': (.1, 4.), 'saturation_contrast': (.1, 4.),
     'saturation_pivot': (.01, .99), 'shadow_chroma': (-4., 4.),
     'highlight_chroma': (-4., 4.), 'tone_crossover': (.1, 1.4),
     'tone_crossover_width': (.25, 2.),
@@ -72,21 +72,21 @@ class ToneSettings:
 @dataclass(frozen=True)
 class AdaptanceSettings:
     targets: tuple = ZERO42
-    half_saturation: float = .25
+    half_influence_saturation: float = .25
 
     def __post_init__(self):
         targets = np.asarray(self.targets, dtype=np.float64)
         if targets.shape != (4, 2) or not np.isfinite(targets).all() or np.any(np.abs(targets) > 100.):
             raise ValueError('Adaptance requires four finite a/b destinations in [-100, 100]')
-        if not math.isfinite(self.half_saturation) or not .05 <= self.half_saturation <= 1.:
-            raise ValueError('Adaptance saturation must be between .05 and 1')
+        if not math.isfinite(self.half_influence_saturation) or not .05 <= self.half_influence_saturation <= 1.:
+            raise ValueError('Adaptance Half-Influence Saturation must be between .05 and 1')
         object.__setattr__(self, 'targets', tuple(tuple(float(v) for v in row) for row in targets))
 
 
 @dataclass(frozen=True)
 class AppearanceSettings:
-    chroma_gain: float = 1.
-    chroma_contrast: float = 1.
+    saturation_gain: float = 1.
+    saturation_contrast: float = 1.
     saturation_pivot: float = .5
     shadow_chroma: float = 0.
     highlight_chroma: float = 0.
