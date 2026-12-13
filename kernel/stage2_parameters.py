@@ -16,7 +16,7 @@ from .stage2_bindings import PARAMETER_IMAGE, PARAMETER_ROLE
 from .tables import TEXTURE_WIDTH, readonly
 
 
-PARAMETER_SCHEMA = 17
+PARAMETER_SCHEMA = 18
 PARAMETER_SHAPE = (1, TEXTURE_WIDTH, 4)
 PARAMETER_CONTENT_SIGNATURE = "_perceptual_grade_parameter_content_signature"
 PARAMETER_BUNDLE_SIGNATURE = "_perceptual_grade_parameter_bundle_signature"
@@ -33,8 +33,8 @@ GRADE_FLAGS_SLOT = OUTPUT_MATRIX_ROW_SLOTS[-1] + 1
 ADAPTANCE_SCALARS_SLOT = GRADE_FLAGS_SLOT + 1
 ADAPTANCE_TARGET_SLOTS = tuple(range(ADAPTANCE_SCALARS_SLOT + 1,
                                      ADAPTANCE_SCALARS_SLOT + 5))
-APPEARANCE_GAIN_SLOT = ADAPTANCE_TARGET_SLOTS[-1] + 1
-APPEARANCE_TONE_SLOT = APPEARANCE_GAIN_SLOT + 1
+APPEARANCE_SCALARS_SLOT = ADAPTANCE_TARGET_SLOTS[-1] + 1
+APPEARANCE_TONE_SLOT = APPEARANCE_SCALARS_SLOT + 1
 OUTPUT_SCALARS_SLOT = APPEARANCE_TONE_SLOT + 1
 OUTPUT_FLAGS_SLOT = OUTPUT_SCALARS_SLOT + 1
 WARP_ANCHOR_SLOTS = tuple(range(OUTPUT_FLAGS_SLOT + 1,
@@ -280,12 +280,10 @@ def prepare_parameters(prepared: PreparedGrade) -> PreparedParameters:
             pixels[0, ADAPTANCE_TARGET_SLOTS] = target_pixels
 
             appearance = settings.appearance
-            pixels[0, APPEARANCE_GAIN_SLOT] = (
-                appearance.saturation_gain, appearance.saturation_contrast,
-                appearance.saturation_pivot, appearance.tone_crossover,
+            pixels[0, APPEARANCE_SCALARS_SLOT] = (
+                appearance.saturation_contrast, appearance.saturation_pivot, appearance.tone_crossover, 0.,
             )
             appearance_active = any((
-                appearance.saturation_gain != 1.,
                 appearance.saturation_contrast != 1.,
                 appearance.shadow_chroma != 0.,
                 appearance.highlight_chroma != 0.,

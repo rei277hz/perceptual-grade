@@ -34,7 +34,7 @@ from .stage2_parameters import (
 
 
 # Grade receipts include the immutable AP1 boundary image used at export.
-SCHEMA = 12
+SCHEMA = 13
 MANIFEST_NAME = "node_templates.json"
 BLEND_NAME = "node_templates.blend"
 STACK_SHADER_NAME = "grade_stack.glsl"

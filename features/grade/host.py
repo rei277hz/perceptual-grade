@@ -168,9 +168,10 @@ _sidebar_warp_gestures = {}
 _compositor_receipts = CompositorReceipts()
 _frame_change_active = False
 _frame_reconcile_scenes = {}
+_compositor_probe_wrapper_leases = {}
 _playback_sessions = {}
 _playback_serial = count(1)
-_KERNEL_SCHEMA = 19
+_KERNEL_SCHEMA = 20
 _KERNEL_KIND = "_perceptual_grade_kernel"
 _KERNEL_SIGNATURE = "_perceptual_grade_signature"
 _KERNEL_QUALITY = "_perceptual_grade_quality"
@@ -270,9 +271,72 @@ def _bake_wrapper(node):
     return tree if tree is not None and tree.get(bake_graph.WRAPPER) else None
 
 
+def _compositor_probe_wrapper_lease_valid(node, wrapper):
+    try:
+        lease = _compositor_probe_wrapper_leases.get(node.as_pointer())
+        if (lease is None or wrapper is None
+                or wrapper.as_pointer() != lease["wrapper_pointer"]
+                or node.node_tree.as_pointer() != lease["wrapper_pointer"]):
+            return False
+        selector = bake_graph.marked(wrapper, bake_graph.SELECTOR)
+        if selector is None or selector.as_pointer() != lease["selector_pointer"]:
+            return False
+        node_pointers = tuple(sorted(item.as_pointer() for item in wrapper.nodes))
+        if node_pointers != lease["node_pointers"]:
+            return False
+        links = frozenset((link.from_socket.as_pointer(), link.to_socket.as_pointer())
+                          for link in wrapper.links if link.is_valid and not link.is_muted)
+        return links == lease["links_without_isolated_input"]
+    except (AttributeError, ReferenceError, RuntimeError):
+        return False
+
+
+def _acquire_compositor_probe_wrapper_lease(node, wrapper, input_name):
+    if (wrapper is None or node.node_tree != wrapper
+            or wrapper.bl_idname != COMPOSITOR_TREE
+            or not bake_graph.structure_valid(wrapper)):
+        raise RuntimeError("Cannot lease an invalid compositor bake wrapper")
+    selector = bake_graph.marked(wrapper, bake_graph.SELECTOR)
+    source = bake_graph.marked(wrapper, bake_graph.LIVE if input_name == "Off"
+                               else bake_graph.READER)
+    output_name = "Color" if input_name == "Off" else "Image"
+    source_socket = source.outputs.get(output_name)
+    target_socket = selector.inputs.get(input_name)
+    incoming = tuple(link for link in wrapper.links if link.to_socket == target_socket)
+    if (source_socket is None or target_socket is None or len(incoming) > 1
+            or incoming and incoming[0].from_socket != source_socket):
+        raise RuntimeError("Cannot lease an unexpected compositor wrapper input")
+    node_pointer = node.as_pointer()
+    wrapper_pointer = wrapper.as_pointer()
+    lease = {
+        "wrapper_pointer": wrapper_pointer,
+        "selector_pointer": selector.as_pointer(),
+        "node_pointers": tuple(sorted(item.as_pointer() for item in wrapper.nodes)),
+        "links_without_isolated_input": frozenset(
+            (link.from_socket.as_pointer(), link.to_socket.as_pointer())
+            for link in wrapper.links
+            if link.is_valid and not link.is_muted and link.to_socket != target_socket
+        ),
+    }
+    if node_pointer in _compositor_probe_wrapper_leases:
+        raise RuntimeError("Compositor bake wrapper is already leased by a probe")
+    _compositor_probe_wrapper_leases[node_pointer] = lease
+    return node_pointer, wrapper_pointer
+
+
+def _release_compositor_probe_wrapper_lease(token):
+    if token is None:
+        return
+    node_pointer, wrapper_pointer = token
+    lease = _compositor_probe_wrapper_leases.get(node_pointer)
+    if lease is not None and lease["wrapper_pointer"] == wrapper_pointer:
+        _compositor_probe_wrapper_leases.pop(node_pointer, None)
+
+
 def _ensure_bake_wrapper(node):
     wrapper = _bake_wrapper(node)
-    if wrapper is not None and bake_graph.structure_valid(wrapper):
+    if (wrapper is not None and (bake_graph.structure_valid(wrapper)
+                                 or _compositor_probe_wrapper_lease_valid(node, wrapper))):
         return wrapper
     kernel = _live_kernel(node)
     if kernel is None:
@@ -394,7 +458,7 @@ def _draw_bake_controls(node, context, layout):
     image_row = box.row(align=True)
     image_row.prop(node, "pg_bake_image", text="")
     image_row.operator(PG_OT_unlink_bake_image.bl_idname, text="", icon="X")
-    status = bake_routes.observe(node, context)
+    status = bake_routes.observe(node, context, call_site="node_ui_status")
     if status["state"] == "ready":
         route = status["route"]
         box.label(text=localization.tr("status.bake_route") + ": " + str(route["domain"]))
@@ -422,7 +486,9 @@ def _draw_bake_controls(node, context, layout):
         stored_context = _bake.stored_context(node)
         freshness = status
         if stored_context is not None and stored_context != context:
-            freshness = bake_routes.observe(node, stored_context)
+            freshness = bake_routes.observe(
+                node, stored_context, call_site="node_ui_freshness",
+            )
         warning = _bake.warning(node, freshness)
         if warning is not None:
             box.label(text=localization.tr(warning), icon="INFO")
@@ -797,22 +863,16 @@ def _signature(kind, values, working_space):
     return hashlib.sha256(payload).hexdigest()
 
 
+def _tone_input_nits(settings):
+    # RNA stores binary32 controls; recover exact declared defaults and endpoints.
+    return tuple(_rna_bounded_float(getattr(settings, name), (TONE_DEFAULTS[name], *limits))
+                 for name, limits in zip(TONE_LEVEL_FIELDS, TONE_LIMITS))
+
+
 def _tone_settings(settings):
-    # RNA stores binary32 defaults; retain their exact declared portable values.
-    defaults = ToneSettings()
-    values = []
-    import struct
-    for name, default in zip(TONE_LEVEL_FIELDS, defaults.input_nits):
-        value = float(getattr(settings, name))
-        # Use the same binary32 round-trip as Blender's RNA storage.
-        native_default = struct.unpack("f", struct.pack("f", default))[0]
-        values.append(default if value == native_default else value)
-    black = float(settings.black_compression_nits)
-    if black == struct.unpack("f", struct.pack("f", defaults.black_compression_nits))[0]:
-        black = defaults.black_compression_nits
     return ToneSettings(
-        input_nits=tuple(values), fit=settings.fit, peak_nits=int(settings.peak_nits),
-        black_compression_nits=black,
+        input_nits=_tone_input_nits(settings), fit=settings.fit, peak_nits=int(settings.peak_nits),
+        black_compression_nits=settings.black_compression_nits,
     )
 
 
@@ -3481,7 +3541,7 @@ def _begin_gizmo_gesture(window_key, node, fields):
     """Bind one supported Gizmo control to the current Grade owner."""
     fields = tuple(fields)
     if fields in {("source_x", "source_y"), ("exposure",),
-                  ("cr_balance",), ("yb_balance",),
+                  ("cr_balance",), ("yb_balance",), ("cr_spread", "yb_spread"),
                   ("cr_spread", "cr_heading"), ("yb_spread", "yb_heading")}:
         get_controls = _linear_controls
     elif len(fields) == 1 and fields[0] in _GIZMO_TONE_FIELDS:
@@ -3595,7 +3655,7 @@ def _edit_gizmo_gesture(window_key, token, node, values, *, warp_point=None,
             values = project_source_white(values)
         elif fields[0] in TONE_LEVEL_FIELDS:
             values = (clamp_tone_anchor(
-                _tone_settings(controls), TONE_LEVEL_FIELDS.index(fields[0]), values[0],
+                _tone_input_nits(controls), TONE_LEVEL_FIELDS.index(fields[0]), values[0],
             ),)
         else:
             limits = tuple(controls.bl_rna.properties[name] for name in fields)
@@ -4089,24 +4149,33 @@ def _reconcile_pending_frames_in_scope():
         if not live:
             continue
         nodes = None
-        try:
-            nodes = _scene_grade_nodes(scene)
-            failures = _refresh_nodes(nodes, frame_scene=pointer)
-            _bake.reconcile_in_scope(nodes)
-        except PublicationDeferred:
-            _frame_reconcile_scenes.setdefault(pointer, scene)
-            raise
-        except Exception as error:
-            print("Perceptual Grade frame update failed:", error)
-            if nodes is None:
+        with timing_recording.measure(
+                "frame_reconciliation", scene_pointer=pointer,
+                frame=int(scene.frame_current), subframe=float(scene.frame_subframe)):
+            try:
+                nodes = _scene_grade_nodes(scene)
+                with timing_recording.measure(
+                        "grade_refresh", scene_pointer=pointer,
+                        frame=int(scene.frame_current), subframe=float(scene.frame_subframe)):
+                    failures = _refresh_nodes(nodes, frame_scene=pointer)
+                with timing_recording.measure(
+                        "bake_reconciliation", scene_pointer=pointer,
+                        frame=int(scene.frame_current), subframe=float(scene.frame_subframe)):
+                    _bake.reconcile_in_scope(nodes)
+            except PublicationDeferred:
                 _frame_reconcile_scenes.setdefault(pointer, scene)
-                continue
-            failures = _block_nodes(nodes, error)
-            if failures:
-                _frame_reconcile_scenes.setdefault(pointer, scene)
-        for failed_nodes, error in failures:
-            names = ", ".join(getattr(node, "name", "Grade") for node in failed_nodes)
-            print(f"Perceptual Grade frame update failed for {names}: {error}")
+                raise
+            except Exception as error:
+                print("Perceptual Grade frame update failed:", error)
+                if nodes is None:
+                    _frame_reconcile_scenes.setdefault(pointer, scene)
+                    continue
+                failures = _block_nodes(nodes, error)
+                if failures:
+                    _frame_reconcile_scenes.setdefault(pointer, scene)
+            for failed_nodes, error in failures:
+                names = ", ".join(getattr(node, "name", "Grade") for node in failed_nodes)
+                print(f"Perceptual Grade frame update failed for {names}: {error}")
 
 
 def _reconcile_pending_frames():
@@ -4896,8 +4965,9 @@ def _select_peak(settings, peak_nits, context, *, peak_changed=False):
     if settings.as_pointer() in _syncing or _frame_change_active:
         return False
     needs_assignment = settings.peak_nits != peak_nits
-    controls = _tone_settings(settings)
-    highlight = clamp_tone_anchor(controls, 3, float(peak_nits))
+    highlight = clamp_tone_anchor(
+        _tone_input_nits(settings), TONE_LEVEL_FIELDS.index("input_highlights"), float(peak_nits),
+    )
     highlight = float(np.float32(highlight))
     highlight_changed = settings.input_highlights != highlight
     if not (peak_changed or needs_assignment or highlight_changed):
@@ -4930,9 +5000,9 @@ def _tone_anchor_changed(index):
         if holder is None:
             return
         name = TONE_LEVEL_FIELDS[index]
-        controls = _tone_settings(settings)
-        value = clamp_tone_anchor(controls, index, float(getattr(settings, name)))
-        if abs(value - getattr(settings, name)) > 1e-6:
+        input_nits = _tone_input_nits(settings)
+        value = float(np.float32(clamp_tone_anchor(input_nits, index, input_nits[index])))
+        if value != getattr(settings, name):
             with _suspend(settings):
                 setattr(settings, name, value)
         _tone_changed(settings, context)
@@ -5714,7 +5784,9 @@ class PG_OT_bake(bpy.types.Operator):
         busy = _bake.busy(node)
         if busy:
             return True
-        return bake_routes.observe(node, context)["state"] == "ready"
+        return bake_routes.observe(
+            node, context, call_site="bake_operator_poll",
+        )["state"] == "ready"
 
     def execute(self, context):
         node = _bake_node_from_context(

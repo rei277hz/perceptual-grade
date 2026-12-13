@@ -11,7 +11,7 @@ import bpy
 
 from ...kernel.prepare import nits_to_j
 from ...kernel.settings import AppearanceSettings, D65
-from ...kernel.tone_ui import TONE_DEFAULTS, TONE_LEVEL_FIELDS, TONE_LIMITS, _j_to_nits
+from ...kernel.tone_ui import TONE_DEFAULTS, TONE_EDITABLE_KNOTS, TONE_LEVEL_FIELDS, TONE_LIMITS, _j_to_nits
 from ...kernel.warp6 import FIELD_RANGES as WARP_FIELD_RANGES
 from ...runtime import timing_recording
 from . import editor, geometry, warp_geometry
@@ -28,7 +28,7 @@ _POINTER_BUTTONS = {"LEFTMOUSE", "MIDDLEMOUSE", "RIGHTMOUSE", "BUTTON4MOUSE",
                     "BUTTON5MOUSE", "BUTTON6MOUSE", "BUTTON7MOUSE", "PEN", "ERASER"}
 _POINTER_MOVES = {"MOUSEMOVE", "INBETWEEN_MOUSEMOVE"}
 _CROSSOVERS = {"saturation_pivot", "tone_crossover", "tone_crossover_width"}
-_APPEARANCE_CONTROLS = _CROSSOVERS | geometry.APPEARANCE_GAIN_FIELDS
+_APPEARANCE_CONTROLS = _CROSSOVERS | geometry.DISTRIBUTION_DRAG_FIELDS
 _WARP_FAMILIES = {
     "radial": ("warp_radial_spread", "warp_radial_hue_offset"),
     "perpendicular": ("warp_perpendicular_spread", "warp_perpendicular_hue_offset"),
@@ -76,7 +76,6 @@ class _Drag:
     fields: tuple[str, ...] = ()
     values: tuple[float, ...] = ()
     white: _WhiteControl | None = None
-    pivot_guide: bool = False
     last: tuple | None = None
     token: int | None = None
     panel_position: tuple | None = None
@@ -91,7 +90,7 @@ def _tone_hit(rect, point, model, selected, scale, peak_j):
     actual = model.remap(sources * 100.) / 100.
     choices = ((math.dist(point, curve_point(rect, source, target, peak_j)),
                 index != selected, index)
-               for index, source in enumerate(sources)
+               for index, source in enumerate(sources) if index in TONE_EDITABLE_KNOTS
                for target in ((targets[index], actual[index])
                               if source <= peak_j and actual[index] <= peak_j
                               else (targets[index],)))
@@ -116,7 +115,7 @@ def _control_cursor(stage, mode):
             or (mode == "exposure" and stage == "LINEAR")):
         return "SCROLL_Y"
     if (mode in {"curve", "exposure", "saturation_pivot", "tone_crossover_width"}
-            or mode in geometry.APPEARANCE_GAIN_FIELDS):
+            or mode in geometry.DISTRIBUTION_DRAG_FIELDS):
         return "SCROLL_X"
     return None
 
@@ -294,6 +293,8 @@ class Interaction:
             tone = self.callbacks.tone_settings(node)
             return ((tone.fit,) if mode == "fit"
                     else (tone.input_nits[TONE_LEVEL_FIELDS.index(fields[0])],))
+        if mode == "linear_spreads":
+            return self.callbacks.linear_settings(node).spread
         if mode in _APPEARANCE_CONTROLS:
             return (getattr(self.callbacks.appearance_settings(node), mode),)
         if mode == "warp_center":
@@ -361,13 +362,15 @@ class Interaction:
                 index = _tone_hit(box["curve"], point, tone_model(tone),
                                   self.editors[key].tone_anchor, box["scale"], tone_peak_j(tone))
                 if index is not None:
-                    return _ControlHit("curve", (TONE_LEVEL_FIELDS[index],))
+                    return _ControlHit("curve", (TONE_LEVEL_FIELDS[TONE_EDITABLE_KNOTS.index(index)],))
         if "appearance" in box:
             tone = self.callbacks.tone_settings(node)
             appearance = self.callbacks.appearance_settings(node)
             appearance_control = geometry.appearance_control_at(
                 box["appearance"], appearance, tone_peak_j(tone), point, box["scale"],
             )
+            if appearance_control == "linear_spreads":
+                return _ControlHit(appearance_control, ("cr_spread", "yb_spread"))
             if appearance_control is not None:
                 return _ControlHit(appearance_control, (appearance_control,))
         for item in SLIDER_RANGES:
@@ -406,14 +409,18 @@ class Interaction:
         if mode == "scope" and white is None:
             mode, fields = "body", ()
         elif mode == "curve":
-            self.editors[key].tone_anchor = TONE_LEVEL_FIELDS.index(fields[0])
+            self.editors[key].tone_anchor = TONE_EDITABLE_KNOTS[TONE_LEVEL_FIELDS.index(fields[0])]
         if mode == "header":
             values = box["rect"][0] / box["scale"], box["rect"][1] / box["scale"]
         elif white is not None:
             values = white.source_xy
         else:
             values = self._control_values(mode, node, fields) if fields else ()
-        if mode in _APPEARANCE_CONTROLS:
+        if mode == "linear_spreads":
+            x, y, width, height = box["appearance"]
+            pivot = self.callbacks.appearance_settings(node).saturation_pivot
+            rect = (x, y, width * pivot, height)
+        elif mode in _APPEARANCE_CONTROLS:
             rect = box["appearance"]
         elif mode in {"warp_radial", "warp_perpendicular", "warp_center"}:
             rect = box["scope"]
@@ -430,9 +437,6 @@ class Interaction:
         else:
             rect = box["scope"] if mode in HANDLE_AXES else box.get(mode, box["rect"])
         resizing = mode.startswith("resize_")
-        pivot_guide = mode == "saturation_pivot" and geometry.saturation_pivot_hit(
-            rect, self.callbacks.appearance_settings(node), point, box["scale"],
-        ) == "segment"
         chart_origin = None
         if mode in {"warp_radial", "warp_perpendicular", "warp_center"}:
             index = int(fields[0].rsplit("_", 1)[1])
@@ -441,7 +445,7 @@ class Interaction:
                 self.editors[key].warp_family = mode.removeprefix("warp_")
             chart_origin = self._chart_origin(key, node, mode, index, hit.perpendicular_side)
         return _Drag(key, editor.binding(node), frame, mode, rect, origin, box["scale"],
-                     fields, values, white, pivot_guide=pivot_guide, chart_origin=chart_origin,
+                     fields, values, white, chart_origin=chart_origin,
                      perpendicular_side=hit.perpendicular_side,
                      warp_origin=self.callbacks.warp_origin(node) if self._warp_shape(mode, fields) else None,
                      panel_position=self.editors[key].position if mode == "header" or resizing else None,
@@ -562,16 +566,14 @@ class Interaction:
             limits = TONE_LIMITS[TONE_LEVEL_FIELDS.index(drag.fields[0])]
             low, high = nits_to_j(limits, reference)
             return (_j_to_nits(float(min(high, max(low, level))), reference),)
-        if drag.mode in geometry.APPEARANCE_GAIN_FIELDS:
+        if drag.mode == "linear_spreads":
+            return geometry.drag_linear_spreads(drag.values, dx, drag.rect[2])
+        if drag.mode in geometry.DISTRIBUTION_DRAG_FIELDS:
             appearance = self.callbacks.appearance_settings(node)
             return (geometry.drag_appearance_gain(
                 drag.rect, drag.mode, drag.values[0], dx, appearance,
             ),)
         if drag.mode == "saturation_pivot":
-            if drag.pivot_guide:
-                return (geometry.drag_saturation_pivot_guide(
-                    drag.rect, self.callbacks.appearance_settings(node), drag.values[0], dx,
-                ),)
             return (geometry.drag_saturation_pivot(drag.rect, drag.values[0], dx),)
         if drag.mode == "tone_crossover_width":
             return (geometry.drag_tone_crossover_width(
@@ -631,7 +633,7 @@ class Interaction:
                 if drag.fields[0] == "input_highlights":
                     values = (tone.peak_nits,)
                 else:
-                    index = TONE_LEVEL_FIELDS.index(drag.fields[0])
+                    index = TONE_EDITABLE_KNOTS[TONE_LEVEL_FIELDS.index(drag.fields[0])]
                     target = tone_anchor_levels(tone_model(tone))[1][index]
                     values = (_j_to_nits(float(target), tone.reference_nits),)
             elif drag.mode == "fit":
@@ -640,6 +642,8 @@ class Interaction:
                 values = (.25,)
             elif drag.white is not None:
                 values = D65
+            elif drag.mode == "linear_spreads":
+                values = drag.values
             elif drag.mode in _APPEARANCE_CONTROLS:
                 values = (getattr(AppearanceSettings(), drag.mode),)
             else:
@@ -726,7 +730,7 @@ class Interaction:
             elif drag.fields:
                 if drag.mode.startswith("balance_"):
                     distance = abs(mouse[1] - drag.origin[1])
-                elif drag.mode in geometry.APPEARANCE_GAIN_FIELDS:
+                elif drag.mode in geometry.DISTRIBUTION_DRAG_FIELDS:
                     distance = abs(mouse[0] - drag.origin[0])
                 else:
                     distance = math.dist(mouse, drag.origin)

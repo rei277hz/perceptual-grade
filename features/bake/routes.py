@@ -12,6 +12,7 @@ from ...runtime.capture_graph import (
     same, semantic_identity,
 )
 from ...runtime.capture_images import datablock_key, route_datablock
+from ...runtime import timing_recording
 
 SCHEMA = 1
 # Version the persisted digest independently of the worker route payload.
@@ -289,12 +290,17 @@ def preview(node, context=None, *, dependencies=None):
     return _describe(node, context, full=False, dependencies=dependencies)
 
 
-def observe(node, context=None, *, dependencies=None):
+def observe(node, context=None, *, dependencies=None, call_site="unclassified"):
     """Return a passive eligibility observation suitable for node UI drawing."""
     try:
-        route = preview(node, context, dependencies=dependencies)
-        return dict(state="ready", code=None, detail=None, route=route)
-    except RouteBlocked as error:
-        return dict(state="blocked", code=error.code, detail=str(error), route=None)
-    except (AttributeError, ReferenceError, RuntimeError, TypeError, ValueError) as error:
-        return dict(state="blocked", code="unavailable", detail=str(error), route=None)
+        pointer = node.as_pointer()
+    except (AttributeError, ReferenceError, RuntimeError, TypeError):
+        pointer = None
+    with timing_recording.observe_bake_route(pointer, call_site):
+        try:
+            route = preview(node, context, dependencies=dependencies)
+            return dict(state="ready", code=None, detail=None, route=route)
+        except RouteBlocked as error:
+            return dict(state="blocked", code=error.code, detail=str(error), route=None)
+        except (AttributeError, ReferenceError, RuntimeError, TypeError, ValueError) as error:
+            return dict(state="blocked", code="unavailable", detail=str(error), route=None)

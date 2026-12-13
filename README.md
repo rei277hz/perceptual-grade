@@ -21,7 +21,7 @@ applies. The Warp panel exposes this setting for Grades and selected
 Stack entries. It defaults to 0.25 and ranges from 0.05 to 1. Older files
 with exposure stops beyond ±0.5 evaluate at the nearest limit, including
 animated frames.
-Radial spread ranges from −100% to +200%, and perpendicular spread from −95% to +95%.
+Radial spread ranges from −100% to +150%, and perpendicular spread from −95% to +150%.
 Radial hue offset ranges from −180° to +180°, and perpendicular hue offset from
 −90° to +90°. Grade edits use certified per-grade limits. Dragging a
 perpendicular diamond changes only the selected
@@ -42,17 +42,17 @@ The reference model proves that all six anchors can independently use ±10% spre
 ±12° hue offsets and the full ±0.5-stop range simultaneously. Larger shape settings
 are accepted when all six sectors pass the grade-specific certificate.
 
-Tone includes the four input anchors, Fit, Peak, and Black Compression, whose
-range extends to 10 nits. Adaptance’s **Half-Influence Saturation** measures
+Tone requires strictly increasing input anchors. Shadows range from 0.01 to 50 nits,
+Midtones from 0.1 to 202.4, and Highlights from 203.6 to 10000. White is fixed at 203 nits.
+Fit ranges from −2 to +2, and Black Compression from 0 to 10 nits. Adaptance’s **Half-Influence Saturation** measures
 where the displacement from a small tint falls to half its neutral value.
 For larger tints, its direct rational falloff broadens to preserve invertibility.
-Appearance applies Saturation Contrast around Saturation Pivot, followed by
-Saturation Gain. Shadow Chroma and Highlight Chroma then apply their
+Appearance applies Saturation Contrast around Saturation Pivot. Shadow Chroma and Highlight Chroma then apply their
 adjustments in stops, weighted by lightness and saturation. Tone Crossover
 Width ranges from 0.25× to 2× and defaults to 1×. The Output section includes
 density controls and optional saturation compression. Density saturation
 midpoint and saturation knee default to 0.7, saturation ceiling defaults to 0.9,
-and their upper limits are 2.0. Subtractive density defaults to 0.05.
+and their upper limits are 2.0. Subtractive Density ranges from 0 to 1 and defaults to 0.05.
 
 Standalone Grade maps out-of-bounds colors to the ACEScg/AP1 cube after
 density and saturation compression. It measures hue around D65 and tests
@@ -61,8 +61,9 @@ the RGB boundary at ACES white. In ACEScg, each output channel is in
 same mapped color converted to the scene working space, where channels can
 be negative. Grade Stack uses signed, open-range forward and inverse transforms.
 
-Appearance Distribution uses its left region for Saturation Gain and its right
-region for Saturation Contrast. Vectorscope, Tone, and Appearance scopes analyze the
+In Appearance Distribution, dragging across the left region scales the Cyan–Red and
+Yellow–Blue Linear axis lengths together. One region width doubles or halves both
+lengths. The right region adjusts Saturation Contrast. Vectorscope, Tone, and Appearance scopes analyze the
 final Grade result, including the Linear vectorscope.
 
 Preparation uses one frozen settings snapshot to produce the complete Grade.
@@ -98,6 +99,11 @@ stays available when the Grade, Stack, render engine, or source changes. The
 node displays a warning with the reason when the bake may be outdated. A
 managed Image may be selected by multiple nodes, so a rebake updates every
 reader of that Image.
+
+The generated wrapper connects only the selected live or baked branch. This
+keeps the inactive Grade kernel or Image reader out of compositor and shader
+evaluation while preserving the same public node sockets. Existing wrappers
+with both branches connected are normalized during reconciliation.
 
 Bakes created before source Image identity was verified remain usable and show
 a warning until a successful rebake verifies their captured sources.
@@ -221,7 +227,7 @@ stops.
 The installed motion-blur test compares animated Grade with a static copy made
 from the same fractional output time. It checks both Shader and Compositor Grade
 while confirming that scene motion still produces visible blur. It runs on each
-available EEVEE or Cycles engine. Stable Blender 5.3.0 and LTS Blender 5.2.5
+available EEVEE or Cycles engine. Stable Blender 5.3.1 and LTS Blender 5.2.5
 installed targets currently expose EEVEE only; Cycles coverage remains
 outstanding:
 
@@ -333,11 +339,30 @@ for shorter runs of the same cases.
 To record a white-point drag in your project, select the live Grade in the
 Shading workspace and open the Shader Editor sidebar with **N**. In
 **Perceptual Grade → Timing Recording**, click **Start Recording**, drag the
-white point in the Linear Gizmo, then click **Stop & Save Recording**. Send the
-exported JSON for analysis. The recording includes Grade and Gizmo timings and
-the first Blender viewport draw after publication. It does not contain project
-paths, names, or pixels. If you cancel the save dialog, use **Save Recording**
-to export the same capture later.
+white point in the Linear Gizmo, then click **Stop & Save Recording**. The
+recording includes Grade and Gizmo timings and the first Blender viewport draw
+after publication. For compositor playback, select a compositor Grade in the
+Compositor Node Editor and use the same controls while playing the timeline.
+That recording includes frame callback cadence, add-on timing spans, any
+compositor evaluation callbacks Blender emits, dependency-graph observations,
+and the selected Grade's Bake and wrapper state. The frame residual indicates
+work outside the measured add-on spans. It does not measure displayed-frame
+rate. Compositor recordings include graph topology, node and image
+datablock names, labels, image file paths, dimensions, and relevant node settings.
+Review these project-specific details before sharing a recording.
+If you cancel the save dialog, use **Save Recording** to export the same capture
+later.
+
+With a current compositor Grade and valid Bake Image, **Run Compositor Branch
+Probe** compares live and baked output with both wrapper branches connected and
+with the inactive input disconnected. It replays the same 35-frame range from
+the current frame, skips five warm-up frames, records 30 measured frames per
+condition, and rotates condition order across three passes. Playback and the
+scene frame range are restored when the probe completes or is canceled. The
+probe reports whole-compositor evaluation times when Blender emits evaluation
+callbacks. Blender does not expose per-node compositor timings through the Python
+API, and playback may provide no whole-compositor callbacks. Frame residuals and
+dependency-graph observations remain recorded in that case.
 
 Measure Grade preparation, texture upload, and node-tree construction with:
 

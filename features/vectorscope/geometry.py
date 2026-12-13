@@ -34,8 +34,7 @@ _SATURATION_PIVOT_MIN, _SATURATION_PIVOT_MAX = APPEARANCE_LIMITS["saturation_piv
 _TONE_CROSSOVER_MIN, _TONE_CROSSOVER_MAX = APPEARANCE_LIMITS["tone_crossover"]
 _TONE_CROSSOVER_WIDTH_MIN, _TONE_CROSSOVER_WIDTH_MAX = APPEARANCE_LIMITS["tone_crossover_width"]
 TONE_CROSSOVER_WIDTH_RANGE = (_TONE_CROSSOVER_WIDTH_MIN, _TONE_CROSSOVER_WIDTH_MAX)
-SATURATION_GAIN_FIELDS = frozenset(("saturation_gain", "saturation_contrast"))
-APPEARANCE_GAIN_FIELDS = SATURATION_GAIN_FIELDS | frozenset(("shadow_chroma", "highlight_chroma"))
+DISTRIBUTION_DRAG_FIELDS = frozenset(("linear_spreads", "saturation_contrast", "shadow_chroma", "highlight_chroma"))
 _APPEARANCE_EDGE_FRACTION = .12
 _LINEAR_HANDLE_HIT_RADIUS = 7.
 _BALANCE_RAIL_WIDTH = 12.
@@ -82,19 +81,8 @@ def saturation_pivot_point(rect, value):
     return (x + value * width, y)
 
 
-def _gained_saturation_position(position, gain):
-    """Scale raw C/|J| and project it back into the compressed picker axis."""
-    if gain == 1.:
-        return position
-    scaled = gain * position
-    return scaled / math.hypot(math.sqrt((1. - position) * (1. + position)), scaled)
-
-
 def saturation_pivot_guide_x(rect, appearance):
-    """Return the contrast pivot's position after Saturation Gain."""
-    x, _y, width, _height = rect
-    return x + width * _gained_saturation_position(appearance.saturation_pivot,
-                                                   appearance.saturation_gain)
+    return saturation_pivot_point(rect, appearance.saturation_pivot)[0]
 
 
 def saturation_pivot_hit(rect, appearance, point, scale):
@@ -113,17 +101,6 @@ def drag_saturation_pivot(rect, value, dx):
     """Move the marker in plot space and return its normalized pivot."""
     position = value + dx / rect[2]
     return min(_SATURATION_PIVOT_MAX, max(_SATURATION_PIVOT_MIN, position))
-
-
-def drag_saturation_pivot_guide(rect, appearance, value, dx):
-    """Invert the displayed pivot after moving its dashed guide in screen space."""
-    if dx == 0.:
-        return value
-    gain = appearance.saturation_gain
-    position = _gained_saturation_position(value, gain) + dx / rect[2]
-    position = min(1., max(0., position))
-    authored = _gained_saturation_position(position, 1. / gain)
-    return min(_SATURATION_PIVOT_MAX, max(_SATURATION_PIVOT_MIN, authored))
 
 
 def tone_crossover_point(rect, peak_j, value):
@@ -210,14 +187,14 @@ def appearance_control_at(rect, appearance, peak_j, point, scale):
         if contains(strip, point):
             return field
     saturation_x = saturation_pivot_guide_x(rect, appearance)
-    return "saturation_gain" if point[0] < saturation_x else "saturation_contrast"
+    return "linear_spreads" if point[0] < saturation_x else "saturation_contrast"
 
 
 def appearance_gain_regions(rect, saturation_x, tone_y):
     """Return the four highlight rectangles bounded by the visible guides."""
     x, y, width, height = rect
     return {
-        "saturation_gain": (x, y, saturation_x - x, height),
+        "linear_spreads": (x, y, saturation_x - x, height),
         "saturation_contrast": (saturation_x, y, x + width - saturation_x, height),
         "shadow_chroma": (x, y, width, tone_y - y),
         "highlight_chroma": (x, tone_y, width, y + height - tone_y),
@@ -239,17 +216,23 @@ def appearance_gain_strips(rect, tone_y, scale):
     return strips
 
 
-def drag_appearance_gain(rect, field, value, dx, appearance=None):
-    """Map a horizontal drag to its chroma or tonal appearance control."""
+def drag_linear_spreads(spreads, dx, width):
+    """Apply a common scale to the two press-time axis lengths."""
+    lengths = tuple(1. + spread / 100. for spread in spreads)
+    longest = max(lengths)
+    if dx == 0. or longest == 0.:
+        return spreads
+    limit = 2.5 / longest
+    stops = dx / width
+    factor = limit if stops >= math.log2(limit) else 2. ** stops
+    return tuple(100. * (length * factor - 1.) for length in lengths)
+
+
+def drag_appearance_gain(rect, field, value, dx, appearance):
+    """Map horizontal travel to Saturation Contrast or tonal chroma."""
     low, high = APPEARANCE_LIMITS[field]
-    if field in SATURATION_GAIN_FIELDS:
-        _x, _y, width, _height = rect
-        pivot = .5
-        if appearance is not None:
-            # Keep the drag's sensitivity fixed to the region width at press.
-            gain = value if field == "saturation_gain" else appearance.saturation_gain
-            pivot = _gained_saturation_position(appearance.saturation_pivot, gain)
-        width = max(1., width * (pivot if field == "saturation_gain" else 1. - pivot))
+    if field == "saturation_contrast":
+        width = max(1., rect[2] * (1. - appearance.saturation_pivot))
         position = math.log(value / low) / math.log(high / low)
         position = min(1., max(0., position + dx / width))
         return low * math.exp(position * math.log(high / low))
@@ -270,7 +253,7 @@ def drag_tone_crossover(rect, peak_j, value, dy):
 
 
 def tone_anchor_levels(model):
-    # The first knot is the origin. The four following knots are editable.
+    # The graph shows all four landmarks, including fixed White.
     return model.source[1:], model.target[1:]
 
 

@@ -214,7 +214,7 @@ class StackLUTBaker:
         chroma = np.hypot(chart[:, 1], chart[:, 2])
         active = chroma > 0.
         low = np.zeros_like(chroma)
-        high = chroma * 1600.
+        high = chroma * 160.
         height = np.abs(chart[:, 0])
         for _ in range(32):
             middle = .5 * (low + high)

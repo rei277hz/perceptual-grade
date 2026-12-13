@@ -313,7 +313,16 @@ def _draw_tone_curve(rect, model, histogram, selected, scale, peak_j):
     actual = model.remap(sources * 100.) / 100.
     for index, source_j in enumerate(sources):
         color = _PALETTE["orange" if index == selected else "reference"]
-        _circle(_curve_point(rect, source_j, targets[index], peak_j), 3 * scale, color, scale)
+        center = _curve_point(rect, source_j, targets[index], peak_j)
+        if index == 2:
+            # A square distinguishes fixed reference white from the draggable knots.
+            radius = 3 * scale
+            x0, y0 = center[0] - radius, center[1] - radius
+            x1, y1 = center[0] + radius, center[1] + radius
+            _lines(((x0, y0), (x1, y0), (x1, y0), (x1, y1),
+                    (x1, y1), (x0, y1), (x0, y1), (x0, y0)), color, scale)
+        else:
+            _circle(center, 3 * scale, color, scale)
         if source_j <= peak_j and actual[index] <= peak_j:
             _circle(_curve_point(rect, source_j, actual[index], peak_j), 1.5 * scale, color, 2 * scale)
     sdr_width = width / peak_j
@@ -328,7 +337,7 @@ def _draw_tone_curve(rect, model, histogram, selected, scale, peak_j):
           8 * scale, _PALETTE["muted"], width, align=.5)
 
 
-def _draw_appearance(box, state, key, peak_j, appearance_settings, active_control):
+def _draw_appearance(box, state, key, peak_j, linear, appearance_settings, active_control):
     rect, scale = box["appearance"], box["scale"]
     x, y, width, height = rect
     top, right = y + height, x + width
@@ -345,7 +354,7 @@ def _draw_appearance(box, state, key, peak_j, appearance_settings, active_contro
         rect, peak_j, appearance_settings.tone_crossover,
     )
     _fill(rect, _PALETTE["plot"])
-    if active_control in geometry.APPEARANCE_GAIN_FIELDS:
+    if active_control in geometry.DISTRIBUTION_DRAG_FIELDS:
         highlighted = geometry.appearance_gain_regions(
             rect, saturation_guide_x, tone_marker[1],
         )[active_control]
@@ -474,6 +483,9 @@ def _draw_appearance(box, state, key, peak_j, appearance_settings, active_contro
                 name=localization.tr("property.tone_crossover_width"),
                 value=f"×{appearance_settings.tone_crossover_width:.2f}",
             )
+        elif active_control == "linear_spreads":
+            cr, yb = linear.spread
+            message = localization.tr("gizmo.linear_spreads", cr=f"{cr:+.1f}", yb=f"{yb:+.1f}")
         else:
             value = getattr(appearance_settings, active_control)
             name = localization.tr("property." + active_control)
@@ -495,7 +507,7 @@ def _draw_tone(box, state, key, linear, tone, appearance, selected, active_contr
     model = _tone_model(tone)
     peak_j = _tone_peak_j(tone)
     histogram = None if state is None else state.tone_histogram
-    _draw_appearance(box, state, key, peak_j, appearance, active_control)
+    _draw_appearance(box, state, key, peak_j, linear, appearance, active_control)
     _draw_tone_curve(box["curve"], model, histogram, selected, scale, peak_j)
     _slider(box["exposure"], "exposure", linear.exposure, scale, track=box["exposure_track"])
     _slider(box["fit"], "fit", tone.fit, scale, vertical=True, track=box["fit_track"])

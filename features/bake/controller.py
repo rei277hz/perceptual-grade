@@ -530,7 +530,10 @@ class BakeController:
         if not self.sources.matches(route["source_revisions"]):
             return None
         dependencies = []
-        current = bake_routes.observe(node, route, dependencies=dependencies)["route"]
+        current = bake_routes.observe(
+            node, route, dependencies=dependencies,
+            call_site="bake_current_signature",
+        )["route"]
         if current is None or self.sources.changed(("request", node.as_pointer()), dependencies):
             return None
         return current["request_signature"]
@@ -543,7 +546,10 @@ class BakeController:
 
     def observed_signature(self, node, context, *, track_sources=False):
         dependencies = []
-        observation = bake_routes.observe(node, context, dependencies=dependencies)
+        observation = bake_routes.observe(
+            node, context, dependencies=dependencies,
+            call_site="bake_observed_signature",
+        )
         route = observation["route"]
         if route is None:
             return None
@@ -634,7 +640,9 @@ class BakeController:
         image = getattr(node, "pg_bake_image", None)
         if image is not None and self.image_valid(node):
             try:
-                observation = bake_routes.observe(node, self.stored_context(node))
+                observation = bake_routes.observe(
+                    node, self.stored_context(node), call_site="bake_image_changed",
+                )
                 route = observation.get("route")
                 effects = bake_policy.binding_policy(
                     None if route is None else route.get("receipt_signature"),

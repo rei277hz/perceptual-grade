@@ -19,9 +19,9 @@ import numpy as np
 ANCHOR_DEGREES = (30., 90., 150., 210., 270., 330.)
 FIELD_RANGES = {
     "exposure_stops": (-.5, .5),
-    "radial_spread": (-100., 200.),
+    "radial_spread": (-100., 150.),
     "radial_hue_offset": (-180., 180.),
-    "perpendicular_spread": (-95., 95.),
+    "perpendicular_spread": (-95., 150.),
     "perpendicular_hue_offset": (-90., 90.),
 }
 _DEG = math.pi / 180.

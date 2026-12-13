@@ -6,7 +6,7 @@ import math
 import numpy as np
 
 from ..color_core import linear as color_linear
-from .settings import D65, LOW_Y, SATURATION_AXIS_SCALE, SPACES
+from .settings import D65, LOW_Y, SATURATION_AXIS_SCALE, SPACES, TONE_INPUT_WHITE_NITS
 from .settings import (LinearSettings, ToneSettings, Settings,
                        AdaptanceSettings, AppearanceSettings, OutputSettings,
                        Warp6Settings)
@@ -280,9 +280,8 @@ def _appearance_radius(chroma, height, settings):
                       out=np.zeros_like(chroma), where=largest > 0.)
     blend = settings.saturation_contrast * (1. - ratio) + ratio
     contrast = np.where(chroma < pivot, 1. / blend, blend)
-    total_gain = contrast * settings.saturation_gain
     knee = (35. / (75. * 9.)) * height
-    after_gain = chroma * total_gain
+    after_gain = chroma * contrast
     denominator = after_gain + knee
     weight = np.divide(after_gain, denominator, out=np.zeros_like(chroma), where=denominator > 0.)
     return after_gain * np.exp2(amount * weight)
@@ -387,16 +386,15 @@ class PreparedTone:
             return points.copy()
         ja, ab = points[..., 0], points[..., 1:]
         chroma = np.hypot(ab[..., 0], ab[..., 1])
-        if self.active:
-            root_chroma = math.sqrt(HK)*np.sqrt(chroma)
-            height = np.hypot(ja, root_chroma)
-            mapped = self.inverse(height) if invert else self.remap(height)
-            ratio = np.divide(mapped, height, out=np.ones_like(height), where=height > 0.)
-            j_fraction = np.divide(ja, height, out=np.zeros_like(ja), where=height > 0.)
-            c_fraction = np.divide(root_chroma, height, out=np.zeros_like(height), where=height > 0.)**2
-            denominator = np.hypot(c_fraction, 2*j_fraction*ratio)+c_fraction
-            gain = np.divide(2*ratio**2, denominator, out=np.ones_like(height), where=height > 0.)
-            ja, chroma, ab = ja*gain, chroma*gain, ab*gain[..., None]
+        root_chroma = math.sqrt(HK)*np.sqrt(chroma)
+        height = np.hypot(ja, root_chroma)
+        mapped = self.inverse(height) if invert else self.remap(height)
+        ratio = np.divide(mapped, height, out=np.ones_like(height), where=height > 0.)
+        j_fraction = np.divide(ja, height, out=np.zeros_like(ja), where=height > 0.)
+        c_fraction = np.divide(root_chroma, height, out=np.zeros_like(height), where=height > 0.)**2
+        denominator = np.hypot(c_fraction, 2*j_fraction*ratio)+c_fraction
+        gain = np.divide(2*ratio**2, denominator, out=np.ones_like(height), where=height > 0.)
+        ja, ab = ja*gain, ab*gain[..., None]
         return np.concatenate((ja[..., None], ab), axis=-1)
 
     def forward(self, points):
@@ -411,7 +409,7 @@ class PreparedTone:
 def prepare_tone(settings=ToneSettings(), *, full_fields=False):
     if not isinstance(settings, ToneSettings):
         raise TypeError('tone must be ToneSettings')
-    nits = _finite(settings.input_nits, (4,), 'Tone input anchors')
+    shadows, midtones, highlights = settings.input_nits
     fit = _finite(settings.fit, (), 'Tone fit').item()
     reference = _finite(settings.reference_nits, (), 'Viewing reference').item()
     peak = _finite(settings.peak_nits, (), 'Tone peak').item()
@@ -422,8 +420,8 @@ def prepare_tone(settings=ToneSettings(), *, full_fields=False):
     peak = _smooth_cap(_smooth_floor(peak, 2.*reference), 10000.)
     target = nits_to_j((0., LOW_Y*reference, .18*reference, reference, peak), reference)
     target[0], target[3] = 0., 1.
-    source = nits_to_j(np.r_[0., nits], reference)
-    for i in range(1, 5):
+    source = nits_to_j((0., shadows, midtones, TONE_INPUT_WHITE_NITS, highlights), reference)
+    for i in (1, 2):
         source[i] = max(source[i], source[i-1]+.001)
     black = float(nits_to_j(settings.black_compression_nits, reference))
     compressed = _black_compress(source, black)

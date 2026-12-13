@@ -73,18 +73,49 @@ def wrapper_structure_valid(tree):
                 selector = unique(lambda item: item.get(SELECTOR) == name)
                 if (selector.bl_idname != "ShaderNodeMixRGB"
                         or selector.blend_type != "MIX" or selector.use_clamp
-                        or selector.use_alpha):
+                        or selector.use_alpha
+                        or selector.inputs[0].default_value not in (0.0, 1.0)):
                     return False
-                expected.extend(((live.outputs[name], selector.inputs[1]),
-                                 (reader.outputs[name], selector.inputs[2]),
-                                 (selector.outputs[0], output.inputs[name])))
+                targets = (selector.inputs[1], selector.inputs[2])
+                use_bake = bool(selector.inputs[0].default_value)
+                selected_target = targets[1] if use_bake else targets[0]
+                allowed = {
+                    (live.outputs[name].as_pointer(), selector.inputs[1].as_pointer()),
+                    (reader.outputs[name].as_pointer(), selector.inputs[2].as_pointer()),
+                }
+                branch_links = tuple(
+                    link for link in tree.links
+                    if link.to_socket in targets and link.is_valid and not link.is_muted
+                )
+                if (len(branch_links) not in (1, 2)
+                        or not any(link.to_socket == selected_target for link in branch_links)
+                        or any((link.from_socket.as_pointer(), link.to_socket.as_pointer())
+                               not in allowed for link in branch_links)):
+                    return False
+                expected.extend((link.from_socket, link.to_socket) for link in branch_links)
+                expected.append((selector.outputs[0], output.inputs[name]))
         else:
             selector = unique(lambda item: item.get(SELECTOR) == "Color")
             if selector.bl_idname != "CompositorNodeSwitch":
                 return False
-            expected.extend(((live.outputs["Color"], selector.inputs["Off"]),
-                             (reader.outputs["Image"], selector.inputs["On"]),
-                             (selector.outputs["Image"], output.inputs["Color"])))
+            targets = (selector.inputs["Off"], selector.inputs["On"])
+            use_bake = bool(selector.inputs["Switch"].default_value)
+            selected_target = targets[1] if use_bake else targets[0]
+            allowed = {
+                (live.outputs["Color"].as_pointer(), selector.inputs["Off"].as_pointer()),
+                (reader.outputs["Image"].as_pointer(), selector.inputs["On"].as_pointer()),
+            }
+            branch_links = tuple(
+                link for link in tree.links
+                if link.to_socket in targets and link.is_valid and not link.is_muted
+            )
+            if (len(branch_links) not in (1, 2)
+                    or not any(link.to_socket == selected_target for link in branch_links)
+                    or any((link.from_socket.as_pointer(), link.to_socket.as_pointer())
+                           not in allowed for link in branch_links)):
+                return False
+            expected.extend((link.from_socket, link.to_socket) for link in branch_links)
+            expected.append((selector.outputs["Image"], output.inputs["Color"]))
         actual = {(link.from_socket.as_pointer(), link.to_socket.as_pointer())
                   for link in tree.links if link.is_valid and not link.is_muted}
         return (len(tree.nodes) == (7 if shader else 5)

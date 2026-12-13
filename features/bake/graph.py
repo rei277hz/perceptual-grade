@@ -56,7 +56,7 @@ def build(node, kernel, *, retire=None):
 
 
 def synchronize(node, *, use_bake):
-    """Reconcile a reader and report whether its native output selection changed."""
+    """Reconcile a reader and keep only the selected output branch connected."""
     tree = node.node_tree
     if tree is None or tree.get(WRAPPER) != 1:
         if use_bake:
@@ -72,12 +72,39 @@ def synchronize(node, *, use_bake):
     if reader.image != image:
         reader.image = image
     selection_changed = False
+
+    def select_branch(selector, live_socket, reader_socket, switch_socket):
+        nonlocal selection_changed
+        selected_input = (selector.inputs[2] if use_bake else selector.inputs[1])
+        inactive_input = (selector.inputs[1] if use_bake else selector.inputs[2])
+        selected_source = reader_socket if use_bake else live_socket
+        incoming = tuple(link for link in tree.links if link.to_socket == selected_input)
+        if any(link.from_socket != selected_source for link in incoming):
+            for link in incoming:
+                tree.links.remove(link)
+            incoming = ()
+            selection_changed = True
+        if not any(link.from_socket == selected_source for link in incoming):
+            tree.links.new(selected_source, selected_input)
+            selection_changed = True
+        value = float(use_bake) if shader else bool(use_bake)
+        if switch_socket.default_value != value:
+            switch_socket.default_value = value
+            selection_changed = True
+        for link in tuple(tree.links):
+            if link.to_socket == inactive_input:
+                tree.links.remove(link)
+                selection_changed = True
+
     for selector in selectors:
         socket = selector.inputs[0] if shader else selector.inputs["Switch"]
-        value = float(use_bake) if shader else bool(use_bake)
-        if socket.default_value != value:
-            socket.default_value = value
-            selection_changed = True
+        if shader:
+            name = selector.get(SELECTOR)
+            if name not in {"Color", "Alpha"}:
+                raise RuntimeError("Bake wrapper selector is missing its output role")
+            select_branch(selector, live.outputs[name], reader.outputs[name], socket)
+        else:
+            select_branch(selector, live.outputs["Color"], reader.outputs["Image"], socket)
     if shader:
         uv = marked(tree, UV)
         if uv is None:
