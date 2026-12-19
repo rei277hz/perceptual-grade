@@ -7,7 +7,7 @@ import numpy as np
 
 from ....kernel import lut
 from ....kernel.settings import (
-    AdaptanceSettings, AppearanceSettings, LinearSettings, OutputSettings,
+    AdaptanceSettings, AppearanceSettings, LinearSettings,
     Settings, SPACES, ToneSettings, Warp6Settings, stack_directions,
 )
 from .lut_gpu import PreparedStack
@@ -29,7 +29,6 @@ def thaw_settings(settings):
             warp=Warp6Settings(**item["warp"]),
             adaptance=AdaptanceSettings(**item["adaptance"]),
             appearance=AppearanceSettings(**item["appearance"]),
-            output=OutputSettings(**item["output"]),
         )
         if snapshot.space not in SPACES:
             raise ValueError("Stack settings require a supported working space")

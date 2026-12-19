@@ -53,13 +53,13 @@ class Warp6Settings:
     radial_hue_offset: tuple = (0.,) * 6
     perpendicular_spread: tuple = (0.,) * 6
     perpendicular_hue_offset: tuple = (0.,) * 6
-    half_influence_saturation: float = .25
+    neutral_protection: float = .25
 
     def __post_init__(self):
         for name in FIELD_RANGES:
             object.__setattr__(self, name, _array(getattr(self, name), name))
-        if not .05 <= self.half_influence_saturation <= 1.:
-            raise ValueError("half_influence_saturation must be between 0.05 and 1")
+        if not .05 <= self.neutral_protection <= 1.:
+            raise ValueError("neutral_protection must be between 0.05 and 1")
 
     @property
     def active(self):
@@ -283,19 +283,19 @@ def _mix(start, end, amount):
     return tuple(a + amount * (b - a) for a, b in zip(start, end))
 
 
-def _exposure_weight(ja, opponent, half_influence_saturation):
+def _exposure_weight(ja, opponent, neutral_protection):
     # Scale before taking the norm so the weight is independent of chart units
     # even when the unscaled chroma would overflow.
     a, b = opponent[..., 0], opponent[..., 1]
     scale = np.maximum(np.abs(ja), np.maximum(np.abs(a), np.abs(b)))
     scale = np.where(scale > 0., scale, 1.)
     chroma_squared = np.square(a / scale) + np.square(b / scale)
-    half_squared = np.square(half_influence_saturation * (ja / scale))
+    half_squared = np.square(neutral_protection * (ja / scale))
     total = chroma_squared + half_squared
     return np.divide(chroma_squared, total, out=np.zeros_like(total), where=total > 0.)
 
 
-def _forward_state(values, matrices, stops, half_influence_saturation):
+def _forward_state(values, matrices, stops, neutral_protection):
     opponent = values[..., 1:]
     angle = np.arctan2(opponent[..., 1], opponent[..., 0])
     position = np.remainder(np.rad2deg(angle) - 30., 360.) / 60.
@@ -311,7 +311,7 @@ def _forward_state(values, matrices, stops, half_influence_saturation):
         right = x[following] * opponent[..., 0] + y[following] * opponent[..., 1]
         output[..., axis + 1] = left + fraction * (right - left)
     if np.any(stops):
-        weight = _exposure_weight(values[..., 0], opponent, half_influence_saturation)
+        weight = _exposure_weight(values[..., 0], opponent, neutral_protection)
         hue_stops = stops[sector] + fraction * (stops[following] - stops[sector])
         output *= np.exp2(weight * hue_stops)[..., None]
     neutral = (opponent[..., 0] == 0.) & (opponent[..., 1] == 0.)
@@ -366,7 +366,7 @@ def _inverse_state_batch(values, settings, matrices, stops):
     adjusted[:, 1] = (-matrix[:, 1, 0] * opponent[:, 0]
                       + matrix[:, 0, 0] * opponent[:, 1]) / determinant
     # Undoing the matrix recovers source a/b up to the same gain as J_A.
-    weight = _exposure_weight(flat[:, 0], adjusted, settings.half_influence_saturation)
+    weight = _exposure_weight(flat[:, 0], adjusted, settings.neutral_protection)
     hue_stops = stops[sector] + fraction * (stops[following] - stops[sector])
     gain = np.exp2(-weight * hue_stops)
     output = np.empty_like(flat)
@@ -390,7 +390,7 @@ def apply_state(state, settings, *, invert=False):
     matrices = np.stack([anchor_matrix(settings, index) for index in range(6)])
     stops = np.asarray(settings.exposure_stops)
     if not invert:
-        return _forward_state(values, matrices, stops, settings.half_influence_saturation)
+        return _forward_state(values, matrices, stops, settings.neutral_protection)
 
     return _inverse_state_batch(values, settings, matrices, stops)
 

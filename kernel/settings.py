@@ -4,10 +4,11 @@ from dataclasses import dataclass, field
 import math
 import numpy as np
 
+from ..color_core import chroma_slope
 from .warp6 import Warp6Settings, certificate as warp6_certificate
 
 LOW_Y = 0.015507796089266005
-SATURATION_AXIS_SCALE = 34.09902169100728 / 75.0
+SATURATION_AXIS_SCALE = chroma_slope.SATURATION_AXIS_SCALE
 D65 = (.3127, .329)
 SPACES = ('Linear Rec.709', 'Linear Rec.2020', 'ACEScg')
 TONE_PEAKS = (500, 1000, 2000, 4000)
@@ -22,10 +23,7 @@ APPEARANCE_LIMITS = {
     'saturation_pivot': (.01, .99), 'shadow_chroma': (-4., 4.),
     'highlight_chroma': (-4., 4.), 'tone_crossover': (.1, 1.4),
     'tone_crossover_width': (.25, 2.),
-}
-OUTPUT_LIMITS = {
-    'density': (0., 1.), 'density_pivot': (.05, 2.),
-    'saturation_knee': (0., 2.), 'saturation_ceiling': (0., 2.),
+    **chroma_slope.LIMITS,
 }
 ZERO42 = ((0., 0.),) * 4
 
@@ -77,14 +75,11 @@ class ToneSettings:
 @dataclass(frozen=True)
 class AdaptanceSettings:
     targets: tuple = ZERO42
-    half_influence_saturation: float = .25
 
     def __post_init__(self):
         targets = np.asarray(self.targets, dtype=np.float64)
         if targets.shape != (4, 2) or not np.isfinite(targets).all() or np.any(np.abs(targets) > 100.):
             raise ValueError('Adaptance requires four finite a/b destinations in [-100, 100]')
-        if not math.isfinite(self.half_influence_saturation) or not .05 <= self.half_influence_saturation <= 1.:
-            raise ValueError('Adaptance Half-Influence Saturation must be between .05 and 1')
         object.__setattr__(self, 'targets', tuple(tuple(float(v) for v in row) for row in targets))
 
 
@@ -96,6 +91,9 @@ class AppearanceSettings:
     highlight_chroma: float = 0.
     tone_crossover: float = .45
     tone_crossover_width: float = 1.
+    chroma_compression_strength: float = 0.
+    saturation_knee: float = .65
+    compression_slope: float = 0.
 
     def __post_init__(self):
         for name, (low, high) in APPEARANCE_LIMITS.items():
@@ -103,43 +101,56 @@ class AppearanceSettings:
             if not math.isfinite(value) or not low <= value <= high:
                 raise ValueError(f'{name} must be between {low} and {high}')
             object.__setattr__(self, name, value)
+        chroma_slope.validate_path(self)
+
+    @property
+    def active(self):
+        return (self.saturation_contrast != 1. or self.shadow_chroma != 0.
+                or self.highlight_chroma != 0. or self.chroma_compression_strength != 0.)
+
+
+OUTPUT_LIMITS = {
+    'magenta_threshold': (0., 1.), 'magenta_limit': (1., 2.),
+    'yellow_threshold': (0., 1.), 'yellow_limit': (1., 2.),
+    'cyan_threshold': (0., 1.), 'cyan_limit': (1., 2.),
+    'roll_off': (.5, 4.),
+}
 
 
 @dataclass(frozen=True)
 class OutputSettings:
-    density: float = .05
-    density_pivot: float = .7
-    saturation_compression: bool = False
-    saturation_knee: float = .7
-    saturation_ceiling: float = .9
+    limit_to_gamut: bool = True
+    magenta_threshold: float = .8
+    magenta_limit: float = 1.
+    yellow_threshold: float = .8
+    yellow_limit: float = 1.
+    cyan_threshold: float = .8
+    cyan_limit: float = 1.
+    roll_off: float = 1.2
 
     def __post_init__(self):
+        if not isinstance(self.limit_to_gamut, bool):
+            raise ValueError('Limit to Gamut must be boolean')
         for name, (low, high) in OUTPUT_LIMITS.items():
-            value = float(getattr(self, name))
+            value = getattr(self, name)
             if not math.isfinite(value) or not low <= value <= high:
-                raise ValueError(f'{name} must be between {low} and {high}')
-            object.__setattr__(self, name, value)
-        if not isinstance(self.saturation_compression, bool):
-            raise ValueError('Saturation compression enable must be boolean')
-        if self.saturation_knee >= self.saturation_ceiling:
-            raise ValueError('Saturation knee must be below its ceiling')
+                raise ValueError(f'{name} must be finite and between {low} and {high}')
 
 
 @dataclass(frozen=True)
 class Settings:
-    """Complete six-stage grade settings."""
+    """Open Grade settings, independent of the consuming node."""
     linear: LinearSettings = field(default_factory=LinearSettings)
     warp: Warp6Settings = field(default_factory=Warp6Settings)
     tone: ToneSettings = field(default_factory=ToneSettings)
     adaptance: AdaptanceSettings = field(default_factory=AdaptanceSettings)
     appearance: AppearanceSettings = field(default_factory=AppearanceSettings)
-    output: OutputSettings = field(default_factory=OutputSettings)
     space: str = 'Linear Rec.709'
 
     def __post_init__(self):
         for name, kind in (('linear', LinearSettings), ('tone', ToneSettings),
                            ('warp', Warp6Settings), ('adaptance', AdaptanceSettings),
-                           ('appearance', AppearanceSettings), ('output', OutputSettings)):
+                           ('appearance', AppearanceSettings)):
             value = getattr(self, name)
             if isinstance(value, dict):
                 object.__setattr__(self, name, kind(**value))

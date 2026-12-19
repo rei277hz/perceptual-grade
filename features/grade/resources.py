@@ -4,10 +4,10 @@ from dataclasses import dataclass, field
 from typing import Optional
 from uuid import UUID, uuid4
 
-from ...kernel.stage2_bindings import (
+from ...kernel.grade_bindings import (
     PARAMETER_ACTIVE_BANK, PARAMETER_BANK_BINDINGS, PARAMETER_GENERATION,
 )
-from ...kernel.stage2_parameters import (
+from ...kernel.grade_parameters import (
     PARAMETER_ROLES, parameter_bank_images, parameter_bank_pair_images,
 )
 from ...kernel.node_templates import grade_parameter_bindings_valid, validate_grade_template
@@ -200,7 +200,7 @@ class GradeResources:
             if (tree.get(OWNER) != owner
                     or tree.get(OWNER_NODE) != owner_node
                     or tree.get("_perceptual_grade_working_space") != space
-                    or not bool(tree.get("_perceptual_grade_stage2_complete"))):
+                    or not bool(tree.get("_perceptual_grade_complete"))):
                 return None
             banks = tuple(tree.get(key) for key in PARAMETER_BANK_BINDINGS)
             active = tree.get(PARAMETER_ACTIVE_BANK)

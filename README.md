@@ -1,26 +1,37 @@
 # Perceptual Grade for Blender
 
 Grade and Grade Stack nodes appear in the Shader and Compositor Color Add
-menus. Regular Grade nodes apply the six-stage pipeline through the product's
-`kernel` package. Processing runs in the order Linear, Warp, Tone, Adaptance,
-Appearance, and Export. Stack baking runs the six-stage GPU kernel in this order.
-Both node types use shared static Grade
-datablocks.
+menus. Regular Grade nodes apply Linear, Warp, Tone, Adaptance and
+Appearance, then decode to signed working RGB. Stack entries operate on
+open-range color in either direction. A Grade or Stack node applies its
+own Output once, after conversion back to the scene working space.
 The Add menus provide one Grade entry. Right-click a Grade node and choose
 **Convert to Node-Owned Grade** to give it independent settings and numeric keyframes
 in Blender's native animation editors. All variants use the same Grade controls and preparation
-model. Regular Grade controls remain disabled until a Grade datablock is selected.
+model. Output stays editable even without a linked Grade or any Stack entries.
+
+This is an alpha extension. Saved-file compatibility between alpha releases is
+not guaranteed, and controls may change or be removed without migration. Back
+up projects before upgrading and review older looks afterward.
 
 The [Perceptual Grade handbook](../perceptual-grade-book/README.md) follows the
 latest mathematical reference in English and Simplified Chinese, with HTML,
 PDF, and EPUB editions. Its bilingual User Manual describes current Next
-behavior. Warp has six hue anchors. Exposure ranges from −0.5 to +0.5 stop.
-Exact neutrals retain their input exposure. Warp’s **Half-Influence Saturation**
-sets the source `C / |J_A|` where half the hue-interpolated exposure in stops
-applies. The Warp panel exposes this setting for Grades and selected
-Stack entries. It defaults to 0.25 and ranges from 0.05 to 1. Older files
-with exposure stops beyond ±0.5 evaluate at the nearest limit, including
-animated frames.
+behavior.
+
+Warp has six hue anchors. **Exposure** ranges from −0.5 to +0.5 stop.
+Exact neutrals receive zero stops. At high saturation the response approaches
+the full hue-interpolated exposure. **Neutral Protection** sets the
+input modCAM16 saturation `C / |J_A|` where half the exposure applies.
+This shared setting defaults to 0.25 and ranges from 0.05 to 1.
+Raise it to protect more low-saturation colors. All five Warp Gizmo views
+and the sidebar edit the same value, `warp_neutral_protection`. Existing
+animation paths for the previous slider need to be updated manually.
+
+The Warp panel exposes these controls for selected Stack entries as well.
+Older files with exposure stops beyond ±0.5 evaluate at the nearest limit,
+including animated frames.
+
 Radial spread ranges from −100% to +150%, and perpendicular spread from −95% to +150%.
 Radial hue offset ranges from −180° to +180°, and perpendicular hue offset from
 −90° to +90°. Grade edits use certified per-grade limits. Dragging a
@@ -44,22 +55,73 @@ are accepted when all six sectors pass the grade-specific certificate.
 
 Tone requires strictly increasing input anchors. Shadows range from 0.01 to 50 nits,
 Midtones from 0.1 to 202.4, and Highlights from 203.6 to 10000. White is fixed at 203 nits.
-Fit ranges from −2 to +2, and Black Compression from 0 to 10 nits. Adaptance’s **Half-Influence Saturation** measures
-where the displacement from a small tint falls to half its neutral value.
-For larger tints, its direct rational falloff broadens to preserve invertibility.
+Fit ranges from −2 to +2, and Black Compression from 0 to 10 nits.
+
+Adaptance adds a tint to every color at a given absolute achromatic lightness.
+It interpolates the a/b offsets between Shadows, Midtones, White and Highlights.
+The offset fades to zero at black and stays constant above Highlights.
+
 Appearance applies Saturation Contrast around Saturation Pivot. Shadow Chroma and Highlight Chroma then apply their
 adjustments in stops, weighted by lightness and saturation. Tone Crossover
-Width ranges from 0.25× to 2× and defaults to 1×. The Output section includes
-density controls and optional saturation compression. Density saturation
-midpoint and saturation knee default to 0.7, saturation ceiling defaults to 0.9,
-and their upper limits are 2.0. Subtractive Density ranges from 0 to 1 and defaults to 0.05.
+Width ranges from 0.25× to 2× and defaults to 1×.
 
-Standalone Grade maps out-of-bounds colors to the ACEScg/AP1 cube after
-density and saturation compression. It measures hue around D65 and tests
-the RGB boundary at ACES white. In ACEScg, each output channel is in
-`[0, 1024]`. In Linear Rec.2020 and Linear Rec.709, Blender receives the
-same mapped color converted to the scene working space, where channels can
-be negative. Grade Stack uses signed, open-range forward and inverse transforms.
+The **Appearance** sidebar finishes with three controls for hue-preserving
+chroma compression. The settings belong to the Grade and travel with it
+through ownership conversion and stacking.
+
+| Control | Default | Range | Effect |
+| --- | ---: | --- | --- |
+| Chroma Compression Strength | 0 | 0–4 | Raise to compress chroma above the knee. Zero bypasses the shoulder. |
+| Saturation Knee | 0.65 | 0–0.95 | Start compression at this point on the Appearance Distribution saturation axis. |
+| Compression Slope | 0 | −1 to 1 | Positive values reduce absolute lightness during compression. Negative values raise it. |
+
+Below `|J_A| = 60`, the slope eases smoothly to zero at black. From 60
+upward, the selected slope continues through highlights without a cap.
+The sidebar stops the slider you are moving when the absolute slope times
+the decoded knee reaches 0.90. Check the interpolated values when animating
+these controls. An invalid combination puts the Grade in its error state.
+
+**Limit to Gamut** is on by default. In Linear Rec.709, Linear Rec.2020 or
+ACEScg, it keeps the largest positive channel and clips negative channels to
+zero. A nonpositive peak gives black. Disable it to keep signed RGB.
+
+Raise **Cyan Limit** to soften the red channel as it approaches zero.
+**Magenta** controls green and **Yellow** controls blue. Each uses the deficit
+`1 − channel / peak`. The three channels can change independently, so hue
+and lightness can shift. There is no upper gamut clamp.
+
+| Control | Default | Range | Effect |
+| --- | --- | --- | --- |
+| Threshold | 0.8 | 0–1 | Deficit where the channel starts to lift |
+| Limit | 1 | 1–2 | Deficit where the channel reaches zero |
+| Roll-off | 1.2 | 0.5–4 | Shared curve shape. Higher values sharpen the transition. |
+
+With Cyan Limit at 1.25, Cyan Threshold at 0.8 and a peak of 1, red starts
+to lift below 0.2 and reaches zero at −0.25. Setting either control to 1
+restores hard clipping for that channel.
+
+Output stays on the individual node through Grade selection, unlinking and
+ownership conversion. The controls are static even with Auto Key enabled.
+Edits leave the shared Grade and Stack LUT unchanged. A bake records the
+node's Output settings along with its other dependencies.
+
+The [Output Gizmo](docs/GIZMO_DESIGN.md#output-chromaticity-diagram) plots
+colored density on a CIE 1931 xy diagram. Drag the short cyan, magenta or
+yellow tick from the working-space white point (Threshold 0) to the triangle
+edge (1). Drag the long tick from the edge (Limit 1) to the dashed track's
+end (2). The spacing follows the RGB mixture in xy. The outer track shortens to fit. Crowded ticks separate sideways,
+with lines pointing back to their true positions.
+
+The right column shows read-only values. Drag the logarithmic **Roll-off**
+slider to the right to increase it. The notch marks 1.2. The sidebar and
+Gizmo edit the same settings. During a drag, **R** resets the held control
+and lets you continue. Release to confirm, or press Escape or right-click
+to restore the original value.
+
+**Affected Only** isolates compressed and clipped pixels in the diagram and
+the selected node's live preview. With limiting off it shows the original
+colors of pixels the stored settings would change. Other preview pixels
+appear black with their original alpha. This temporary view starts off.
 
 In Appearance Distribution, dragging across the left region scales the Cyan–Red and
 Yellow–Blue Linear axis lengths together. One region width doubles or halves both
@@ -68,8 +130,8 @@ final Grade result, including the Linear vectorscope.
 
 Preparation uses one frozen settings snapshot to produce the complete Grade.
 Each Grade has two parameter banks, each containing one 512×1 RGBA32F image for
-the Tone table, Linear and Export matrices, stage flags, Adaptance targets,
-Appearance and Output controls, and Warp anchors. Shader and Compositor nodes
+the Tone table, Linear and decode matrices, stage flags, Adaptance targets,
+Appearance controls and Warp anchors. Shader and Compositor nodes
 that share a Grade use the same banks. Publication validates the inactive bank
 before switching the selector. File-load reconciliation checks the bank
 bindings, reader markers, selector, and kernel schema. Failed updates revoke the
@@ -227,7 +289,7 @@ stops.
 The installed motion-blur test compares animated Grade with a static copy made
 from the same fractional output time. It checks both Shader and Compositor Grade
 while confirming that scene motion still produces visible blur. It runs on each
-available EEVEE or Cycles engine. Stable Blender 5.3.1 and LTS Blender 5.2.5
+available EEVEE or Cycles engine. Stable Blender 5.3.1 and LTS Blender 5.2.6
 installed targets currently expose EEVEE only; Cycles coverage remains
 outstanding:
 
@@ -321,8 +383,9 @@ Set `preview_fps_timing.profile=focused` to measure only 4K CPU Full and GPU
 Full Compositor Viewer playback at 30 and 60 FPS. It retains the 30-second
 windows, paired bypassed and Grade-connected cases, and full-bank timing.
 
-Compare visible white-point drag updates in Shading Material Preview with the
-archived `perceptual_grade_next-v56.zip` at the repository root.
+Measure visible white-point drag updates in Shading Material Preview using
+the extension built from this checkout. Supply a fresh run ID for each
+independent measurement.
 
 ```sh
 buck2 build --remote-only //products/perceptual-grade-next-blender/tools/reports:white_drag_timing \
@@ -330,11 +393,23 @@ buck2 build --remote-only //products/perceptual-grade-next-blender/tools/reports
   -c "white_drag_timing.revision=$(sl log -r . -T '{node}')" --out /tmp/pg-white-drag
 ```
 
-`report.md` and `report.json` include preview FPS from matching X11 pixels,
-timings for Grade preparation and texture publication, and matched white-point
-replays with and without the Gizmo. Both ZIPs use the same static 4K Linear
-Rec.2020 EXR and software-rendered viewport. Set `white_drag_timing.profile=smoke`
-for shorter runs of the same cases.
+The full run uses a static 4K Linear Rec.2020 EXR and a software-rendered
+viewport. It records five native drags and two instrumented traces, each
+lasting ten seconds. The first valid trace supplies the source whites and
+timing for two replay pairs. Each pair runs with the Gizmo open and closed,
+alternating order between pairs. Replays submit delayed edits in order and
+record actual input times. The FPS window stays fixed even when Blender
+falls behind. Add `-c white_drag_timing.profile=smoke`
+for one three-second drag, one trace and one replay pair.
+
+Read `report.md` for median and range by mode, release settling and paired
+differences (open minus closed). Preview FPS measures intervals between
+distinct confirmed X11 pixel updates. Delivery FPS counts those updates over
+the whole drag. The schema 2 `report.json` includes the extension hash,
+revision, worker, accepted edits, superseded updates, preparation and
+publication timings, and pixel evidence. Raw logs and traces are in
+`sessions/`. Check `completed` before using a result. Missing final pixels
+or a mismatch between replay and trace makes the run incomplete.
 
 To record a white-point drag in your project, select the live Grade in the
 Shading workspace and open the Shader Editor sidebar with **N**. In
@@ -364,10 +439,12 @@ callbacks. Blender does not expose per-node compositor timings through the Pytho
 API, and playback may provide no whole-compositor callbacks. Frame residuals and
 dependency-graph observations remain recorded in that case.
 
-Measure Grade preparation, texture upload, and node-tree construction with:
+The Grade preparation, texture upload and node-tree construction benchmark
+needs a fixture update. It currently requests fractional Tone Fit values
+outside the supported integer choices from −2 to 2.
 
 ```sh
-buck2 run //products/perceptual-grade-next-blender/tools/reports:grade_preparation_timing -- --output-dir /tmp/perceptual-grade-preparation
+buck2 run --remote-only //products/perceptual-grade-next-blender/tools/reports:grade_preparation_timing -- --output-dir /tmp/perceptual-grade-preparation
 ```
 
 Measure installed Grade publications during continuous changes in a Shading
@@ -405,9 +482,9 @@ Grade Stack fixtures. Those runs measure request replacement and Grade-to-pixel
 latency, without calculating a vectorscope. The 100 ms scheduler service turn
 does not promise Grade publication or matching pixels within 100 ms. The
 [measurement contract](docs/performance/shader-display.md) explains timing
-uncertainty, required environment compatibility, and how to update the baseline.
-Rerun it before changes that can affect Shader updates. Timing regressions warn;
-incorrect or incomplete pixel observations fail the measurement.
+uncertainty and comparison against a compatible external report. Both native
+slider tests have previously failed during endpoint calibration. Require a
+successful calibration and matching pixels before using their timings.
 
 Measure Appearance Distribution's warmed calculation cost separately from its
 full update latency:
@@ -417,7 +494,9 @@ buck2 run --remote-only //products/perceptual-grade-next-blender/tools/reports:a
 buck2 run --remote-only //products/perceptual-grade-next-blender/tools/reports:appearance_distribution_e2e_timing -- --output-dir /tmp/pg-appearance-e2e
 ```
 
-The end-to-end report times each Tone Fit value change through the first draw of
+The end-to-end fixture still generates fractional values for the integer
+Tone Fit property. Its workload needs updating before measuring current
+latency. The report times each Tone Fit value change through the first draw of
 the matching current Appearance Distribution trace. Grade edits use the cached
 pre-Grade input capture and bounded GPU evaluation, so the report requires zero
 appearance capture jobs after each edit. It compares a Grade-only scene with one
@@ -428,12 +507,12 @@ and no performance threshold is applied.
 Measure comparable Compositor dragging against the live Viewer display with:
 
 ```sh
-buck2 run //products/perceptual-grade-next-blender/tools/reports:compositor_display_timing -- --output-dir /tmp/pg-compositor-display --baseline products/perceptual-grade-next-blender/docs/performance/compositor-display-baseline.json
+buck2 run --remote-only //products/perceptual-grade-next-blender/tools/reports:compositor_display_timing -- --output-dir /tmp/pg-compositor-display
 ```
 
-This drag-only baseline uses a 438 × 841 image, GPU/AUTO Compositor, and the
+This drag-only benchmark uses a 438 × 841 image, GPU/AUTO Compositor, and the
 same controls and timing definitions. Its [measurement contract](docs/performance/compositor-display.md)
-describes the workload and the separate Compositor baseline.
+describes the workload and how to supply a compatible Compositor report.
 
 Check native timeline playback and exact convergence on stop for Exposure and
 Tone Fit in the Shader viewport and Compositor Viewer:
@@ -458,10 +537,13 @@ exercise Auto's half-precision path. It checks CPU, GPU Full, and GPU Auto,
 including signed/HDR colors and alpha. Auto uses the pixel-normalized error
 `max(abs(actual - expected)) / (1 + max(abs(expected)))` with a 0.01 limit.
 
-Measure continuous Stack Tone LUT publication with:
+The continuous Stack Tone LUT benchmark needs updated helper and publication
+probes. It expects `HelperStackJob.group` where the current job exposes
+`handle`. Its installation and swap probes also need to forward the
+`recovery` and `emergency` arguments used by the current runtime.
 
 ```sh
-buck2 run //products/perceptual-grade-next-blender/tools/reports:stack_lut_timing -- --output-dir /tmp/perceptual-grade-stack-timing
+buck2 run --remote-only //products/perceptual-grade-next-blender/tools/reports:stack_lut_timing -- --output-dir /tmp/perceptual-grade-stack-timing
 ```
 
 The extension ZIP uses `src/__init__.py` directly as its root entrypoint.
@@ -473,7 +555,7 @@ root-level packages in the archive. See [ARCHITECTURE.md](ARCHITECTURE.md) for
 the ownership map and the development path for new feature work.
 
 The `node_templates` Buck target runs the canonical emitters in pinned Blender
-5.2.5 and produces `kernel/node_templates.blend` and its runtime index
+5.2.6 and produces `kernel/node_templates.blend` and its runtime index
 `kernel/node_templates.json`. Its 12 groups are
 Shader and Compositor Grade kernels, one Stack topology per tree type, two
 private bake wrappers, and six pending/error fallbacks for the supported
@@ -485,10 +567,8 @@ data without changing template topology. Live kernels and bake Images remain
 runtime resources. Missing or incompatible assets produce a visible error and
 the existing alpha-preserving magenta output.
 
-The generated Grade Shader and Compositor kernels contain 1,706 and 2,824
-nodes, with 3,030 and 5,115 links, respectively. The Stack kernels contain 214
-and 238 nodes, with 320 and 356 links. The detailed structure report is a
-build-only asset.
+The build-only structure report records the node and link counts for each
+generated Grade and Stack kernel.
 
 The installed product and installed tests consume those exact generated
 resources. The long graph emitters live under `tools/template_build/` and are

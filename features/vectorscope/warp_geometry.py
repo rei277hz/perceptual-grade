@@ -1,4 +1,4 @@
-"""Handle and contour geometry on the compressed modCAM16 saturation disk."""
+"""Handle geometry on the compressed modCAM16 saturation disk."""
 
 from dataclasses import dataclass
 from functools import lru_cache
@@ -6,9 +6,9 @@ import math
 
 import numpy as np
 
-from ...kernel.prepare import adaptance_displacement, saturation_position, saturation_value
+from ...kernel.prepare import saturation_position, saturation_value
 from ...kernel.settings import SATURATION_AXIS_SCALE
-from ...kernel.warp6 import ANCHOR_DEGREES, FIELD_RANGES, apply_state, project, project_pair
+from ...kernel.warp6 import ANCHOR_DEGREES, FIELD_RANGES, project, project_pair
 from .appearance_scope import saturation_coordinates
 from .geometry import tone_model
 
@@ -23,25 +23,12 @@ _REFERENCE = _REFERENCE_SATURATION * np.column_stack((-np.sin(_ANGLES), np.cos(_
 _REFERENCE.setflags(write=False)
 
 
-def _contour_rays():
-    levels = saturation_value((.2, .4, .6, .8, .95))
-    angle = np.linspace(0., 2. * math.pi, 97)
-    rays = np.ones((len(levels), len(angle), 3))
-    rays[..., 1] = levels[:, None] * np.cos(angle)
-    rays[..., 2] = levels[:, None] * np.sin(angle)
-    return rays
-
-
-_CONTOUR_RAYS = _contour_rays()
-
-
 @dataclass(frozen=True, eq=False)
 class WarpWeb:
     corners: np.ndarray
     perpendicular_segments: np.ndarray
     centers: np.ndarray
     spokes: np.ndarray
-    contours: tuple[np.ndarray, ...]
     edges: np.ndarray
     reference: np.ndarray
 
@@ -72,11 +59,8 @@ def perpendicular_point(warp, index, side):
 
 
 @lru_cache(maxsize=16)
-def web(warp, adaptance, tone, tone_index):
-    """Return read-only geometry for S/M/W/H, or the All view with no contours."""
-    if tone_index is not None and (
-            type(tone_index) is not int or tone_index not in range(4)):
-        raise ValueError("tone_index must be an integer from 0 through 3 or None")
+def web(warp, adaptance, tone):
+    """Return the read-only Warp geometry shared by all five tone views."""
     heights = 100. * tone_model(tone).target[1:]
     corners = np.array([radial_point(warp, i) for i in range(6)])
     midpoints = .5 * corners
@@ -85,22 +69,9 @@ def web(warp, adaptance, tone, tone_index):
     centers = saturation_coordinates(heights, adaptance.targets)
     spokes = np.stack((np.zeros_like(corners), corners), axis=1)
     edges = np.stack((corners, np.roll(corners, -1, axis=0)), axis=1)
-    contours = ()
-    if tone_index is not None:
-        # Tone multiplies J and a/b by the same gain. Each ray therefore has
-        # exactly this opponent/J ratio at the selected post-Tone height.
-        height = heights[tone_index]
-        warped = apply_state(_CONTOUR_RAYS, warp)
-        ab = warped[..., 1:] * (height / warped[..., :1])
-        target = np.asarray(adaptance.targets[tone_index])
-        if np.any(target):
-            ab = adaptance_displacement(ab, target, height * adaptance.half_influence_saturation)
-        contour_points = saturation_coordinates(height, ab)
-        contour_points.setflags(write=False)
-        contours = tuple(contour_points)
     for array in (corners, perpendicular_segments, centers, spokes, edges):
         array.setflags(write=False)
-    return WarpWeb(corners, perpendicular_segments, centers, spokes, contours, edges, _REFERENCE)
+    return WarpWeb(corners, perpendicular_segments, centers, spokes, edges, _REFERENCE)
 
 
 def _opponent_direction(point):
@@ -176,10 +147,13 @@ def center_values(index, point, *, tone):
 
 
 def handle_at(rect, warp, tone_index, point, scale, *, adaptance, tone):
+    if tone_index is not None and (
+            type(tone_index) is not int or tone_index not in range(4)):
+        raise ValueError("tone_index must be an integer from 0 through 3 or None")
     x, y, width, height = rect
     origin = np.array((x + width / 2., y + height / 2.))
     extent = np.array((width / 2., height / 2.))
-    geometry = web(warp, adaptance, tone, tone_index)
+    geometry = web(warp, adaptance, tone)
     handles = []
     if tone_index is not None:
         handles.append(("center", tone_index, None, geometry.centers[tone_index]))

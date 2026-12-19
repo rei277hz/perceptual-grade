@@ -12,7 +12,7 @@ import numpy as np
 
 from ....kernel import lut
 from ....kernel.settings import stack_directions
-from ....kernel.stage2_parameters import (
+from ....kernel.grade_parameters import (
     MATRIX_BLUE_SLOT, MATRIX_NEUTRAL_SLOT, MATRIX_RED_SLOT,
     OUTPUT_MATRIX_ROW_SLOTS, prepare_parameters,
 )

@@ -23,6 +23,7 @@ from bpy.props import (
     StringProperty,
 )
 
+from ...color_core import chroma_slope
 from ...kernel import (
     LinearSettings,
     AdaptanceSettings,
@@ -49,17 +50,17 @@ from ...kernel.node_templates import (
     validate_grade_template,
     validate_stack_instance,
 )
-from ...kernel.stage2_bindings import (
+from ...kernel.grade_bindings import (
     PARAMETER_IMAGE, PARAMETER_BANK_BINDINGS,
     PARAMETER_ACTIVE_BANK, PARAMETER_GENERATION, PARAMETER_SELECTOR,
     PARAMETER_ROLE,
 )
-from ...kernel.stage2_parameters import (
+from ...kernel.grade_parameters import (
     PARAMETER_SCHEMA, PARAMETER_ROLES, PARAMETER_ROLE_SHAPES,
     prepare_parameters, parameter_bank_images, parameter_bank_pair_images,
     bind_parameter_bank,
 )
-from ...kernel.stage2_parameters import (
+from ...kernel.grade_parameters import (
     PARAMETER_CONTENT_SIGNATURE, parameter_content_signature,
     parameter_image_matches, parameter_bundle_receipt_matches,
     set_parameter_bundle_signature,
@@ -74,8 +75,9 @@ from ...kernel.tone_ui import (
 )
 from ...kernel.grade_ui import (
     GRADE_DEFAULTS as _GRADE_UI_DEFAULTS,
-    APPEARANCE_FIELDS as _APPEARANCE_FIELDS, OUTPUT_FIELDS as _OUTPUT_FIELDS,
+    APPEARANCE_FIELDS as _APPEARANCE_FIELDS,
     GRADE_FIELDS as _ALL_GRADE_FIELDS,
+    OUTPUT_FIELDS as _OUTPUT_FIELDS, OUTPUT_DEFAULTS, OUTPUT_INPUTS,
     WARP_ANCHOR_FIELDS as _WARP_ANCHOR_FIELDS,
     ADAPTANCE_FIELDS as _ADAPTANCE_FIELDS,
 )
@@ -171,7 +173,7 @@ _frame_reconcile_scenes = {}
 _compositor_probe_wrapper_leases = {}
 _playback_sessions = {}
 _playback_serial = count(1)
-_KERNEL_SCHEMA = 20
+_KERNEL_SCHEMA = 27
 _KERNEL_KIND = "_perceptual_grade_kernel"
 _KERNEL_SIGNATURE = "_perceptual_grade_signature"
 _KERNEL_QUALITY = "_perceptual_grade_quality"
@@ -221,15 +223,13 @@ _WARP_GESTURE_PAIRS = {
 _ADAPTANCE_GESTURE_PAIRS = {
     (f"adaptance_a_{tone}", f"adaptance_b_{tone}") for tone in range(len(_ADAPTANCE_TONES))
 }
-_ADAPTANCE_GESTURE_FIELDS = {("adaptance_half_influence_saturation",)}
 _WARP_SHAPE_FIELDS = {
     f"warp_{field}_{anchor}": (field, anchor)
     for field in FIELD_RANGES if field != "exposure_stops"
     for anchor in range(len(ANCHOR_DEGREES))
 }
 _GIZMO_COLOR_FIELDS = (_WARP_GESTURE_PAIRS | _ADAPTANCE_GESTURE_PAIRS
-                       | _ADAPTANCE_GESTURE_FIELDS
-                       | {(name,) for name in (*_WARP_ANCHOR_FIELDS,
+                       | {(name,) for name in ("warp_neutral_protection", *_WARP_ANCHOR_FIELDS,
                                                 *_APPEARANCE_FIELDS)})
 _GRADE_FIELDS = _ALL_GRADE_FIELDS
 _GRADE_DEFAULTS = _GRADE_UI_DEFAULTS
@@ -352,7 +352,17 @@ def _ensure_bake_wrapper(node):
     return replacement
 
 
+def _inspecting(node):
+    record = _node_stores.get(node.as_pointer())
+    return record is not None and record["state"].affected_only
+
+
+def _showing_bake(node):
+    return bool(getattr(node, "pg_use_bake", False)) and not _inspecting(node)
+
+
 def _synchronize_bake_output(node, *, use_bake):
+    use_bake = use_bake and not _inspecting(node)
     tree = getattr(node, "node_tree", None)
     wrapper_present = bool(tree is not None and tree.get(bake_graph.WRAPPER))
     if use_bake or wrapper_present:
@@ -418,6 +428,7 @@ def _restore_capture_sources(*, update_view_layer=True):
 
 def _prepare_bake_kernels(node, upstream_grades):
     """Require every native Grade kernel captured by the route to be current."""
+    _end_all_inspections()
     candidates = tuple({candidate.as_pointer(): candidate
                         for candidate in (node, *upstream_grades)}.values())
     if _scheduler is not None:
@@ -441,6 +452,7 @@ def _prepare_bake_kernels(node, upstream_grades):
         kernel = _kernel_for_node(candidate)
         if (state.error is not None or state.applied_quality != "full"
                 or state.applied_signature != state.desired_signature
+                or not _output_bound(candidate)
                 or not _kernel_is_current(kernel, candidate.id_data.bl_idname,
                                           state.desired_signature, "full",
                                           stack=_is_stack_node(candidate))):
@@ -565,8 +577,7 @@ def _warp_settings(settings):
     )
     return Warp6Settings(
         **anchors,
-        half_influence_saturation=_rna_bounded_float(
-            settings.warp_half_influence_saturation, (.05, 1.)),
+        neutral_protection=_rna_bounded_float(settings.warp_neutral_protection, (.05, 1.)),
     )
 
 
@@ -765,7 +776,8 @@ def _working_space():
 def _linear_settings(settings):
     return LinearSettings(
         exposure=settings.exposure,
-        source_xy=(settings.source_x, settings.source_y),
+        source_xy=(_rna_bounded_float(settings.source_x, (D65[0],)),
+                   _rna_bounded_float(settings.source_y, (D65[1],))),
         balance=(-settings.cr_balance, -settings.yb_balance),
         spread=(settings.cr_spread, settings.yb_spread),
         heading=(settings.cr_heading, settings.yb_heading),
@@ -798,29 +810,80 @@ def _scope_tone_settings(node):
     return _tone_settings(_tone_controls(owner))
 
 
-def _scope_grade_settings(node, frame=None, context=None):
+def _scope_grade_settings(node, frame=None, context=None, inspect_output=False):
     """Return complete settings for the selected Grade node."""
     del frame, context
+    if _is_stack_node(node):
+        return Settings(space=_working_space())
     if not _is_grade_node(node):
         raise ValueError("Select a Grade node to use the Vectorscope")
     space = _working_space()
     owner = _linear_owner_for_node(node)
+    if inspect_output and owner is not None:
+        return _grade_settings(owner, space)
     if node.mute or getattr(node, "pg_use_bake", False):
         # The capture already contains the displayed pixels. The selected
         # peak sets the scope axes even when the editable Grade is bypassed.
         tone = (ToneSettings() if owner is None else
                 ToneSettings(peak_nits=int(_tone_controls(owner).peak_nits)))
-        return Settings(space=space, tone=tone, output=OutputSettings(density=0.))
-    if owner is None:
-        raise ValueError("Select a Grade datablock to use the Vectorscope")
-    return _grade_settings(owner, space)
+        return Settings(space=space, tone=tone)
+    return Settings(space=space) if owner is None else _grade_settings(owner, space)
+
+
+def _scope_output_settings(node):
+    return _working_space(), _output_settings(node), _inspecting(node)
+
+
+def _set_inspection(node, key=None):
+    record = _node_stores.get(node.as_pointer())
+    if record is None or _lifecycle.reset_pending:
+        return
+    failures = _dispatch(node, node_policy.Event("inspection", affected_only=key is not None))
+    if failures:
+        raise ExceptionGroup("Grade inspection failed", list(failures))
+    if record["state"].affected_only:
+        record["inspection_editor"] = key
+
+
+def _end_inspection(key):
+    for record in tuple(_node_stores.values()):
+        if record.get("inspection_editor") == key:
+            _set_inspection(record["node"])
+
+
+def _end_all_inspections():
+    failures = []
+    for record in tuple(_node_stores.values()):
+        if record["state"].affected_only:
+            try:
+                _set_inspection(record["node"])
+            except ReferenceError:
+                continue
+            except Exception as error:
+                failures.append(error)
+    if failures:
+        raise ExceptionGroup("Could not restore Grade output", failures)
+
+
+def _toggle_output(key, node, control):
+    if control == "limit_to_gamut":
+        node.limit_to_gamut = not node.limit_to_gamut
+        _push_gesture_undo(key[0])
+    elif control == "affected_only":
+        if _inspecting(node):
+            _set_inspection(node)
+        elif not node.mute:
+            _end_inspection(key)
+            _set_inspection(node, key)
+    else:
+        raise ValueError("Unknown Output control")
 
 
 def _scope_appearance_settings(node):
     _owner, settings = _grade_settings_for_node(node)
     if settings is None:
         return AppearanceSettings()
-    return _stage2_settings(settings)[2]
+    return _nonlinear_settings(settings)[2]
 
 
 def _scope_warp_settings(node):
@@ -828,7 +891,7 @@ def _scope_warp_settings(node):
     _owner, settings = _grade_settings_for_node(node)
     if settings is None:
         return Warp6Settings()
-    return _stage2_settings(settings)[0]
+    return _nonlinear_settings(settings)[0]
 
 
 def _scope_warp_origin(node):
@@ -843,7 +906,7 @@ def _scope_adaptance_settings(node):
     _owner, settings = _grade_settings_for_node(node)
     if settings is None:
         return AdaptanceSettings()
-    return _stage2_settings(settings)[1]
+    return _nonlinear_settings(settings)[1]
 
 
 def _kernel_signature(tree_type, settings, working_space):
@@ -885,32 +948,32 @@ def _rna_bounded_float(value, limits):
     return value
 
 
-def _stage2_settings(settings):
+def _output_settings(settings):
+    return OutputSettings(settings.limit_to_gamut, **{
+        name: _rna_bounded_float(getattr(settings, name), (OUTPUT_DEFAULTS[name], *limits))
+        for name, limits in OUTPUT_LIMITS.items()
+    })
+
+
+def _nonlinear_settings(settings):
     # F-curves evaluate scalar channels independently. Project the complete
     # frame once all channels have arrived, without rewriting the animation.
     warp = project_warp(_warp_settings(settings))
     targets = tuple(tuple(float(getattr(settings, f"adaptance_{axis}_{row}"))
                         for axis in ("a", "b")) for row in range(4))
-    adaptance = AdaptanceSettings(targets=targets, half_influence_saturation=_rna_bounded_float(
-        settings.adaptance_half_influence_saturation, (.05, 1.),
-    ))
+    adaptance = AdaptanceSettings(targets=targets)
     appearance = AppearanceSettings(**{
-        name: _rna_bounded_float(getattr(settings, name), limits)
+        name: _rna_bounded_float(getattr(settings, name), (_GRADE_DEFAULTS[name], *limits))
         for name, limits in APPEARANCE_LIMITS.items()
     })
-    output = OutputSettings(
-        saturation_compression=bool(settings.saturation_compression),
-        **{name: _rna_bounded_float(getattr(settings, name), limits)
-           for name, limits in OUTPUT_LIMITS.items()},
-    )
-    return warp, adaptance, appearance, output
+    return warp, adaptance, appearance
 
 
 def _raw_grade_settings(owner, working_space):
-    warp, adaptance, appearance, output = _stage2_settings(_grade_controls(owner))
+    warp, adaptance, appearance = _nonlinear_settings(_grade_controls(owner))
     return Settings(linear=_linear_settings(_linear_controls(owner)),
                     tone=_tone_settings(_tone_controls(owner)), warp=warp,
-                    adaptance=adaptance, appearance=appearance, output=output,
+                    adaptance=adaptance, appearance=appearance,
                     space=working_space)
 
 
@@ -923,23 +986,21 @@ def _snapshot_values(settings):
         settings = Settings(linear=settings)
     linear = settings.linear
     tone = settings.tone
-    warp, adaptance, appearance, output = settings.warp, settings.adaptance, settings.appearance, settings.output
+    warp, adaptance, appearance = settings.warp, settings.adaptance, settings.appearance
     return tuple(float(value).hex() for value in (
         linear.exposure, *linear.source_xy,
         -linear.balance[0], -linear.balance[1],
         *linear.spread, *linear.heading,
         *tone.input_nits, tone.fit, tone.reference_nits, tone.peak_nits,
         tone.black_compression_nits,
-        *(value for row in warp.exposure_stops for value in (row,)),
+        *warp.exposure_stops,
         *(value for row in warp.radial_spread for value in (row,)),
         *(value for row in warp.radial_hue_offset for value in (row,)),
         *(value for row in warp.perpendicular_spread for value in (row,)),
         *(value for row in warp.perpendicular_hue_offset for value in (row,)),
-        warp.half_influence_saturation,
-        *(value for pair in adaptance.targets for value in pair), adaptance.half_influence_saturation,
+        warp.neutral_protection,
+        *(value for pair in adaptance.targets for value in pair),
         *(getattr(appearance, name) for name in APPEARANCE_LIMITS),
-        output.density, output.density_pivot, output.saturation_knee,
-        output.saturation_ceiling, float(output.saturation_compression),
     ))
 
 
@@ -1156,7 +1217,7 @@ def _pending_message(node):
         # A native reader can delay reconciliation past the frame's first draw.
         if (_frame_reconcile_scenes and _is_per_node_grade_node(node)
                 and not node.get(_NODE_ERROR)
-                and not getattr(node, "pg_use_bake", False)):
+                and not _showing_bake(node)):
             record = _node_stores.get(node.as_pointer())
             if (record is not None and record["state"].applied_signature is not None
                     and record["state"].applied_signature != _settings_signature_for(node)):
@@ -1243,7 +1304,7 @@ def _record_compositor_bindings(records):
         if node.id_data.bl_idname != COMPOSITOR_TREE:
             continue
         pointer = node.as_pointer()
-        if getattr(node, "pg_use_bake", False):
+        if _showing_bake(node):
             baked_nodes.append(pointer)
         else:
             live_records.append(record)
@@ -1306,7 +1367,7 @@ def _live_compositor_records():
         try:
             if (record["state"].applied_signature is None
                     or node.id_data.bl_idname != COMPOSITOR_TREE
-                    or getattr(node, "pg_use_bake", False)):
+                    or _showing_bake(node)):
                 continue
             tree = _bake_wrapper(node)
             selector = bake_graph.marked(tree, bake_graph.SELECTOR)
@@ -1361,7 +1422,7 @@ def _collect_compositor_receipts():
 
 
 def _apply_output_presentation(node, mode, error, expected_scenes=None):
-    using_bake = bool(getattr(node, "pg_use_bake", False))
+    using_bake = _showing_bake(node)
     awaiting_compositor = (mode == "current" and not using_bake
                            and _compositor_output_pending(node, expected_scenes))
     values = {}
@@ -1439,6 +1500,7 @@ def _kernel_snapshot(node):
         "values": tuple(
             (socket.name, _socket_default_value(socket))
             for socket in node.inputs if hasattr(socket, "default_value")
+            and socket.name != "Affected Only" and socket.name not in OUTPUT_INPUTS.values()
         ),
         "links": links,
         "multi_input_groups": multi_input_groups,
@@ -1532,7 +1594,7 @@ def _replace_node_kernel(node, kernel, *, emergency=False):
             if bake_graph.structure_valid(previous):
                 try:
                     bake_graph.replace_live(node, kernel)
-                    bake_graph.synchronize(node, use_bake=bool(getattr(node, "pg_use_bake", False)))
+                    bake_graph.synchronize(node, use_bake=_showing_bake(node))
                 except Exception:
                     bake_graph.replace_live(node, previous_live)
                     raise
@@ -1548,7 +1610,10 @@ def _replace_node_kernel(node, kernel, *, emergency=False):
     try:
         _restore_kernel_snapshot(node, candidate, snapshot)
         if bake_graph.eligible(node) and candidate.get(bake_graph.WRAPPER):
-            bake_graph.synchronize(node, use_bake=bool(getattr(node, "pg_use_bake", False)))
+            bake_graph.synchronize(node, use_bake=_showing_bake(node))
+            # Lazy wrapper installation can recreate sockets outside a Grade
+            # request or publication. Reapply this reader's inspection policy.
+            _reconcile_inspection(node)
     except Exception as replacement_error:
         try:
             _restore_kernel_snapshot(node, previous, snapshot)
@@ -1587,6 +1652,88 @@ def _apply_output_kernel(node, mode):
     _replace_node_kernel(node, kernel, emergency=not keep_bake)
 
 
+def _output_bound(node):
+    """Compare the native reader with the node's authoritative float32 RNA."""
+    try:
+        return all((socket := node.inputs.get(name)) is not None
+                   and socket.hide and not socket.is_linked
+                   and socket.default_value == float(getattr(node, field))
+                   for field, name in OUTPUT_INPUTS.items())
+    except (AttributeError, ReferenceError, RuntimeError):
+        return False
+
+
+def _apply_output_binding(node, effects):
+    if effects.dispose or effects.output_mode is None:
+        return
+    # Pending/error groups never consume Output. Hide their interface even
+    # when bad inputs on a previous kernel caused the failure.
+    live = effects.output_mode in {"current", "preview"}
+    changed = False
+    for field, name in OUTPUT_INPUTS.items():
+        socket = node.inputs.get(name)
+        if socket is None or socket.is_linked:
+            if live:
+                raise RuntimeError(f"Missing or linked private Grade input: {name}")
+            continue
+        if not socket.hide:
+            socket.hide = True
+        if live and socket.default_value != float(getattr(node, field)):
+            socket.default_value = float(getattr(node, field))
+            changed = True
+    if live and not _output_bound(node):
+        raise RuntimeError("Could not synchronize Grade Output")
+    if changed and node.id_data.bl_idname == COMPOSITOR_TREE:
+        record = _node_stores.get(node.as_pointer())
+        if record is not None:
+            _record_compositor_bindings((record,))
+            _tag_compositor_outputs((record,))
+
+
+def _apply_inspection_effect(node, effects):
+    """The outer input belongs to this node, even for shared Grade readers."""
+    enabled = effects.affected_only
+    if enabled is None:
+        return
+    record = _node_stores.get(node.as_pointer())
+    if effects.dispose and record is None:
+        return
+    if record is not None and not enabled:
+        record.pop("inspection_editor", None)
+    socket = node.inputs.get("Affected Only")
+    if socket is None:
+        if enabled:
+            raise RuntimeError("Grade kernel has no inspection input")
+        return
+    if socket.is_linked:
+        raise RuntimeError("The private Grade inspection input cannot be linked")
+    if not socket.hide:
+        socket.hide = True
+    changed = socket.default_value != float(enabled)
+    if changed:
+        socket.default_value = float(enabled)
+    if effects.dispose:
+        return
+    if _bake_wrapper(node) is not None and getattr(node, "pg_use_bake", False):
+        changed |= bake_graph.synchronize(node, use_bake=not enabled)
+    if changed:
+        # The selector changes this reader's trace before the next scope poll.
+        vectorscope_ui.appearance_changed(node)
+    if (changed and record is not None and record["state"].applied_signature is not None
+            and node.id_data.bl_idname == COMPOSITOR_TREE):
+        _record_compositor_bindings((record,))
+        _tag_compositor_outputs((record,))
+
+
+def _reconcile_inspection(node, *, copied=False):
+    record = None if copied else _node_stores.get(node.as_pointer())
+    state = node_policy.new() if record is None else record["state"]
+    _, effects = node_policy.step(
+        state, node_policy.Event("inspection", affected_only=state.affected_only))
+    _apply_output_binding(node, effects)
+    _apply_inspection_effect(node, effects)
+
+
 def _apply_output_effect(node, effects, *, retire=True):
     if effects.output_mode is None:
         return
@@ -1594,8 +1741,10 @@ def _apply_output_effect(node, effects, *, retire=True):
     previous = getattr(node, "node_tree", None)
     previous_live = bake_graph.live_tree(previous)
     for operation, args in (
-        (_apply_output_presentation, (node, effects.output_mode, effects.error)),
         (_apply_output_kernel, (node, effects.output_mode)),
+        (_apply_output_binding, (node, effects)),
+        (_apply_inspection_effect, (node, effects)),
+        (_apply_output_presentation, (node, effects.output_mode, effects.error)),
     ):
         try:
             operation(*args)
@@ -1717,11 +1866,14 @@ def _ensure_timer():
 def _consume_effects(node, effects, preparation=None, record=None, defer_build=False,
                      *, recovery=None):
     if effects.dispose:
-        try:
-            _apply_node_disposal(node)
-        except Exception as error:
-            return (error,)
-        return ()
+        failures = []
+        for operation, args in ((_apply_inspection_effect, (node, effects)),
+                                (_apply_node_disposal, (node,))):
+            try:
+                operation(*args)
+            except Exception as error:
+                failures.append(error)
+        return tuple(failures)
     failures = []
     try:
         _apply_output_effect(node, effects)
@@ -1833,8 +1985,7 @@ def _request_node(node, working_space, snapshots=None, *, frame_scene=None, reco
     if _is_stack_node(node):
         snapshot = tuple(snapshot)
         backend = node.pg_stack_backend
-        signature = _stack_signature(snapshot, working_space, backend)
-        preparation_signature = signature
+        signature = preparation_signature = _stack_signature(snapshot, working_space, backend)
         lane = "lut"
     else:
         backend = None
@@ -1855,7 +2006,7 @@ def _request_node(node, working_space, snapshots=None, *, frame_scene=None, reco
     state = record["state"]
     failures = []
     needs_compositor_adoption = (
-        node.id_data.bl_idname == COMPOSITOR_TREE and not getattr(node, "pg_use_bake", False)
+        node.id_data.bl_idname == COMPOSITOR_TREE and not _showing_bake(node)
         and state.applied_signature is not None
         and not _compositor_receipts.known(node.as_pointer())
     )
@@ -1916,7 +2067,6 @@ def _publication_signature(record, prepared):
         warp=prepared.warp,
         adaptance=prepared.adaptance,
         appearance=prepared.appearance,
-        output=prepared.output,
         space=prepared.space,
     )
     return _signature(
@@ -2260,7 +2410,7 @@ def _packed_parameter_kernel_banks(kernel):
 def _parameter_kernel_receipt_current(kernel):
     """Check cached publication receipts without traversing a graph or image buffer."""
     try:
-        if kernel.get("_perceptual_grade_stage2_complete") is not True:
+        if kernel.get("_perceptual_grade_complete") is not True:
             return False
         validated = _packed_parameter_kernel_banks(kernel)
         if validated is None:
@@ -2276,7 +2426,7 @@ def _parameter_kernel_receipt_current(kernel):
 def _parameter_kernel_structure_valid(kernel):
     try:
         if (kernel is None or kernel.get(_KERNEL_KIND) != _KERNEL_SCHEMA
-                or not kernel.get("_perceptual_grade_stage2_complete")):
+                or not kernel.get("_perceptual_grade_complete")):
             return False
         validated = _packed_parameter_kernel_banks(kernel)
         if validated is None:
@@ -2375,7 +2525,7 @@ def _build_and_install(signature, authorized_records, prepared, quality="full",
             if previous_bindings:
                 if delivery_failures:
                     _compositor_receipts.restore(previous_bindings)
-                elif not getattr(node, "pg_use_bake", False):
+                elif not _showing_bake(node):
                     compositor_records.append(record)
                     compositor_before.update(previous_bindings)
         if compositor_records:
@@ -2550,6 +2700,7 @@ def _node_kernel_current(node):
         state = record["state"]
         current_signature = _settings_signature_for(node)
         return (node_policy.output_allowed(state)
+                and _output_bound(node)
                 and state.desired_signature == current_signature
                 and _kernel_is_current(
                     _kernel_for_node(node), node.id_data.bl_idname,
@@ -2689,6 +2840,7 @@ def _stack_preview_current(source):
         try:
             if (state.error is not None
                     or quality not in ("preview", "full")
+                    or not _output_bound(node)
                     or state.desired_signature != _settings_signature_for(node)
                     or state.applied_signature != state.desired_signature
                     or not _kernel_is_current(
@@ -3207,8 +3359,25 @@ def _stack_changed(entry, _context):
         _refresh_stack_policy(node)
 
 
+def _output_changed(node, _context):
+    if node.as_pointer() in _syncing or _lifecycle.reset_pending:
+        return
+    _cancel_stale_color_gestures(node)
+    vectorscope_ui.appearance_changed(node)
+    if _is_stack_node(node) or _is_shared_grade_node(node):
+        _bake.invalidate(node)
+    record = _node_stores.get(node.as_pointer())
+    if record is None or record["state"].desired_signature is None:
+        _replace_kernel(node)
+        return
+    failures = _dispatch(node, node_policy.Event("presentation"))
+    if failures:
+        print("Perceptual Grade Output update failed:", failures[-1])
+
+
 def _stack_backend_changed(node, _context):
-    if _is_stack_node(node) and not _lifecycle.reset_pending:
+    if (_is_stack_node(node) and node.as_pointer() not in _syncing
+            and not _lifecycle.reset_pending):
         _refresh_stack_policy(node)
 
 
@@ -3232,6 +3401,8 @@ def _dispatch_stack_replacement(node):
                or record.get("stack_backend", "GPU") != backend)
     record["stack_entries"] = entries
     record["stack_backend"] = backend
+    if changed and not _frame_change_active:
+        vectorscope_ui.appearance_changed(node)
     return _dispatch(node, node_policy.Event("stack_replace", stack_changed=changed))
 
 
@@ -3411,22 +3582,30 @@ def _settings_signature_for(node):
 
 def _gesture_signature_for(node):
     """Use the authoritative Grade snapshot as the gesture signature."""
-    return _settings_signature_for(node)
+    signature = _settings_signature_for(node)
+    if signature is None:
+        return None
+    return _signature("gesture", (signature, tuple(getattr(node, name) for name in _OUTPUT_FIELDS)),
+                      _working_space())
 
 
-def _press_gesture(window_key, node, position, scene, *, observer=None, fields=None):
+def _press_gesture(window_key, node, position, scene, *, observer=None, fields=None,
+                   related_nodes=None):
     previous = _gesture_token(window_key)
     if previous in _color_gestures:
         if observer is not None:
             return None
         _cancel_color_gesture(window_key, previous)
     auto_key = bool(scene is not None and _is_per_node_grade_node(node)
+                    and not (fields and fields[0] in OUTPUT_LIMITS)
                     and scene.tool_settings.use_keyframe_insert_auto)
     frame = (float(scene.frame_current + scene.frame_subframe)
              if auto_key else None)
+    related_nodes = (_gesture_related_nodes(node) if related_nodes is None
+                     else related_nodes)
     targets = tuple(gesture_policy.Target(_gesture_identity(target),
                                          _gesture_signature_for(target))
-                    for target in _live_gesture_targets(_gesture_related_nodes(node)))
+                    for target in _live_gesture_targets(related_nodes))
     _dispatch_gesture(gesture_policy.Event(
         "press", window_id=window_key, token=observer,
         x=int(position[0]), y=int(position[1]),
@@ -3490,6 +3669,8 @@ class _ColorGesture:
             return "linear"
         if field in _ANIMATABLE_TONE_FIELDS:
             return "tone"
+        if field in OUTPUT_LIMITS:
+            return "output"
         return "color"
 
 
@@ -3540,6 +3721,12 @@ def _begin_color_gesture(window_key, node, fields):
 def _begin_gizmo_gesture(window_key, node, fields):
     """Bind one supported Gizmo control to the current Grade owner."""
     fields = tuple(fields)
+    if len(fields) == 1 and fields[0] in OUTPUT_LIMITS:
+        if not _is_output_node(node):
+            return None
+        if not node.limit_to_gamut:
+            return None
+        return _begin_pair_gesture(window_key, node, node, node, fields, related_nodes=(node,))
     if fields in {("source_x", "source_y"), ("exposure",),
                   ("cr_balance",), ("yb_balance",), ("cr_spread", "yb_spread"),
                   ("cr_spread", "cr_heading"), ("yb_spread", "yb_heading")}:
@@ -3559,17 +3746,19 @@ def _begin_gizmo_gesture(window_key, node, fields):
     return _begin_pair_gesture(window_key, node, owner, get_controls(owner), fields)
 
 
-def _begin_pair_gesture(window_key, node, owner, settings, fields):
+def _begin_pair_gesture(window_key, node, owner, settings, fields, *,
+                        related_nodes=None):
     if (owner is None or _gesture_token(window_key) in _color_gestures
             or any(gesture.owner == owner for gesture in _color_gestures.values())):
         return None
     fields = tuple(fields)
-    entry = _color_gesture_entry(node)
+    output_gesture = fields[0] in OUTPUT_LIMITS
+    entry = None if output_gesture else _color_gesture_entry(node)
     baseline_fields = tuple(_WARP_SHAPE_FIELDS) if fields[0] in _WARP_SHAPE_FIELDS else fields
     origin = _WarpOrigin.capture(settings) if fields[0] in _WARP_SHAPE_FIELDS else None
     baseline = origin.authored if origin is not None else _property_values(settings, baseline_fields)
     token = _press_gesture(window_key, node, (0, 0), bpy.context.scene,
-                           fields=baseline_fields)
+                           fields=baseline_fields, related_nodes=related_nodes)
     if token is not None:
         _color_gestures[token] = _ColorGesture(
             _gesture_identity(node), owner, entry, baseline, fields, origin,
@@ -3584,6 +3773,8 @@ def _color_gesture_matches(gesture, node):
             return False
         if gesture.stage in {"linear", "tone"}:
             return _linear_owner_for_node(node) == gesture.owner
+        if gesture.stage == "output":
+            return node == gesture.owner and node.limit_to_gamut
         owner, _settings = _grade_settings_for_node(node)
         return owner == gesture.owner and _color_gesture_entry(node) == gesture.entry_identity
     except (AttributeError, ReferenceError, RuntimeError):
@@ -3647,7 +3838,7 @@ def _edit_gizmo_gesture(window_key, token, node, values, *, warp_point=None,
             raise ValueError("Chart targets require a Warp handle")
     elif len(values) != len(fields) or not all(map(math.isfinite, values)):
         raise ValueError("Gesture values must match its settings fields and be finite")
-    if gesture.stage != "color":
+    if gesture.stage in {"linear", "tone"}:
         controls = (_linear_controls if gesture.stage == "linear" else _tone_controls)(
             gesture.owner,
         )
@@ -3663,6 +3854,9 @@ def _edit_gizmo_gesture(window_key, token, node, values, *, warp_point=None,
                            for prop, value in zip(limits, values))
         values = ((round(values[0]),) if fields == ("fit",)
                   else tuple(float(np.float32(value)) for value in values))
+    elif gesture.stage == "output":
+        low, high = OUTPUT_LIMITS[fields[0]]
+        values = (float(np.float32(min(high, max(low, values[0])))),)
     _dispatch_gesture(gesture_policy.Event(
         "edit_color_pair", window_id=window_key, gesture_token=token, color_values=values,
         warp_point=warp_point, perpendicular_side=perpendicular_side, rebase=rebase,
@@ -3684,12 +3878,15 @@ def _end_color_gesture(window_key, token, node):
 def _write_color_gesture(gesture, values, *, token=None, warp_point=None,
                          perpendicular_side=None, rebase=False):
     try:
-        controls, changed = {
-            "linear": (_linear_controls, _linear_changed),
-            "tone": (_tone_controls, _tone_changed),
-            "color": (_grade_controls, _grade_settings_changed),
-        }[gesture.stage]
-        settings = controls(gesture.owner)
+        if gesture.stage == "output":
+            settings, changed = gesture.owner, _output_changed
+        else:
+            controls, changed = {
+                "linear": (_linear_controls, _linear_changed),
+                "tone": (_tone_controls, _tone_changed),
+                "color": (_grade_controls, _grade_settings_changed),
+            }[gesture.stage]
+            settings = controls(gesture.owner)
     except ReferenceError:
         # A deleted owner has no surviving settings to restore.
         return
@@ -4398,6 +4595,10 @@ def _undo_redo_pre(*_args):
 
 
 def _begin_lifecycle_change(*, preserve_gizmo=False):
+    try:
+        _end_all_inspections()
+    except Exception as error:
+        print("Perceptual Grade inspection cleanup failed:", error)
     if _scheduler is not None:
         _scheduler.set_phase("changing")
         _scheduler.withdraw(_STARTUP_TASK)
@@ -4576,6 +4777,7 @@ def _service_render_preflight(*, defer=True, exact=None):
 def _prepare_render_frame(gate, ticket):
     if _lifecycle.changing:
         raise PublicationDeferred("Blender is replacing Grade scene data")
+    _end_all_inspections()
     request = ticket.state
     scene = next((candidate for candidate in bpy.data.scenes
                   if candidate.as_pointer() == request.scene_identity), None)
@@ -4745,6 +4947,7 @@ def _compositor_cancel(scene, *_args):
 
 @persistent
 def _save_pre(_filepath):
+    _end_all_inspections()
     # Persist queued source invalidations before Blender serializes the file. This is
     # deliberately metadata-only and includes nodes with Use Bake disabled.
     if _grade_resources is not None:
@@ -4803,7 +5006,7 @@ def _drain_preparations_in_scope(nodes=None, *, defer_failure_mutations=False, r
     for record in records:
         state = record["state"]
         node = record["node"]
-        if (not node_policy.output_allowed(state)
+        if (not node_policy.output_allowed(state) or not _output_bound(node)
                 or not _kernel_is_current(
                     _kernel_for_node(node), node.id_data.bl_idname, state.desired_signature,
                     state.applied_quality or "full", stack=record["stack"],
@@ -5028,6 +5231,8 @@ def _source_white_changed(axis):
 def _selection_changed(node, _context):
     if node.as_pointer() in _syncing:
         return
+    if _inspecting(node):
+        _set_inspection(node)
     _cancel_stale_color_gestures(node)
     _index_output_node(node)
     vectorscope_ui.linear_changed(node)
@@ -5160,15 +5365,30 @@ def _tone_setting_properties(*, animatable):
     return fields
 
 
+def _slope_authoring_transform(name):
+    """Stop only the edited slider, before Blender stores its binary32 value."""
+    def transform(settings, value, prior, is_set):
+        if settings.as_pointer() in _syncing or _frame_change_active:
+            return value
+        if name == "compression_slope":
+            knee = _rna_bounded_float(settings.saturation_knee, APPEARANCE_LIMITS["saturation_knee"])
+            bound = chroma_slope.slope_limit(knee)
+        else:
+            bound = .9 / math.hypot(.9, chroma_slope.SATURATION_AXIS_SCALE * settings.compression_slope)
+        # Round the admissible bound inward so reading the authored pair is always valid.
+        limit = np.float32(bound)
+        if float(limit) > bound:
+            limit = np.nextafter(limit, np.float32(0.))
+        return math.copysign(min(abs(value), float(limit)), value)
+
+    return transform
+
+
 def _grade_setting_properties(*, animatable):
     fields = {}
-    fields["warp_half_influence_saturation"] = _float_setting(
-        "property.warp_half_influence_saturation", Warp6Settings.half_influence_saturation,
+    fields["warp_neutral_protection"] = _float_setting(
+        "property.warp_neutral_protection", Warp6Settings.neutral_protection,
         0.05, 1.0, 2, _grade_settings_changed, animatable=animatable, step=1,
-    )
-    fields["adaptance_half_influence_saturation"] = _float_setting(
-        "property.adaptance_half_influence_saturation", 0.25, 0.05, 1.0, 2,
-        _grade_settings_changed, animatable=animatable,
     )
     for tone in range(4):
         for axis in ("a", "b"):
@@ -5187,7 +5407,7 @@ def _grade_setting_properties(*, animatable):
                 name=localization.native("property.warp_" + field),
                 translation_context=localization.CONTEXT,
                 description=localization.native("tooltip.warp_" + field),
-                default=0.0,
+                default=_GRADE_DEFAULTS[name],
                 min=minimum,
                 max=maximum,
                 precision=3,
@@ -5196,21 +5416,32 @@ def _grade_setting_properties(*, animatable):
             )
     defaults = AppearanceSettings()
     for name, (minimum, maximum) in APPEARANCE_LIMITS.items():
+        options = {}
+        if name in chroma_slope.LIMITS:
+            options["step"] = 1
+            if name != "chroma_compression_strength":
+                options["set_transform"] = _slope_authoring_transform(name)
         fields[name] = _float_setting(
             "property." + name, getattr(defaults, name), minimum, maximum, 3,
-            _grade_settings_changed, animatable=animatable,
+            _grade_settings_changed, animatable=animatable, **options,
         )
-    output_defaults = OutputSettings()
+    return fields
+
+
+def _output_properties():
+    limit = BoolProperty(
+        name=localization.native("property.limit_to_gamut"),
+        translation_context=localization.CONTEXT,
+        description=localization.native("tooltip.limit_to_gamut"),
+        default=True, update=_output_changed, options=set(),
+    )
+
+    fields = {"limit_to_gamut": limit}
     for name, (minimum, maximum) in OUTPUT_LIMITS.items():
         fields[name] = _float_setting(
-            "property." + name, getattr(output_defaults, name), minimum, maximum, 3,
-            _grade_settings_changed, animatable=animatable,
+            "property." + name, OUTPUT_DEFAULTS[name], minimum, maximum, 3,
+            _output_changed, animatable=False,
         )
-    fields["saturation_compression"] = BoolProperty(
-        name=localization.native("property.saturation_compression"),
-        description=localization.native("tooltip.saturation_compression"),
-        default=False, update=_grade_settings_changed, options=set(),
-    )
     return fields
 
 
@@ -5369,7 +5600,7 @@ def _draw_warp_settings(node, layout):
     settings, column = _grade_settings_panel(node, layout)
     if column is None:
         return
-    column.prop(settings, "warp_half_influence_saturation", slider=True)
+    column.prop(settings, "warp_neutral_protection", slider=True)
     for field in FIELD_RANGES:
         box = column.box()
         box.label(text=localization.tr("property.warp_" + field))
@@ -5382,7 +5613,6 @@ def _draw_adaptance_settings(node, layout):
     settings, column = _grade_settings_panel(node, layout)
     if column is None:
         return
-    column.prop(settings, "adaptance_half_influence_saturation", slider=True)
     for tone, tone_name in enumerate(_ADAPTANCE_TONES):
         box = column.box()
         box.label(text=localization.tr("tone." + tone_name))
@@ -5399,13 +5629,16 @@ def _draw_appearance_settings(node, layout):
         column.prop(settings, name, slider=True)
 
 
-def _draw_output_settings(node, layout):
-    settings, column = _grade_settings_panel(node, layout)
-    if column is None:
-        return
-    for name in _OUTPUT_FIELDS:
-        column.prop(settings, name, slider=True)
-    column.operator(PG_OT_reset_grade_controls.bl_idname, icon="LOOP_BACK")
+def _draw_output_settings(node, layout, context):
+    settings, column = node, layout.column()
+    column.label(text=_working_space(), translate=False)
+    column.prop(settings, "limit_to_gamut")
+    controls = column.column(align=True)
+    controls.enabled = settings.limit_to_gamut
+    for name in OUTPUT_LIMITS:
+        controls.prop(settings, name, slider=True)
+    vectorscope_ui.draw_toggle(column, context, node)
+    column.operator(PG_OT_reset_output.bl_idname, icon="LOOP_BACK")
 
 
 def _grade_publication_gate():
@@ -5436,6 +5669,8 @@ def _bake_image_changed(node, context):
 
 
 def _bake_use_changed(node, context):
+    if node.as_pointer() not in _bake.mode_updates and _inspecting(node):
+        _set_inspection(node)
     _bake.use_changed(node, context)
     vectorscope_ui.appearance_changed(node)
 
@@ -5449,6 +5684,7 @@ class PGShaderGradeStack(bpy.types.ShaderNodeCustomGroup):
     bl_label = localization.native("node.stack.title")
     bl_translation_context = localization.CONTEXT
     bl_width_default = 320
+    __annotations__ = _output_properties()
     pg_stack_entries: CollectionProperty(type=PGStackEntry)
     pg_active_index: IntProperty(default=0, min=0, update=_stack_focus_changed)
     pg_stack_backend: EnumProperty(
@@ -5490,6 +5726,7 @@ class PGShaderGradeStack(bpy.types.ShaderNodeCustomGroup):
         source = _source
         if _bake_wrapper(source) is not None and self.node_tree == source.node_tree:
             self.node_tree = source.node_tree.copy()
+        _reconcile_inspection(self, copied=True)
         _index_output_node(self)
 
     def draw_buttons(self, context, layout):
@@ -5509,6 +5746,7 @@ class PGCompositorGradeStack(bpy.types.CompositorNodeCustomGroup):
     bl_label = localization.native("node.stack.title")
     bl_translation_context = localization.CONTEXT
     bl_width_default = 320
+    __annotations__ = _output_properties()
     pg_stack_entries: CollectionProperty(type=PGStackEntry)
     pg_active_index: IntProperty(default=0, min=0, update=_stack_focus_changed)
     pg_stack_backend: EnumProperty(
@@ -5550,6 +5788,7 @@ class PGCompositorGradeStack(bpy.types.CompositorNodeCustomGroup):
         source = _source
         if _bake_wrapper(source) is not None and self.node_tree == source.node_tree:
             self.node_tree = source.node_tree.copy()
+        _reconcile_inspection(self, copied=True)
         _index_output_node(self)
 
     def draw_buttons(self, context, layout):
@@ -5566,6 +5805,7 @@ class PGCompositorGradeStack(bpy.types.CompositorNodeCustomGroup):
 
 class PGShaderGrade(bpy.types.ShaderNodeCustomGroup):
     bl_idname = "PGShaderGrade"
+    __annotations__ = _output_properties()
     bl_label = localization.native("node.grade.title")
     bl_translation_context = localization.CONTEXT
     pg_linear: PointerProperty(type=PGLinearSettings)
@@ -5604,6 +5844,7 @@ class PGShaderGrade(bpy.types.ShaderNodeCustomGroup):
         source = _source
         if _bake_wrapper(source) is not None and self.node_tree == source.node_tree:
             self.node_tree = source.node_tree.copy()
+        _reconcile_inspection(self, copied=True)
         _index_output_node(self)
 
     def draw_buttons(self, context, layout):
@@ -5622,6 +5863,7 @@ class PGShaderGrade(bpy.types.ShaderNodeCustomGroup):
 
 class PGCompositorGrade(bpy.types.CompositorNodeCustomGroup):
     bl_idname = "PGCompositorGrade"
+    __annotations__ = _output_properties()
     bl_label = localization.native("node.grade.title")
     bl_translation_context = localization.CONTEXT
     pg_linear: PointerProperty(type=PGLinearSettings)
@@ -5660,6 +5902,7 @@ class PGCompositorGrade(bpy.types.CompositorNodeCustomGroup):
         source = _source
         if _bake_wrapper(source) is not None and self.node_tree == source.node_tree:
             self.node_tree = source.node_tree.copy()
+        _reconcile_inspection(self, copied=True)
         _index_output_node(self)
 
     def draw_buttons(self, context, layout):
@@ -5685,6 +5928,7 @@ class PGShaderGradePerNode(bpy.types.ShaderNodeCustomGroup):
         _linear_setting_properties(animatable=True)
         | _tone_setting_properties(animatable=True)
         | _grade_setting_properties(animatable=True)
+        | _output_properties()
     )
 
     def init(self, _context):
@@ -5694,6 +5938,7 @@ class PGShaderGradePerNode(bpy.types.ShaderNodeCustomGroup):
         ensure_node_uuid(self, fresh=True)
         if _NODE_ANIMATION_ERROR in self:
             del self[_NODE_ANIMATION_ERROR]
+        _reconcile_inspection(self, copied=True)
         _index_output_node(self)
 
     def draw_buttons(self, _context, layout):
@@ -5715,6 +5960,7 @@ class PGCompositorGradePerNode(bpy.types.CompositorNodeCustomGroup):
         _linear_setting_properties(animatable=True)
         | _tone_setting_properties(animatable=True)
         | _grade_setting_properties(animatable=True)
+        | _output_properties()
     )
 
     def init(self, _context):
@@ -5724,6 +5970,7 @@ class PGCompositorGradePerNode(bpy.types.CompositorNodeCustomGroup):
         ensure_node_uuid(self, fresh=True)
         if _NODE_ANIMATION_ERROR in self:
             del self[_NODE_ANIMATION_ERROR]
+        _reconcile_inspection(self, copied=True)
         _index_output_node(self)
 
     def draw_buttons(self, _context, layout):
@@ -5800,6 +6047,7 @@ class PG_OT_bake(bpy.types.Operator):
             if bool(getattr(self, "cancel", False)):
                 _bake.cancel(node)
             else:
+                _end_all_inspections()
                 _bake.request(node, context)
         except Exception as error:
             self.report({"ERROR"}, str(error))
@@ -6017,33 +6265,23 @@ def _show_gizmo_peak_menu(context, node):
     context.window_manager.popup_menu(draw, title=localization.tr("property.peak"))
 
 
-class PG_OT_reset_grade_controls(bpy.types.Operator):
-    bl_idname = "perceptual_grade.reset_grade"
-    bl_label = localization.native("operator.reset_grade")
-    bl_description = localization.native("action.reset_grade_description")
+class PG_OT_reset_output(bpy.types.Operator):
+    bl_idname = "perceptual_grade.reset_output"
+    bl_label = localization.native("operator.reset_output")
+    bl_description = localization.native("action.reset_output_description")
     bl_translation_context = localization.CONTEXT
     bl_options = {"REGISTER", "UNDO"}
 
     @classmethod
     def poll(cls, context):
-        node = _output_node_from_context(context)
-        if _is_per_node_grade_node(node):
-            return True
-        return (_stack_active_grade(node) if _is_stack_node(node)
-                else getattr(node, "pg_grade", None)) is not None
+        return _is_output_node(_output_node_from_context(context))
 
     def execute(self, context):
         node = _output_node_from_context(context)
         if not _is_output_node(node):
             return {"CANCELLED"}
-        owner, settings = _grade_settings_for_node(node)
-        if settings is None or owner is None:
-            return {"CANCELLED"}
-        _reset_grade_controls(settings)
-        if _is_per_node_grade_node(node):
-            _per_node_grade_changed(node)
-        else:
-            _grade_changed(owner)
+        _reset_grade_controls(node, _OUTPUT_FIELDS)
+        _output_changed(node, context)
         return {"FINISHED"}
 
 
@@ -6284,7 +6522,7 @@ def _animation_outputs_current(nodes, signatures, *, validate_graph=True):
                 or state.applied_quality != "full"
                 or not node_policy.output_allowed(state)):
             return False, None
-        if not _kernel_is_current(
+        if not _output_bound(node) or not _kernel_is_current(
                 _kernel_for_node(node), node.id_data.bl_idname, signature, "full",
                 stack=_is_stack_node(node), validate_graph=validate_graph):
             return False, "Installed Grade kernel does not match the evaluated frame"
@@ -6452,7 +6690,7 @@ class PG_PT_output(bpy.types.Panel):
     def draw(self, context):
         node = _output_node_from_context(context)
         if _is_output_node(node):
-            _draw_output_settings(node, self.layout)
+            _draw_output_settings(node, self.layout, context)
 
 
 def convert_grade_node(node, target_kind):
@@ -6520,6 +6758,10 @@ def convert_grade_node(node, target_kind):
     source_disposal_finalized = False
     try:
         replacement = tree.nodes.new(target_types[tree.bl_idname])
+        with _suspend(replacement):
+            for field in _OUTPUT_FIELDS:
+                if node.is_property_set(field):
+                    setattr(replacement, field, getattr(node, field))
         replacement_temporary_name = replacement.name
         replacement.parent = parent
         replacement.location = location
@@ -6821,7 +7063,7 @@ def register_scope(create_job, *, scheduler=None):
         raise RuntimeError("Grade services must be registered before Vectorscope")
     snapshot = partial(freeze_snapshot, bpy)
     vectorscope_ui.register(lambda: ScopeRuntime(
-        snapshot, _working_space, grade_settings=_scope_grade_settings,
+        snapshot, _working_space, grade_settings=_scope_grade_settings, output_settings=_output_settings,
         create_job=create_job, gate=_grade_publication_gate,
         upstream_ready=_scope_upstream_ready,
         scheduler=scheduler, consistency_keys=_consistency_keys,
@@ -6832,6 +7074,8 @@ def register_scope(create_job, *, scheduler=None):
         appearance_settings=_scope_appearance_settings,
         warp_settings=_scope_warp_settings, warp_origin=_scope_warp_origin,
         adaptance_settings=_scope_adaptance_settings,
+        output_settings=_scope_output_settings, toggle_output=_toggle_output,
+        end_inspection=_end_inspection,
         peak_menu=_show_gizmo_peak_menu, timer_router=_host_callbacks,
         scheduler=scheduler)
 
@@ -6842,6 +7086,7 @@ def registration_cleanup_needed():
 
 def close_admission():
     global _shutdown_admission
+    _end_all_inspections()
     _shutdown_admission = None
     if _grade_resources is not None:
         gate = _grade_resources.gate
@@ -6926,7 +7171,7 @@ def _register():
         PG_OT_reset_directions,
         PG_OT_reset_tone,
         PG_OT_gizmo_set_peak,
-        PG_OT_reset_grade_controls,
+        PG_OT_reset_output,
         PG_OT_add_grade,
         PG_OT_convert_grade,
         PG_OT_add_stack,

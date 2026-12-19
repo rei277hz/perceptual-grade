@@ -9,8 +9,8 @@ from ..color_core import linear as color_linear
 
 
 # Version the Stack math in generated LUTs, installed kernels, and image Bakes.
-STACK_COMPOSITION_SCHEMA = 10
-STACK_INVERSE_SCHEMA = 7
+STACK_COMPOSITION_SCHEMA = 17
+STACK_INVERSE_SCHEMA = 13
 SIZE = 65
 PREVIEW_SIZE = 33
 CELLS = SIZE - 1
@@ -76,7 +76,7 @@ def atlas_height(size=SIZE):
 
 
 def stack_config_pixels(size):
-    """Pack resolution-dependent Stack lookup values into one RGBA32F texel."""
+    """Pack the resolution-dependent lookup strides."""
     if type(size) is not int or size not in (PREVIEW_SIZE, SIZE):
         raise ValueError("Stack lookup configuration requires a supported cube size")
     pixels = np.empty((1, 1, 4), dtype=np.float32)
@@ -190,7 +190,7 @@ def _stack_matrix(matrices, space):
     for matrix in matrices:
         value = np.asarray(matrix, dtype=np.float64)
         if value.shape != (3, 3) or not np.isfinite(value).all():
-            raise ValueError("Each Stage 1 matrix must be finite 3x3")
+            raise ValueError("Each Linear matrix must be finite 3x3")
         stages.append(value)
     composed = np.eye(3, dtype=np.float64)
     for matrix in stages:

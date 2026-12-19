@@ -1,5 +1,7 @@
 """Read-only Grade graph ABI shared by Bake and scope capture."""
 
+from ..kernel.grade_ui import OUTPUT_INPUTS
+
 WRAPPER = "_pg_next_bake_wrapper"
 LIVE = "_pg_next_bake_live"
 READER = "_pg_next_bake_reader"
@@ -46,7 +48,9 @@ def wrapper_structure_valid(tree):
                 or any(item.mute for item in tree.nodes)):
             return False
         expected_interface = [
+            *(("INPUT", name, "NodeSocketFloat") for name in OUTPUT_INPUTS.values()),
             ("INPUT", "Color", "NodeSocketColor"),
+            ("INPUT", "Affected Only", "NodeSocketFloat"),
             ("OUTPUT", "Color", "NodeSocketColor"),
         ]
         if shader:
@@ -57,7 +61,18 @@ def wrapper_structure_valid(tree):
                      for item in tree.interface.items_tree if item.item_type == "SOCKET"]
         if sorted(interface) != sorted(expected_interface):
             return False
-        expected = [(source.outputs["Color"], live.inputs["Color"])]
+        clipped = tuple(item for item in tree.interface.items_tree
+                        if item.item_type == "SOCKET" and item.in_out == "INPUT"
+                        and item.name == "Affected Only")
+        if (len(clipped) != 1 or clipped[0].default_value != 0.
+                or clipped[0].min_value != 0. or clipped[0].max_value != 1.
+                or (hasattr(clipped[0], "hide_value") and not clipped[0].hide_value)):
+            return False
+        expected = [
+            *((source.outputs[name], live.inputs[name]) for name in OUTPUT_INPUTS.values()),
+            (source.outputs["Color"], live.inputs["Color"]),
+            (source.outputs["Affected Only"], live.inputs["Affected Only"]),
+        ]
         if shader:
             uv = unique(lambda item: bool(item.get(UV)))
             if (uv.bl_idname != "ShaderNodeUVMap" or getattr(uv, "from_instancer", False)

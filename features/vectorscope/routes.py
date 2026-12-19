@@ -4,7 +4,7 @@ from collections.abc import Mapping
 import hashlib
 
 from ...runtime.capture_graph import (
-    COMPOSITOR_OVERRIDES, GRADE_TYPES, PER_NODE_TYPES, RouteBlocked, Walker,
+    COMPOSITOR_OVERRIDES, GRADE_TYPES, PER_NODE_TYPES, STACK_TYPES, RouteBlocked, Walker,
     digest, identity, instance_observations, owner_for_node, rna_state, same,
     semantic_identity,
 )
@@ -161,12 +161,13 @@ def _vectorscope_coverage_invariant(owner, node):
 
 
 def describe_vectorscope(node, context=None, viewport=None, *, dependencies=None,
-                         upstream_grades=None, watch=None):
+                         upstream_grades=None, watch=None, inspect_output=False):
     """Freeze a Grade scope capture and its render-domain identity."""
     import bpy
 
     tree_type = getattr(getattr(node, "id_data", None), "bl_idname", None)
-    if getattr(node, "bl_idname", None) not in GRADE_TYPES | PER_NODE_TYPES:
+    node_type = getattr(node, "bl_idname", None)
+    if node_type not in GRADE_TYPES | PER_NODE_TYPES | STACK_TYPES:
         raise RouteBlocked("target", "Vectorscope requires a Grade node")
     if tree_type not in {"ShaderNodeTree", "CompositorNodeTree"}:
         raise RouteBlocked("target", "Vectorscope requires a Shader or Compositor Grade")
@@ -222,9 +223,15 @@ def describe_vectorscope(node, context=None, viewport=None, *, dependencies=None
         bpy, scene, owner_kind=kind, owner=owner, full=False,
         compositor=compositor, compositor_locator=locator,
         dependencies=collected_dependencies, allow_dynamic_images=True,
+        inspection_node=node if inspect_output and not node.mute else None,
     )
-    baked = bool(getattr(node, "pg_use_bake", False)) and not node.mute
-    if baked:
+    stack = node_type in STACK_TYPES
+    # A Stack must be sampled after its LUT. Individual Grades can be
+    # evaluated from their input when inspecting an otherwise baked result.
+    capture_output = not node.mute and (
+        stack or (bool(getattr(node, "pg_use_bake", False)) and not inspect_output)
+    )
+    if capture_output:
         walker.output(node, node.outputs["Color"], parents)
         if not compositor:
             walker.output(node, node.outputs["Alpha"], parents)
@@ -352,7 +359,8 @@ def describe_vectorscope(node, context=None, viewport=None, *, dependencies=None
         frame=int(scene.frame_current), subframe=float(scene.frame_subframe),
         owner_kind=kind, owner_name=str(owner.name), owner_key=datablock_key(bpy, owner),
         group_path=tuple(str(item.name) for item in parents), node_name=str(node.name),
-        socket_name="Color", capture_output=baked, root_key=locator.get("root_key"),
+        stack=stack, muted=bool(node.mute),
+        socket_name="Color", capture_output=capture_output, root_key=locator.get("root_key"),
         effect_name=locator.get("effect_name"), object_key=object_key,
         has_render_layers=bool(walker.render_layers),
         input_graph_covered=input_graph_covered,
@@ -364,7 +372,7 @@ def describe_vectorscope(node, context=None, viewport=None, *, dependencies=None
     source_observation = (
         "pg-vectorscope-source-v1", kind, route["owner_key"], route["root_key"],
         route["effect_name"], route["group_path"], semantic_identity(node),
-        baked, structural_graph, image_sources,
+        capture_output, structural_graph, image_sources,
     )
     route["source_signature"] = digest(source_observation)
     route["capture_signature"] = digest((

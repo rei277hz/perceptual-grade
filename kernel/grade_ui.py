@@ -10,23 +10,25 @@ WARP_ANCHOR_FIELDS = tuple(
     for field in FIELD_RANGES
     for anchor in range(6)
 )
-ADAPTANCE_FIELDS = ("adaptance_half_influence_saturation",) + tuple(
+ADAPTANCE_FIELDS = tuple(
     f"adaptance_{axis}_{tone}"
     for tone in range(4)
     for axis in ("a", "b")
 )
-STAGE2_FIELDS = ADAPTANCE_FIELDS + ("warp_half_influence_saturation",) + WARP_ANCHOR_FIELDS
+WARP_ADAPTANCE_FIELDS = ADAPTANCE_FIELDS + ("warp_neutral_protection",) + WARP_ANCHOR_FIELDS
 APPEARANCE_FIELDS = tuple(APPEARANCE_LIMITS)
-OUTPUT_FIELDS = tuple(OUTPUT_LIMITS) + ("saturation_compression",)
-GRADE_FIELDS = STAGE2_FIELDS + APPEARANCE_FIELDS + OUTPUT_FIELDS
-STAGE2_DEFAULTS = {
-    **{name: 0.0 for name in WARP_ANCHOR_FIELDS},
-    "warp_half_influence_saturation": Warp6Settings.half_influence_saturation,
-    **{name: 0.0 for name in ADAPTANCE_FIELDS if name != "adaptance_half_influence_saturation"},
-    "adaptance_half_influence_saturation": 0.25,
+OUTPUT_FIELDS = ("limit_to_gamut", *OUTPUT_LIMITS)
+GRADE_FIELDS = WARP_ADAPTANCE_FIELDS + APPEARANCE_FIELDS
+WARP_ADAPTANCE_DEFAULTS = {
+    **{f"warp_{field}_{anchor}": value
+       for field in FIELD_RANGES
+       for anchor, value in enumerate(getattr(Warp6Settings(), field))},
+    "warp_neutral_protection": Warp6Settings.neutral_protection,
+    **{name: 0.0 for name in ADAPTANCE_FIELDS},
 }
 GRADE_DEFAULTS = {
-    **STAGE2_DEFAULTS,
+    **WARP_ADAPTANCE_DEFAULTS,
     **{name: getattr(AppearanceSettings(), name) for name in APPEARANCE_FIELDS},
-    **{name: getattr(OutputSettings(), name) for name in OUTPUT_FIELDS},
 }
+OUTPUT_DEFAULTS = {name: getattr(OutputSettings(), name) for name in OUTPUT_FIELDS}
+OUTPUT_INPUTS = {name: "Output " + name.replace("_", " ").title() for name in OUTPUT_FIELDS}

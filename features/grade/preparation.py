@@ -1,4 +1,4 @@
-"""Concurrent, host-free preparation of complete six-stage Grades."""
+"""Concurrent, host-free preparation of open Grades."""
 
 # pg-book: technical-report/en#grade-policy.preparation-join
 
@@ -10,14 +10,13 @@ import json
 import threading
 import time
 
-from ...kernel.boundary import RESOURCE_SCHEMA
 from ...kernel.prepare import PreparedGrade, prepare
 from ...kernel.settings import Settings
-from ...kernel.stage2_parameters import prepare_parameters
+from ...kernel.grade_parameters import prepare_parameters
 from ...runtime import timing_recording
 
 
-PREPARATION_SCHEMA = 5
+PREPARATION_SCHEMA = 9
 
 
 def preparation_signature(settings: Settings) -> str:
@@ -25,7 +24,7 @@ def preparation_signature(settings: Settings) -> str:
     if not isinstance(settings, Settings):
         raise TypeError("Grade preparation requires frozen Settings")
     encoded = json.dumps(
-        (PREPARATION_SCHEMA, RESOURCE_SCHEMA, asdict(settings)),
+        (PREPARATION_SCHEMA, asdict(settings)),
         sort_keys=True,
         separators=(",", ":"),
         allow_nan=False,
@@ -136,7 +135,7 @@ class GradePreparer:
         if trace_error is not None:
             raise trace_error
         prepared = results[0]
-        # The small atlas assembly belongs to the complete snapshot's timing.
+        # The parameter image assembly belongs to the complete snapshot's timing.
         # Shield its worker just as the parallel children: cancellation must
         # not release a scheduler slot before physical preparation retires.
         def assemble():
@@ -146,7 +145,7 @@ class GradePreparer:
             try:
                 return prepare_parameters(prepared)
             finally:
-                observe("prepare_atlas", assembly_started, time.perf_counter_ns())
+                observe("prepare_parameter_image", assembly_started, time.perf_counter_ns())
 
         packing = loop.run_in_executor(self._executor, assemble)
         try:

@@ -1,4 +1,4 @@
-"""Runtime metadata keys for template-backed Stage 2 kernels.
+"""Runtime metadata keys for template-backed Grade kernels.
 
 The graph emitter owns the topology; these keys are the small persistent
 contract needed by publication and recovery after the emitter leaves the
@@ -25,11 +25,10 @@ PARAMETER_READER_ROLE = "_perceptual_grade_parameter_reader_role"
 PARAMETER_ROLE = "_perceptual_grade_parameter_role"
 PARAMETER_ROLE_BINDING = "_perceptual_grade_parameter_role_"
 
-TEMPLATE_SCHEMA = "perceptual-grade-node-template-v13"
+TEMPLATE_SCHEMA = "perceptual-grade-node-template-v21"
 TEMPLATE_KIND = "_perceptual_grade_template_kind"
 TEMPLATE_VARIANT = "_perceptual_grade_template_variant"
 TEMPLATE_IMAGE_ROLE = "_perceptual_grade_template_image_role"
-TEMPLATE_IMAGE_ROLE_BOUNDARY = "boundary"
 TEMPLATE_IMAGE_ROLE_PARAMETER = "parameter"
 TEMPLATE_IMAGE_ROLE_STACK = "stack_lut"
 

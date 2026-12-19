@@ -10,7 +10,7 @@ import math
 from ...kernel.prepare import prepare_tone
 from ...kernel.settings import APPEARANCE_LIMITS
 from ...kernel.warp6 import FIELD_RANGES
-from . import appearance_scope
+from . import appearance_scope, output_geometry, output_scope
 from .tone_scope import peak_j as tone_peak_j
 from .analysis import CHROMA_LIMIT, color_bar_targets
 
@@ -23,6 +23,7 @@ BALANCE_RANGE = (-2., 2.)
 DEFAULT_LINEAR_SIZE = 300.
 DEFAULT_WARP_SIZE = 340.
 DEFAULT_TONE_SIZE = (500., 340.)
+DEFAULT_OUTPUT_SIZE = (560., 500.)
 MIN_LINEAR_SIZE = 160.
 MAX_LINEAR_SIZE = 900.
 MIN_TONE_SIZE = (280., 232.)
@@ -264,7 +265,7 @@ def layout(stage, width, height, scale=1.0, position=(24.0, 24.0), size=None):
     clamped to the available region while keeping the caller's requested
     bottom-left origin whenever there is enough space.
     """
-    if stage not in ("LINEAR", "WARP", "TONE"):
+    if stage not in ("LINEAR", "WARP", "TONE", "OUTPUT"):
         raise ValueError("Unknown Gizmo stage")
     width, height, scale = float(width), float(height), float(scale)
     if width <= 0 or height <= 0 or scale <= 0:
@@ -284,7 +285,8 @@ def layout(stage, width, height, scale=1.0, position=(24.0, 24.0), size=None):
         panel_width = side + width_reserve * scale
         panel_height = side + 120 * scale
     else:
-        requested_size = DEFAULT_TONE_SIZE if size is None else tuple(map(float, size))
+        default_size = DEFAULT_TONE_SIZE if stage == "TONE" else DEFAULT_OUTPUT_SIZE
+        requested_size = default_size if size is None else tuple(map(float, size))
         panel_width = min(max(MIN_TONE_SIZE[0], requested_size[0]) * scale,
                           MAX_TONE_SIZE[0] * scale, available_width)
         panel_height = min(max(MIN_TONE_SIZE[1], requested_size[1]) * scale,
@@ -295,6 +297,9 @@ def layout(stage, width, height, scale=1.0, position=(24.0, 24.0), size=None):
     header_height = 32.0 * scale
     inner_x = px + 12 * scale
     inner_width = panel_width - 24 * scale
+    # Reserve the full wordmark when it fits. On narrow panels keep all
+    # four tabs clear of the close button and let the wordmark shorten.
+    tab_x = px + min(132 * scale, panel_width - 210 * scale)
     result = {
         "rect": _rect(px, py, panel_width, panel_height),
         "bounds": _rect(12 * scale, 12 * scale, available_width, available_height),
@@ -305,15 +310,18 @@ def layout(stage, width, height, scale=1.0, position=(24.0, 24.0), size=None):
         "close": _rect(px + panel_width - 28.0 * scale,
                         py + panel_height - 27.0 * scale,
                         22.0 * scale, 22.0 * scale),
-        "linear_tab": _rect(px + 112.0 * scale,
+        "linear_tab": _rect(tab_x,
                             py + panel_height - 27.0 * scale,
                             42.0 * scale, 22.0 * scale),
-        "warp_tab": _rect(px + 157.0 * scale,
+        "warp_tab": _rect(tab_x + 45.0 * scale,
                           py + panel_height - 27.0 * scale,
                           38.0 * scale, 22.0 * scale),
-        "tone_tab": _rect(px + 198.0 * scale,
+        "tone_tab": _rect(tab_x + 86.0 * scale,
                           py + panel_height - 27.0 * scale,
                           42.0 * scale, 22.0 * scale),
+        "output_tab": _rect(tab_x + 131.0 * scale,
+                            py + panel_height - 27.0 * scale,
+                            46.0 * scale, 22.0 * scale),
         "scale": scale,
         "status": _rect(inner_x, py + 5 * scale, inner_width, 20 * scale),
     }
@@ -333,7 +341,8 @@ def layout(stage, width, height, scale=1.0, position=(24.0, 24.0), size=None):
             selector_gap = 2 * scale
             selector_width = max(0., (controls_width - 4 * selector_gap) / 5.)
             row_top = selector[1] - 18 * scale
-            row_height = min(36 * scale, (row_top - py - 27 * scale) / 6)
+            rows = len(FIELD_RANGES) + 1
+            row_height = min(36 * scale, (row_top - py - 27 * scale) / rows)
             result.update({
                 "warp_controls": _rect(controls_x, scope_y, controls_width, side),
                 "warp_tones": tuple(_rect(
@@ -346,9 +355,65 @@ def layout(stage, width, height, scale=1.0, position=(24.0, 24.0), size=None):
                                  controls_width, row_height)
                     for index, field in enumerate(FIELD_RANGES)
                 },
-                "adaptance_half_influence_saturation": _rect(controls_x, row_top - 6 * row_height,
-                                                  controls_width, row_height),
+                "warp_neutral_protection": _rect(controls_x, row_top - rows * row_height,
+                                                 controls_width, row_height),
             })
+    elif stage == "OUTPUT":
+        # Reserve a permanent control column and keep the chromaticity axes
+        # at one physical scale. The same layout contracts down to the panel
+        # minimum without letting the table cover the diagram.
+        column_width = min(210 * scale, max(122 * scale, inner_width * .38))
+        column_gap = 12 * scale
+        left_width = inner_width - column_width - column_gap
+        chart_left = inner_x + 24 * scale
+        chart_width = max(0., left_width - 26 * scale)
+        chart_bottom = py + 72 * scale
+        chart_top = py + panel_height - 74 * scale
+        chart_height = max(0., chart_top - chart_bottom)
+        unit = min(chart_width / output_scope.X_MAX,
+                   chart_height / output_scope.Y_MAX)
+        plot_width = unit * output_scope.X_MAX
+        plot_height = unit * output_scope.Y_MAX
+        button_width = (inner_width - 6 * scale) * .5
+        column_x = inner_x + inner_width - column_width
+        header_y = py + panel_height - 84 * scale
+        row_step = min(30 * scale, max(17 * scale, (panel_height - 180 * scale) / 3))
+        threshold_x = column_x + 16 * scale
+        value_width = max(0., (column_width - 19 * scale) * .5)
+        limit_x = threshold_x + value_width + 3 * scale
+        output_values = {}
+        output_labels = {}
+        for index, name in enumerate(output_geometry.HUES):
+            baseline = header_y - (17 * scale + index * row_step)
+            output_labels[name] = _rect(column_x, baseline - 5 * scale,
+                                        13 * scale, 14 * scale)
+            for field, field_x in ((name + "_threshold", threshold_x),
+                                   (name + "_limit", limit_x)):
+                output_values[field] = _rect(field_x, baseline - 5 * scale,
+                                             value_width, 14 * scale)
+        roll_off_track = _rect(column_x, output_labels["yellow"][1] - 33 * scale,
+                               column_width, 14 * scale)
+        result.update({
+            "output": _rect(chart_left + (chart_width - plot_width) * .5,
+                            chart_bottom + (chart_height - plot_height) * .5,
+                            plot_width, plot_height),
+            "output_title": _rect(inner_x, py + panel_height - 53 * scale,
+                                  inner_width, 18 * scale),
+            "output_headers": {
+                "threshold": _rect(threshold_x, header_y - 4 * scale,
+                                   value_width, 12 * scale),
+                "limit": _rect(limit_x, header_y - 4 * scale,
+                               value_width, 12 * scale),
+            },
+            "output_labels": output_labels,
+            "output_values": output_values,
+            "roll_off_title": _rect(column_x, roll_off_track[1] + 14 * scale,
+                                     column_width, 12 * scale),
+            "roll_off": roll_off_track,
+            "limit_to_gamut": _rect(inner_x, py + 28 * scale, button_width, 22 * scale),
+            "affected_only": _rect(inner_x + button_width + 6 * scale,
+                                  py + 28 * scale, button_width, 22 * scale),
+        })
     else:
         # Both plots reserve a left gutter for their vertical tick labels.
         appearance_column = 104 * scale + .45 * (inner_width - 256 * scale)
@@ -415,7 +480,7 @@ def resize(stage, rect, bounds, handle, dx, dy, scale):
         delta = min(sum(changes) / len(changes), room_x, room_y)
         size = min(MAX_LINEAR_SIZE, max(min(MIN_LINEAR_SIZE, side), side + delta))
         dw = dh = size - side
-    elif stage == "TONE":
+    elif stage in {"TONE", "OUTPUT"}:
         size = tuple(min(hi, max(lo, extent + min(delta or 0., room)))
                      for lo, hi, extent, delta, room in zip(
                          MIN_TONE_SIZE, MAX_TONE_SIZE, (width, height),

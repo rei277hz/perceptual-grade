@@ -125,13 +125,21 @@ def _viewport_descriptor(window, context):
 
 
 def _change_stage(key, stage):
-    _editors[key].stage = stage
+    preferences = _editors[key]
+    if preferences.stage == "OUTPUT" and stage != "OUTPUT":
+        _interaction.callbacks.end_inspection(key)
+        preferences.inspection_binding = None
+    preferences.stage = stage
     if stage != "TONE":
         _runtime.release_appearance(key)
         display.release(key, appearance_only=True)
 
 
 def _release(key):
+    preferences = _editors.get(key)
+    if preferences is not None and preferences.stage == "OUTPUT":
+        _interaction.callbacks.end_inspection(key)
+        preferences.inspection_binding = None
     _interaction.release(key)
     _runtime.release(key)
     display.release(key)
@@ -163,9 +171,11 @@ def _observe(key, window, area, region, node):
     with bpy.context.temp_override(window=window, area=area, region=region):
         context = bpy.context
         stage = _editors[key].stage
+        output = _interaction.callbacks.output_settings(node) if stage == "OUTPUT" else None
         _runtime.observe_editor(
             key, context, node, frame=editor.frame_key(context.scene),
             stage=stage, dragging=_interaction.dragging(key),
+            affected_only=output is not None and bool(output[2]),
             viewport_for=(lambda: _viewport_descriptor(window, context)
                           if node.id_data.bl_idname == "ShaderNodeTree" else None),
         )
@@ -183,6 +193,7 @@ def _display_changed(before, after):
         or before.appearance_status != after.appearance_status
         or before.appearance_error != after.appearance_error
         or before.warp is not after.warp
+        or before.output is not after.output
     )
 
 
@@ -209,10 +220,16 @@ def _tick():
         region = next(iter(editor.view_regions(area)), None)
         node = editor.selected(area.spaces.active)
         if node is not None and region is not None and editor.layout(area, region, preferences):
+            if preferences.stage == "OUTPUT":
+                identity = editor.inspection_identity(node)
+                if (preferences.inspection_binding is not None
+                        and preferences.inspection_binding != identity):
+                    _interaction.callbacks.end_inspection(key)
+                preferences.inspection_binding = identity
             previous = _readout(key, node, window.scene)
             _observe(key, window, area, region, node)
             observed.append((key, window, area, node, previous))
-        elif _runtime.has_editor(key):
+        elif _runtime.has_editor(key) or preferences.inspection_binding is not None:
             _release(key)
             area.tag_redraw()
     live_windows = {window.as_pointer() for window in windows}
@@ -253,18 +270,23 @@ def _draw():
         return
     state = _readout(key, node, context.scene)
     callbacks = _interaction.callbacks
-    linear = callbacks.linear_settings(node)
-    tone = callbacks.tone_settings(node) if preferences.stage in {"TONE", "WARP"} else None
+    output_only = editor.output_only(node)
+    linear = None if output_only else callbacks.linear_settings(node)
+    tone = callbacks.tone_settings(node) if not output_only and preferences.stage in {"TONE", "WARP"} else None
     appearance = (callbacks.appearance_settings(node)
-                  if preferences.stage == "TONE" else None)
-    warp = callbacks.warp_settings(node) if preferences.stage == "WARP" else None
-    adaptance = callbacks.adaptance_settings(node) if preferences.stage == "WARP" else None
-    active_control = (None if appearance is None else
-                      _interaction.active_appearance_control(key, box, tone, appearance))
+                  if not output_only and preferences.stage == "TONE" else None)
+    warp = callbacks.warp_settings(node) if not output_only and preferences.stage == "WARP" else None
+    adaptance = callbacks.adaptance_settings(node) if not output_only and preferences.stage == "WARP" else None
+    output = callbacks.output_settings(node) if preferences.stage == "OUTPUT" else None
+    active_control = None
+    if output is not None:
+        active_control = _interaction.active_output_control(key, box, output[0], output[1])
+    elif appearance is not None:
+        active_control = _interaction.active_appearance_control(key, box, tone, appearance)
     display.draw(region, box, state, key, preferences.stage, linear, tone, appearance,
                  preferences.tone_anchor, active_control, warp, adaptance,
                  preferences.warp_tone, preferences.warp_anchor,
-                 preferences.warp_family)
+                 preferences.warp_family, output=output, output_only=output_only)
     if (_runtime.timing is not None and state is not None
             and state.status == "current" and state.rgba is not None):
         _runtime.record_draw(key, state.rgba)
@@ -364,6 +386,10 @@ def appearance_changed(owner):
 
 def _clear_ui(*, preserve_preferences=False):
     if _interaction is not None:
+        for key, preferences in tuple(_editors.items()):
+            if preferences.stage == "OUTPUT":
+                _interaction.callbacks.end_inspection(key)
+                preferences.inspection_binding = None
         _interaction.reset()
     if not preserve_preferences:
         _editors.clear()
@@ -384,7 +410,7 @@ def reset(*, preserve_preferences=False):
 def register(create_runtime, *, begin, edit, finish, cancel,
              linear_settings, tone_settings, appearance_settings, warp_settings, warp_origin,
              adaptance_settings, peak_menu, timer_router,
-             scheduler=None):
+             output_settings, toggle_output, end_inspection, scheduler=None):
     global _runtime, _interaction, _draw_handle, _shutting_down, _timer_router
     _timer_router = timer_router
     if _runtime is None:
@@ -398,7 +424,10 @@ def register(create_runtime, *, begin, edit, finish, cancel,
                                      warp_settings=warp_settings,
                                      warp_origin=warp_origin,
                                      adaptance_settings=adaptance_settings,
-                                     peak_menu=peak_menu)
+                                     peak_menu=peak_menu,
+                                     output_settings=output_settings,
+                                     toggle_output=toggle_output,
+                                     end_inspection=end_inspection)
         _interaction = Interaction(_runtime, callbacks, _editors, _close, _change_stage, _observe)
     _shutting_down = False
     if not PG_OT_toggle_vectorscope.is_registered:

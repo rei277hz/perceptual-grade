@@ -8,7 +8,7 @@ from ....kernel import lut
 from ....kernel.prepare import _appearance_radius, prepare_linear
 from ....kernel.settings import stack_directions
 from ....kernel.warp6 import apply_state as apply_warp
-from ....color_core.modcam16 import encode_cones
+from ....color_core.chroma_slope import map_chroma
 from .lut_gpu import PreparedStack, _signature
 
 
@@ -116,7 +116,7 @@ class StackLUTBaker:
         rgba[:, :3] = working
         rgba[:, 3] = 1.0
         try:
-            result = grade.forward_rgb_open(rgba)
+            result = grade.forward_rgb(rgba)
         except (ArithmeticError, FloatingPointError, OverflowError, ValueError) as error:
             raise ArithmeticError(
                 "An intermediate Grade could not decode to finite RGB"
@@ -147,75 +147,18 @@ class StackLUTBaker:
         output[valid_indices[middle:]] = right
         return output
 
-    def _inverse_export(self, chart, grade):
-        settings = grade.output
-        output = chart.copy()
-        height = np.abs(output[:, 0])
-        chroma = np.hypot(output[:, 1], output[:, 2])
-        if settings.saturation_compression:
-            start = height * settings.saturation_knee
-            width = height * (settings.saturation_ceiling - settings.saturation_knee)
-            excess = chroma - start
-            invertible = (excess > 0.) & (excess < width) & (width > 0.)
-            source = start + np.divide(
-                width * excess, width - excess,
-                out=np.zeros_like(excess), where=(width - excess) > 0.,
-            )
-            gain = np.divide(source, chroma, out=np.ones_like(chroma), where=chroma > 0.)
-            output[:, 1:] = np.where(invertible[:, None],
-                                     output[:, 1:] * gain[:, None], output[:, 1:])
-            chroma = np.where(invertible, source, chroma)
-
-        if settings.density == 0.:
-            return output
-        active = (height > 0.) & (chroma > 0.)
-        low = height.copy()
-        high = height * (10. ** settings.density)
-        for _ in range(25):
-            middle = .5 * (low + high)
-            ratio = np.divide(
-                middle * settings.density_pivot, chroma,
-                out=np.zeros_like(chroma), where=chroma > 0.,
-            )
-            mapped = middle * np.power(10., -settings.density / (1. + ratio * ratio))
-            below = mapped < height
-            low = np.where(active & below, middle, low)
-            high = np.where(active & ~below, middle, high)
-        output[:, 0] = np.sign(output[:, 0]) * np.where(active, .5 * (low + high), height)
-        return output
-
-    @staticmethod
-    def _open_chart(chart, grade):
-        responses = grade._responses(chart)
-        magnitude = np.abs(responses)
-        opening = magnitude > 200.
-        with np.errstate(divide="ignore", invalid="ignore", over="ignore"):
-            opened = np.sign(responses) * np.where(
-                opening, 40000. / (400. - magnitude), magnitude,
-            )
-        return grade._chart_from_response(opened)
-
-    @staticmethod
-    def _decode_cones(chart, grade):
-        responses = grade._responses(chart)
-        magnitude = np.abs(responses)
-        valid = np.isfinite(responses).all(axis=1) & np.all(magnitude < 400., axis=1)
-        cones = np.full_like(responses, np.nan)
-        with np.errstate(divide="ignore", invalid="ignore", over="ignore"):
-            decoded = (np.sign(responses)
-                       * (27.13 * magnitude / (400. - magnitude)) ** (1. / .42)
-                       / grade.fl)
-        cones[valid] = decoded[valid]
-        return cones, valid
-
     @staticmethod
     def _inverse_appearance(chart, grade):
         output = chart.copy()
         chroma = np.hypot(chart[:, 1], chart[:, 2])
+        original = chroma
+        # Undo the shoulder before solving the radial controls at restored lightness.
+        # An unreachable row falls through to the residual-checked prior in _inverse.
+        output[:, 0], chroma = map_chroma(chart[:, 0], chroma, grade.appearance, inverse=True, strict=False)
         active = chroma > 0.
         low = np.zeros_like(chroma)
         high = chroma * 160.
-        height = np.abs(chart[:, 0])
+        height = np.abs(output[:, 0])
         for _ in range(32):
             middle = .5 * (low + high)
             mapped = _appearance_radius(middle, height, grade.appearance)
@@ -223,7 +166,7 @@ class StackLUTBaker:
             low = np.where(active & below, middle, low)
             high = np.where(active & ~below, middle, high)
         source = .5 * (low + high)
-        gain = np.divide(source, chroma, out=np.ones_like(chroma), where=active)
+        gain = np.divide(source, original, out=np.ones_like(original), where=original > 0.)
         output[:, 1:] *= gain[:, None]
         return output
 
@@ -231,16 +174,8 @@ class StackLUTBaker:
         grade = self.prepared[grade_index]
         inverse_linear = self._inverse_matrices[grade_index]
         target_cones = targets @ self._target_cones.T
-        encoded = encode_cones(target_cones, constants=(grade.fl, grade.aw))
-        compact = np.concatenate((encoded.ja[..., None], encoded.q[..., 1:]), axis=-1)
-        chart = self._inverse_export(compact, grade)
-
+        chart = grade._encode_open_cones(target_cones)
         valid = np.isfinite(chart).all(axis=1)
-        opened = np.full_like(chart, np.nan)
-        if np.any(valid):
-            opened[valid] = self._open_chart(chart[valid], grade)
-        valid &= np.isfinite(opened).all(axis=1)
-        chart = opened
 
         expanded = np.full_like(chart, np.nan)
         if np.any(valid):
@@ -266,14 +201,10 @@ class StackLUTBaker:
         valid &= np.isfinite(warped).all(axis=1)
         chart = warped
 
-        closed = np.full_like(chart, np.nan)
+        cones = np.full_like(chart, np.nan)
         if np.any(valid):
-            closed[valid] = grade._physical_chart(chart[valid])
-        valid &= np.isfinite(closed).all(axis=1)
-        chart = closed
-
-        cones, decoded = self._decode_cones(chart, grade)
-        valid &= decoded
+            cones[valid] = grade._decode_cones(chart[valid], strict=False)
+        valid &= np.isfinite(cones).all(axis=1)
         candidate = np.full_like(targets, np.nan)
         candidate[valid] = cones[valid] @ inverse_linear.T
         prior = target_cones @ inverse_linear.T

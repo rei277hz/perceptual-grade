@@ -5,11 +5,11 @@ from time import perf_counter_ns
 from typing import Any, Callable
 
 from ...kernel import Settings
-from ...kernel.stage2_bindings import (
+from ...kernel.grade_bindings import (
     PARAMETER_ACTIVE_BANK, PARAMETER_BANK_BINDINGS, PARAMETER_GENERATION,
     PARAMETER_IMAGE, PARAMETER_ROLE,
 )
-from ...kernel.stage2_parameters import (
+from ...kernel.grade_parameters import (
     PARAMETER_CONTENT_SIGNATURE, PARAMETER_ROLE_SHAPES, PARAMETER_ROLES,
     PARAMETER_SCHEMA,
     bind_parameter_bank, parameter_bank_images, parameter_bank_pair_images,
@@ -102,7 +102,6 @@ def publish_grade_parameters(operations, source, authorized_records, prepared, *
         warp=prepared.warp,
         adaptance=prepared.adaptance,
         appearance=prepared.appearance,
-        output=prepared.output,
         space=prepared.space,
     )
     values = operations.snapshot_values(settings)
@@ -198,7 +197,7 @@ def publish_grade_parameters(operations, source, authorized_records, prepared, *
         return True
 
     def stage(candidate_bank, _errors, *, repair=False):
-        parameters = prepared.parameters or timed("prepare_atlas", prepare_parameters, prepared)
+        parameters = prepared.parameters or timed("prepare_parameter_image", prepare_parameters, prepared)
         pixels_by_role = parameters.roles
         content_signatures = {
             role: timed("hash_candidate", parameter_content_signature, pixels_by_role[role],

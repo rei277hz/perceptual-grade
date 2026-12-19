@@ -14,18 +14,18 @@ from importlib import resources
 from pathlib import Path
 from typing import Mapping, Optional
 
-from .stage2_bindings import (
+from .grade_ui import OUTPUT_INPUTS
+from .grade_bindings import (
     PARAMETER_ACTIVE_BANK, PARAMETER_BANK_BINDINGS, PARAMETER_GENERATION,
     PARAMETER_IMAGE, PARAMETER_READER, PARAMETER_READER_BANK,
     PARAMETER_READER_ROLE, PARAMETER_ROLE,
     PARAMETER_SAMPLE_BANK, PARAMETER_SAMPLE_ID, PARAMETER_SAMPLE_KIND,
     PARAMETER_SAMPLE_SELECTOR, PARAMETER_SELECTOR,
-    TEMPLATE_IMAGE_ROLE, TEMPLATE_IMAGE_ROLE_BOUNDARY,
     TEMPLATE_KIND as TEMPLATE_KIND_KEY,
     TEMPLATE_SCHEMA as TEMPLATE_MARKER_SCHEMA,
     TEMPLATE_VARIANT as TEMPLATE_VARIANT_KEY,
 )
-from .stage2_parameters import (
+from .grade_parameters import (
     PARAMETER_CONTENT_SIGNATURE, PARAMETER_ROLES,
     PARAMETER_SCHEMA, PARAMETER_SHAPE, bind_parameter_bank,
     parameter_bank_images, parameter_bank_pair_images, parameter_content_signature,
@@ -33,8 +33,7 @@ from .stage2_parameters import (
 )
 
 
-# Grade receipts include the immutable AP1 boundary image used at export.
-SCHEMA = 13
+SCHEMA = 19
 MANIFEST_NAME = "node_templates.json"
 BLEND_NAME = "node_templates.blend"
 STACK_SHADER_NAME = "grade_stack.glsl"
@@ -118,7 +117,6 @@ class TemplateRecord:
     link_count: int
     structure_sha256: str
     slots: Mapping[str, tuple[str, ...]]
-    boundary_sha256: Optional[str]
 
 
 @dataclass
@@ -194,26 +192,6 @@ def _image_content_sha256(image):
     return _digest(pixels)
 
 
-def grade_boundary_image(tree, slots):
-    """Resolve the single packed AP1 seed image sampled by all boundary readers."""
-    from .boundary import SEED_HIGH_CELLS, SEED_HUE_CELLS, SEED_LOW_CELLS
-
-    names = slots.get(TEMPLATE_IMAGE_ROLE_BOUNDARY)
-    if not names:
-        raise TemplateAssetError("Grade template is missing its AP1 boundary readers")
-    readers = [tree.nodes[name] for name in names]
-    image = readers[0].image
-    if (image is None or any(reader.image != image for reader in readers)
-            or image.get(TEMPLATE_IMAGE_ROLE) != TEMPLATE_IMAGE_ROLE_BOUNDARY
-            or image.library is not None or image.packed_file is None
-            or image.source not in {"FILE", "GENERATED"} or image.is_dirty
-            or not image.is_float or image.use_half_precision or image.channels != 4
-            or image.colorspace_settings.name != "Non-Color" or image.alpha_mode != "CHANNEL_PACKED"
-            or tuple(image.size) != (SEED_HUE_CELLS + 1, SEED_LOW_CELLS + SEED_HIGH_CELLS + 1)):
-        raise TemplateAssetError("Grade template has an invalid AP1 boundary image")
-    return image
-
-
 def grade_parameter_bindings_valid(tree, active_bank, role_bundles):
     """Validate mutable Grade bank readers and selector against fixed identities."""
     try:
@@ -262,7 +240,7 @@ def validate_grade_template(tree, *, store=None):
     """Verify the manifest topology of a current Grade template."""
     try:
         if (tree is None or tree.library is not None
-                or tree.get("_perceptual_grade_stage2_complete") is not True):
+                or tree.get("_perceptual_grade_complete") is not True):
             return False
         store = _STORE if store is None else store
         record = store.record(TemplateVariant("grade", tree.bl_idname))
@@ -498,16 +476,11 @@ def _record(key, raw):
             or not isinstance(digest, str) or len(digest) != 64):
         raise TemplateAssetError(f"Invalid template structure receipt: {key}")
     slots = _slots(raw.get("slots"))
-    boundary_sha256 = raw.get("boundary_sha256")
-    if kind == "grade" and (
-            not slots.get(TEMPLATE_IMAGE_ROLE_BOUNDARY)
-            or not isinstance(boundary_sha256, str) or len(boundary_sha256) != 64):
-        raise TemplateAssetError(f"Missing AP1 boundary receipt: {key}")
     return TemplateRecord(
         key=key, name=str(raw["name"]), kind=kind, tree_type=tree_type,
         space=space, size=size, mode=mode, vector=vector,
         node_count=node_count, link_count=link_count,
-        structure_sha256=digest, slots=slots, boundary_sha256=boundary_sha256,
+        structure_sha256=digest, slots=slots,
     )
 
 
@@ -592,10 +565,26 @@ def _validate_tree(tree, record, *, source=False):
                     raise TemplateAssetError(f"Template {record.key} lost slot {name}")
         if structure_digest(tree) != record.structure_sha256:
             raise TemplateAssetError(f"Template {record.key} structure receipt changed")
-        if record.kind == "grade":
-            image = grade_boundary_image(tree, record.slots)
-            if _image_content_sha256(image) != record.boundary_sha256:
-                raise TemplateAssetError(f"Template {record.key} AP1 boundary pixels changed")
+        if record.kind in {"grade", "stack", "wrapper", "fallback"}:
+            sockets = [
+                item for item in tree.interface.items_tree
+                if item.item_type == "SOCKET" and item.in_out == "INPUT"
+                and item.name == "Affected Only"
+            ]
+            if (len(sockets) != 1 or sockets[0].socket_type != "NodeSocketFloat"
+                    or sockets[0].default_value != 0.
+                    or sockets[0].min_value != 0. or sockets[0].max_value != 1.):
+                raise TemplateAssetError(f"Template {record.key} has an invalid affected-only input")
+            if (hasattr(sockets[0], "hide_value")
+                    and not sockets[0].hide_value):
+                raise TemplateAssetError(f"Template {record.key} exposes its affected-only input")
+            private = [item for item in tree.interface.items_tree
+                       if item.item_type == "SOCKET" and item.in_out == "INPUT"
+                       and item.name in OUTPUT_INPUTS.values()]
+            if (sorted(item.name for item in private) != sorted(OUTPUT_INPUTS.values())
+                    or any(item.socket_type != "NodeSocketFloat" or not item.hide_value
+                           for item in private)):
+                raise TemplateAssetError(f"Template {record.key} has invalid Output inputs")
         if source and tree.get(TEMPLATE_SOURCE) is not True:
             raise TemplateAssetError(f"Template {record.key} is not a source asset")
     except TemplateAssetError:
@@ -850,11 +839,12 @@ def instantiate_grade(prepared, tree_type, parameter_images=None, active_bank=0,
         raise
 
 
-def instantiate_stack(prepared, tree_type, quality=None, *, store=None, retire=None):
+def instantiate_stack(prepared, tree_type, quality=None, *,
+                      store=None, retire=None):
     if tree_type not in TREE_TYPES:
         raise TemplateAssetError(f"Unsupported Stack tree type: {tree_type}")
     cube, space = getattr(prepared, "cube", None), getattr(prepared, "space", None)
-    if cube is None or cube.size not in STACK_SIZES or not isinstance(space, str):
+    if (cube is None or cube.size not in STACK_SIZES or not isinstance(space, str)):
         raise TemplateAssetError("Stack template context is invalid")
     from .lut import (ATLAS_WIDTH, atlas_height, basis, basis_pixels,
                       stack_config_pixels)

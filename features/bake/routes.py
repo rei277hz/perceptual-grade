@@ -16,7 +16,7 @@ from ...runtime import timing_recording
 
 SCHEMA = 1
 # Version the persisted digest independently of the worker route payload.
-FINGERPRINT_SCHEMA = 5
+FINGERPRINT_SCHEMA = 9
 DEFAULT_UV_SIZE = 2048
 MAX_UV_SIZE = 16384
 # These modifiers preserve loop topology and UV coordinates. Blender exposes
