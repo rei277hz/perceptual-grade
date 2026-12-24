@@ -1,6 +1,6 @@
 """The six-anchor cone Warp shared by the native and CPU grade paths.
 
-The implementation mirrors ``products/perceptual-grade-dctl/src/warp6.dctlh``.
+The implementation mirrors ``libraries/perceptual-grade-reference/src/warp6.py``.
 Warp6 is deliberately kept independent of Blender objects so settings can be
 validated before a grade kernel is published.
 """
@@ -46,7 +46,7 @@ def _array(values, name):
 
 @dataclass(frozen=True)
 class Warp6Settings:
-    """Six fixed hue anchors with DCTL-compatible control bounds."""
+    """Six fixed hue anchors with the reference model's control bounds."""
 
     exposure_stops: tuple = (0.,) * 6
     radial_spread: tuple = (0.,) * 6
@@ -130,7 +130,7 @@ def sector_certificate(left, right, sector):
     """Conservatively certify one interpolated sector.
 
     The determinant minimum is solved analytically. The angular-derivative
-    lower bound uses the eight DCTL intervals and a Lipschitz bound for the
+    lower bound uses eight intervals per sector and a Lipschitz bound for the
     sinusoidal term, so narrow folds cannot pass between samples.
     """
     return _sector_margin(left, right, sector, sign_only=True) > 0.
@@ -377,7 +377,7 @@ def _inverse_state_batch(values, settings, matrices, stops):
 
 
 def apply_state(state, settings, *, invert=False):
-    """Apply the DCTL Warp to a J/a/b triple or an array of triples."""
+    """Apply the six-anchor Warp to a J/a/b triple or an array of triples."""
     if not isinstance(settings, Warp6Settings):
         raise TypeError("settings must be Warp6Settings")
     values = np.asarray(state, dtype=np.float64)
