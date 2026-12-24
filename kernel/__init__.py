@@ -5,7 +5,7 @@ emitters live in the build-only template generator. Importing this package
 never imports bpy, reference equations, old Grade runtime, or UI code.
 """
 from .settings import (
-    LinearSettings, ToneSettings, AdaptanceSettings, AppearanceSettings,
+    LinearSettings, ToneSettings, ToningSettings, AppearanceSettings,
     OutputSettings, Settings,
 )
 from .output import inspect_output_rgb, output_rgb
@@ -14,7 +14,7 @@ from .prepare import (PreparedGrade, PreparedLinear, PreparedTone,
                       prepare, prepare_linear, prepare_tone, prepare_update,
                       project_source_white, project_source_white_component)
 
-__all__ = ('output_rgb', 'inspect_output_rgb', 'LinearSettings', 'ToneSettings', 'AdaptanceSettings', 'AppearanceSettings',
+__all__ = ('output_rgb', 'inspect_output_rgb', 'LinearSettings', 'ToneSettings', 'ToningSettings', 'AppearanceSettings',
            'OutputSettings', 'Warp6Settings', 'Settings', 'PreparedGrade',
            'PreparedLinear', 'PreparedTone', 'prepare', 'prepare_linear', 'prepare_tone', 'prepare_update',
            'project_source_white', 'project_source_white_component', 'ANCHOR_DEGREES',

@@ -3,15 +3,15 @@
 import numpy as np
 
 from ...color_core.modcam16 import signed_hk
-from ...kernel.prepare import nits_to_j
+from ...kernel.a02_spec import TONE_J
 
 
 _HISTOGRAM_BINS = 128
 
 
 def peak_j(tone):
-    """Return neutral J at the selected peak, in the tone curve's units."""
-    return float(nits_to_j(tone.peak_nits, tone.reference_nits))
+    """Return neutral J at the fixed 1000-nit destination, in the tone curve's units."""
+    return TONE_J[-1] / 100.
 
 
 def histogram(appearance, tone):

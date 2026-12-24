@@ -1,4 +1,4 @@
-"""Perceptual Grade Blender registration hooks."""
+"""Registration hooks for Perceptual Grade in Blender."""
 
 def register():
     from . import application

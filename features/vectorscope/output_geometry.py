@@ -1,4 +1,4 @@
-"""Working-space xy guides for editing the seven Output controls."""
+"""Working-space xy guides for editing the three thresholds and Shared Limit."""
 
 from dataclasses import dataclass, replace
 from functools import lru_cache
@@ -81,7 +81,7 @@ def _ray(rect, space, name, scale):
 def _guide(rect, space, name, settings, scale):
     origin, boundary, direction, inner, outer, size, share = _ray(rect, space, name, scale)
     normal = -direction[1], direction[0]
-    threshold, limit = name + "_threshold", name + "_limit"
+    threshold, limit = name + "_threshold", "shared_limit"
     inside = (1. - _radius(getattr(settings, threshold), share)) * inner
     outside = (_radius(getattr(settings, limit), share) - 1.) * outer / (_radius(2., share) - 1.)
     # Separate the strokes along their own normals while keeping the
@@ -137,10 +137,10 @@ def _tick_hit(tick, point, scale):
 def control_at(box, space, settings, point):
     if not settings.limit_to_gamut:
         return None
-    x, y, width, height = box["roll_off"]
+    x, y, width, height = box["shared_limit"]
     scale = box["scale"]
     if x - 4 * scale <= point[0] <= x + width + 4 * scale and y <= point[1] <= y + height:
-        return "roll_off"
+        return "shared_limit"
     hits = (_tick_hit(tick, point, scale)
             for guide in guides(box["output"], space, settings, scale)
             for tick in (guide.threshold, guide.limit))
@@ -148,20 +148,20 @@ def control_at(box, space, settings, point):
     return field if distance <= 5 * scale else None
 
 
-def roll_off_position(value):
-    low, high = OUTPUT_LIMITS["roll_off"]
-    return math.log(value / low) / math.log(high / low)
+def shared_limit_position(value):
+    low, high = OUTPUT_LIMITS["shared_limit"]
+    return (value - low) / (high - low)
 
 
-def drag_value(rect, space, field, value, dx, dy, scale):
+def drag_value(rect, space, field, value, dx, dy, scale, *, ray=None):
     """Apply press-relative motion, ignoring any movement across the rail."""
     low, high = OUTPUT_LIMITS[field]
-    if field == "roll_off":
+    if field == "shared_limit" and ray is None:
         if dx == 0.:
             return value
-        position = roll_off_position(value) + dx / rect[2]
-        return low * (high / low) ** min(1., max(0., position))
-    name, control = field.split("_")
+        position = shared_limit_position(value) + dx / rect[2]
+        return low + (high - low) * min(1., max(0., position))
+    name, control = (ray, "limit") if ray is not None else field.split("_")
     _, _, direction, inner, outer, _, share = _ray(rect, space, name, scale)
     delta = dx * direction[0] + dy * direction[1]
     if delta == 0.:

@@ -5,10 +5,8 @@ import math
 import numpy as np
 
 from ....kernel import lut
-from ....kernel.prepare import _appearance_radius, prepare_linear
+from ....kernel.prepare import prepare_linear
 from ....kernel.settings import stack_directions
-from ....kernel.warp6 import apply_state as apply_warp
-from ....color_core.chroma_slope import map_chroma
 from .lut_gpu import PreparedStack, _signature
 
 
@@ -126,101 +124,20 @@ class StackLUTBaker:
             raise ArithmeticError("CPU Stack baking produced nonfinite values")
         return output
 
-    def _forward_rows(self, points, grade):
-        """Evaluate inverse candidates independently when one row is out of domain."""
-        output = np.full((len(points), 3), np.nan, dtype=np.float64)
-        finite = np.isfinite(points).all(axis=1)
-        if not np.any(finite):
-            return output
-        valid_points = points[finite]
-        try:
-            output[finite] = self._forward(valid_points, grade)
-            return output
-        except ArithmeticError:
-            if len(valid_points) == 1:
-                return output
-        valid_indices = np.flatnonzero(finite)
-        middle = len(valid_indices) // 2
-        left = self._forward_rows(points[valid_indices[:middle]], grade)
-        right = self._forward_rows(points[valid_indices[middle:]], grade)
-        output[valid_indices[:middle]] = left
-        output[valid_indices[middle:]] = right
-        return output
-
-    @staticmethod
-    def _inverse_appearance(chart, grade):
-        output = chart.copy()
-        chroma = np.hypot(chart[:, 1], chart[:, 2])
-        original = chroma
-        # Undo the shoulder before solving the radial controls at restored lightness.
-        # An unreachable row falls through to the residual-checked prior in _inverse.
-        output[:, 0], chroma = map_chroma(chart[:, 0], chroma, grade.appearance, inverse=True, strict=False)
-        active = chroma > 0.
-        low = np.zeros_like(chroma)
-        high = chroma * 160.
-        height = np.abs(output[:, 0])
-        for _ in range(32):
-            middle = .5 * (low + high)
-            mapped = _appearance_radius(middle, height, grade.appearance)
-            below = mapped < chroma
-            low = np.where(active & below, middle, low)
-            high = np.where(active & ~below, middle, high)
-        source = .5 * (low + high)
-        gain = np.divide(source, original, out=np.ones_like(original), where=original > 0.)
-        output[:, 1:] *= gain[:, None]
-        return output
-
     def _inverse(self, targets, grade_index):
         grade = self.prepared[grade_index]
         inverse_linear = self._inverse_matrices[grade_index]
         target_cones = targets @ self._target_cones.T
         chart = grade._encode_open_cones(target_cones)
+        chart = grade.inverse_chart(chart, strict=False)
         valid = np.isfinite(chart).all(axis=1)
-
-        expanded = np.full_like(chart, np.nan)
+        # Only unreachable shoulder targets admit the forward-checked Linear prior.
+        cones = target_cones.copy()
         if np.any(valid):
-            expanded[valid] = self._inverse_appearance(chart[valid], grade)
-        valid &= np.isfinite(expanded).all(axis=1)
-        chart = expanded
-
-        adapted = np.full_like(chart, np.nan)
-        if np.any(valid):
-            adapted[valid] = grade._adaptance(chart[valid], inverse=True)
-        valid &= np.isfinite(adapted).all(axis=1)
-        chart = adapted
-
-        toned = np.full_like(chart, np.nan)
-        if np.any(valid):
-            toned[valid] = grade.tone.inverse_appearance(chart[valid])
-        valid &= np.isfinite(toned).all(axis=1)
-        chart = toned
-
-        warped = np.full_like(chart, np.nan)
-        if np.any(valid):
-            warped[valid] = apply_warp(chart[valid], grade.warp, invert=True)
-        valid &= np.isfinite(warped).all(axis=1)
-        chart = warped
-
-        cones = np.full_like(chart, np.nan)
-        if np.any(valid):
-            cones[valid] = grade._decode_cones(chart[valid], strict=False)
-        valid &= np.isfinite(cones).all(axis=1)
-        candidate = np.full_like(targets, np.nan)
-        candidate[valid] = cones[valid] @ inverse_linear.T
-        prior = target_cones @ inverse_linear.T
-
-        candidate_result = self._forward_rows(candidate, grade)
-        prior_result = self._forward_rows(prior, grade)
-        candidate_error = np.max(np.abs(candidate_result - targets), axis=1)
-        prior_error = np.max(np.abs(prior_result - targets), axis=1)
-        candidate_error[~np.isfinite(candidate_error)] = np.inf
-        prior_error[~np.isfinite(prior_error)] = np.inf
+            cones[valid] = grade._decode_cones(chart[valid])
+        result = cones @ inverse_linear.T
+        error = np.max(np.abs(self._forward(result, grade) - targets), axis=1)
         tolerance = np.maximum(3e-5, 1e-4 * np.max(np.abs(targets), axis=1))
-        use_prior = (~np.isfinite(candidate_error) | (candidate_error > tolerance))
-        use_prior &= (~np.isfinite(candidate_error) | (prior_error < candidate_error))
-        result = candidate.copy()
-        result[use_prior] = prior[use_prior]
-        error = np.where(use_prior, prior_error, candidate_error)
         residual = error / tolerance
         if not np.isfinite(residual).all():
             raise ArithmeticError(f"Could not solve a finite inverse for Grade {grade_index + 1}")

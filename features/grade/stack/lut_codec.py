@@ -7,7 +7,7 @@ import numpy as np
 
 from ....kernel import lut
 from ....kernel.settings import (
-    AdaptanceSettings, AppearanceSettings, LinearSettings,
+    ToningSettings, AppearanceSettings, LinearSettings,
     Settings, SPACES, ToneSettings, Warp6Settings, stack_directions,
 )
 from .lut_gpu import PreparedStack
@@ -27,7 +27,7 @@ def thaw_settings(settings):
             tone=ToneSettings(**item["tone"]),
             space=item["space"],
             warp=Warp6Settings(**item["warp"]),
-            adaptance=AdaptanceSettings(**item["adaptance"]),
+            toning=ToningSettings(**item["toning"]),
             appearance=AppearanceSettings(**item["appearance"]),
         )
         if snapshot.space not in SPACES:

@@ -77,7 +77,7 @@ class GradePreparer:
                            preparation_signature=request_signature, numerical_signature=signature)
 
         components = (
-            ("grade", lambda: prepare(settings, full_fields=True)),
+            ("grade", lambda: prepare(settings)),
         )
         component_stages = {"grade": "prepare_grade"}
         with self._lock:

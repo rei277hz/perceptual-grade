@@ -7,7 +7,8 @@ import numpy as np
 from ... import localization
 from ...color_core import linear as color_linear
 from ...kernel.settings import OutputSettings
-from ...kernel.warp6 import ANCHOR_DEGREES, FIELD_RANGES
+from ...kernel.a02_spec import HUES, TONING_NAMES
+from ...kernel.warp6 import FIELD_RANGES
 from . import appearance_scope, geometry, output_geometry, output_scope, warp_geometry
 from .geometry import SLIDER_RANGES as _SLIDER_RANGES
 from .geometry import curve_point as _curve_point
@@ -264,11 +265,10 @@ def _draw_linear(box, state, key, linear):
 
 
 def _draw_tone_curve(rect, model, histogram, selected, scale, peak_j):
-    from gpu_extras.batch import batch_for_shader
-
     x, y, width, height = rect
     _fill(rect, _PALETTE["plot"])
     if histogram is not None and (maximum := histogram.max()) > 0:
+        from gpu_extras.batch import batch_for_shader
         bin_width = width / histogram.size
         points = []
         for index in np.flatnonzero(histogram):
@@ -354,20 +354,11 @@ def _draw_appearance(box, state, key, peak_j, linear, appearance_settings, activ
     compact = height < 55 * scale
     distribution = None if state is None else state.appearance
     status = None if state is None else state.appearance_status
-    saturation_handle = geometry.saturation_pivot_point(
-        rect, appearance_settings.saturation_pivot,
-    )
-    saturation_guide_x = geometry.saturation_pivot_guide_x(rect, appearance_settings)
-    tone_marker, above_peak = geometry.tone_crossover_point(
-        rect, peak_j, appearance_settings.tone_crossover,
-    )
+    handle = geometry.knee_point(rect, appearance_settings.saturation_knee)
     _fill(rect, _PALETTE["plot"])
     if active_control in geometry.DISTRIBUTION_DRAG_FIELDS:
-        highlighted = geometry.appearance_gain_regions(
-            rect, saturation_guide_x, tone_marker[1],
-        )[active_control]
-        if highlighted[2] > 0. and highlighted[3] > 0.:
-            _fill(highlighted, _PALETTE["plot_highlight"])
+        start = x if active_control == "linear_spreads" else x + .5 * width
+        _fill((start, y, .5 * width, height), _PALETTE["plot_highlight"])
 
     guide = []
     for value in (0., .25, .5, .75, 1.):
@@ -393,21 +384,6 @@ def _draw_appearance(box, state, key, peak_j, linear, appearance_settings, activ
     _lines(((x, y), (x, top), (x, y), (right, y), (x, top), (right, top),
             (right, top), (right, y)), _PALETTE["outline"], scale,
            cache=("appearance outline", rect))
-
-    width_track = geometry.tone_crossover_width_track(rect, scale)
-    _width_x, width_y, _width_length, width_height = width_track
-    width_center_y = width_y + width_height * .5
-    width_min, width_max = geometry.TONE_CROSSOVER_WIDTH_RANGE
-    width_start = geometry.tone_crossover_width_point(rect, width_min, scale)[0]
-    width_end = geometry.tone_crossover_width_point(rect, width_max, scale)[0]
-    width_marker = geometry.tone_crossover_width_point(
-        rect, appearance_settings.tone_crossover_width, scale,
-    )
-    width_color = (*_PALETTE["orange"][:3], .95 if active_control == "tone_crossover_width" else .65)
-    width_stroke = (1.5 if active_control == "tone_crossover_width" else 1.) * scale
-    _lines(((width_start, width_center_y), (width_end, width_center_y)),
-           _PALETTE["outline"], 2 * scale)
-    _circle(width_marker, 3.5 * scale, width_color, width_stroke)
 
     last_label = y
     for tick, py in lightness_ticks:
@@ -443,71 +419,13 @@ def _draw_appearance(box, state, key, peak_j, linear, appearance_settings, activ
                   y + height * .5 - 15 * scale, 8 * scale,
                   _PALETTE["muted"], width - 4 * scale, align=.5)
 
-    saturation_active = active_control == "saturation_pivot"
-    saturation_color = (*_PALETTE["C"][:3], .92 if saturation_active else .46)
-    saturation_stroke = (1.5 if saturation_active else 1.) * scale
-    dash = 5 * scale
-    segments = [point for start in np.arange(y, top, 2 * dash)
-                for point in ((saturation_guide_x, start),
-                              (saturation_guide_x, min(start + dash, top)))]
-    _lines(segments, saturation_color, saturation_stroke)
-    radius = geometry.CROSSOVER_HANDLE_RADIUS * scale
-    marker_x, marker_y = saturation_handle
-    handle = ((marker_x - radius, marker_y), (marker_x, marker_y + radius),
-              (marker_x + radius, marker_y), (marker_x, marker_y - radius))
-    _lines([point for edge in zip(handle, handle[1:] + handle[:1]) for point in edge],
-           saturation_color, saturation_stroke)
-
-    tone_active = active_control == "tone_crossover"
-    tone_color = (*_PALETTE["orange"][:3], .9 if tone_active else .36)
-    tone_stroke = (1.5 if tone_active else 1.) * scale
-    segments = [point for start in np.arange(x, right, 2 * dash)
-                for point in ((start, tone_marker[1]),
-                              (min(start + dash, right), tone_marker[1]))]
-    _lines(segments, tone_color, tone_stroke)
-    _circle(tone_marker, geometry.CROSSOVER_HANDLE_RADIUS * scale,
-            tone_color, tone_stroke)
-    if above_peak:
-        arrow_x = x + 10 * scale
-        arrow_y = top + 7 * scale
-        _lines(((arrow_x, top - 3 * scale), (arrow_x, arrow_y),
-                (arrow_x, arrow_y), (arrow_x - 3 * scale, arrow_y - 3 * scale),
-                (arrow_x, arrow_y), (arrow_x + 3 * scale, arrow_y - 3 * scale)),
-               tone_color, tone_stroke)
-    if active_control is not None:
-        if tone_active:
-            message = localization.tr(
-                "gizmo.tone_crossover",
-                value=f"{appearance_settings.tone_crossover:.2f}",
-            )
-        elif saturation_active:
-            message = localization.tr(
-                "gizmo.saturation_pivot",
-                value=f"{appearance_settings.saturation_pivot:.2f}",
-            )
-        elif active_control == "tone_crossover_width":
-            message = localization.tr(
-                "gizmo.appearance_gain",
-                name=localization.tr("property.tone_crossover_width"),
-                value=f"×{appearance_settings.tone_crossover_width:.2f}",
-            )
-        elif active_control == "linear_spreads":
-            cr, yb = linear.spread
-            message = localization.tr("gizmo.linear_spreads", cr=f"{cr:+.1f}", yb=f"{yb:+.1f}")
-        else:
-            value = getattr(appearance_settings, active_control)
-            name = localization.tr("property." + active_control)
-            if active_control in {"shadow_chroma", "highlight_chroma"}:
-                message = localization.tr(
-                    "gizmo.appearance_stops", name=name, value=f"{value:+.2f}",
-                )
-            else:
-                message = localization.tr(
-                    "gizmo.appearance_gain", name=name, value=f"×{value:.2f}",
-                )
-        _, panel_y, panel_width, _ = box["rect"]
-        _text(message, left, panel_y + 26 * scale, 9 * scale,
-              _PALETTE["text"], panel_width - 24 * scale)
+    active = active_control == "saturation_knee"
+    color = (*_PALETTE["C"][:3], .96 if active else .68)
+    _lines((handle, (handle[0], top)), color, (1.8 if active else 1.) * scale)
+    _circle(handle, 4 * scale, color, 1.5 * scale)
+    if active:
+        _text(f"{appearance_settings.saturation_knee:.3f}", handle[0], top + 2 * scale,
+              9 * scale, color, 40 * scale, align=.5)
 
 
 def _draw_tone(box, state, key, linear, tone, appearance, selected, active_control):
@@ -518,19 +436,15 @@ def _draw_tone(box, state, key, linear, tone, appearance, selected, active_contr
     _draw_appearance(box, state, key, peak_j, linear, appearance, active_control)
     _draw_tone_curve(box["curve"], model, histogram, selected, scale, peak_j)
     _slider(box["exposure"], "exposure", linear.exposure, scale, track=box["exposure_track"])
-    _slider(box["fit"], "fit", tone.fit, scale, vertical=True, track=box["fit_track"])
+    for name in geometry.TONE_RAILS:
+        value = getattr(tone if hasattr(tone, name) else appearance, name)
+        _warp_slider(box[name], localization.tr("gizmo." + name), value, _SLIDER_RANGES[name], scale)
     tx, ty, tw, _ = box["curve_title"]
     _text(localization.tr("gizmo.tone_curve"), tx, ty + 8 * scale,
           _PLOT_TITLE_SIZE * scale, _PALETTE["text"], tw)
-    peak = box["peak"]
-    _fill(peak, _PALETTE["header"])
-    px, py, pw, _ = peak
-    peak_value = localization.tr(f"tone.peak.{int(tone.peak_nits)}")
-    label = localization.tr("gizmo.peak", value=peak_value) if pw >= 100 * scale else peak_value
-    _text(label, px + 6 * scale, py + 8 * scale, 9 * scale, _PALETTE["text"], pw - 23 * scale)
-    _lines(((px + pw - 15 * scale, py + 15 * scale), (px + pw - 11 * scale, py + 11 * scale),
-            (px + pw - 11 * scale, py + 11 * scale), (px + pw - 7 * scale, py + 15 * scale)),
-           _PALETTE["muted"], scale)
+    index = (0, 1, 3).index(selected)
+    _text(f"{tone.input_ev[index]:+.2f} EV", tx + tw, ty + 8 * scale,
+          9 * scale, _PALETTE["orange"], 58 * scale, align=1.)
 
 
 def _warp_slider(rect, label, value, limits, scale):
@@ -546,13 +460,13 @@ def _warp_slider(rect, label, value, limits, scale):
     _lines(((knob, rail - 2 * scale), (knob, rail + 2 * scale)), _PALETTE["orange"], 2 * scale)
 
 
-def _draw_warp(box, state, key, warp, adaptance, tone, selection, anchor, family):
+def _draw_warp(box, state, key, warp, toning, tone, selection, anchor, family):
     rect, scale = box["scope"], box["scale"]
     x, y, side, _ = rect
     radius = side * .5
     center = (x + radius, y + radius)
-    tone_index = None if selection == 4 else selection
-    view = warp_geometry.web(warp, adaptance, tone)
+    tone_index = None if selection == 5 else selection
+    view = warp_geometry.web(warp, toning)
 
     def screen(point):
         return center[0] + radius * point[0], center[1] + radius * point[1]
@@ -571,16 +485,13 @@ def _draw_warp(box, state, key, warp, adaptance, tone, selection, anchor, family
     for point in view.reference:
         _lines(_target_corners(screen(point), 6 * scale, 2.5 * scale),
                _PALETTE["reference"], scale)
-    for index, pair in enumerate(view.perpendicular_segments):
-        color = _PALETTE["text" if index == anchor and family == "perpendicular" else "orange"]
-        endpoints = [screen(point) for point in pair]
-        strokes = endpoints.copy()
+    for index, point in enumerate(view.midpoints):
+        color = _PALETTE["text" if index == anchor and family == "midpoint" else "orange"]
+        px, py = screen(point)
         r = 3.5 * scale
-        for px, py in endpoints:
-            diamond = ((px, py + r), (px + r, py), (px, py - r), (px - r, py))
-            for start, end in zip(diamond, diamond[1:] + diamond[:1]):
-                strokes.extend((start, end))
-        _lines(strokes, color, scale)
+        diamond = ((px, py + r), (px + r, py), (px, py - r), (px - r, py))
+        _lines([v for pair in zip(diamond, diamond[1:] + diamond[:1]) for v in pair],
+               color, scale)
     for index, corner in enumerate(view.corners):
         radial_color = _PALETTE["text" if index == anchor and family == "radial" else "orange"]
         _circle(screen(corner), 4 * scale, radial_color, 2 * scale)
@@ -593,14 +504,16 @@ def _draw_warp(box, state, key, warp, adaptance, tone, selection, anchor, family
         _text(label, px, py, 8 * scale, _PALETTE["muted"], 16 * scale)
     _text(localization.tr("scope.warp.title"), x, y - 20 * scale, 10 * scale,
           _PALETTE["text"], side)
-    filters = ("shadows", "midtones", "white", "highlights", "all")
+    filters = (*TONING_NAMES, "all")
     for index, (button, band) in enumerate(zip(box["warp_tones"], filters)):
         bx, by, bw, bh = button
         label = localization.tr("scope.warp.filter_" + band)
         _fill(button, _PALETTE["blue" if index == selection else "header"])
         _text(label, bx + bw * .5, by + bh * .3, 9 * scale, _PALETTE["text"], bw, align=.5)
     if anchor is not None:
-        label = localization.tr("scope.warp.anchor", angle=f"{ANCHOR_DEGREES[anchor]:g}")
+        label = localization.tr("hue." + HUES[anchor])
+        if family == "midpoint":
+            label += "–" + localization.tr("hue." + HUES[(anchor + 1) % 6])
         title_x, title_y, width, _ = box["warp_anchor_title"]
         _text(label, title_x, title_y, 9 * scale, _PALETTE["text"], width)
         for field, rail in box["warp_sliders"].items():
@@ -667,40 +580,40 @@ def _draw_output_values(box, settings, active_control, scale):
         color = _output_color(name, alpha)
         _text(name[0].upper(), x + 1 * scale, y + 2 * scale,
               10 * scale, color, width)
-        for suffix in ("threshold", "limit"):
-            field = name + "_" + suffix
-            x, y, width, _ = box["output_values"][field]
-            highlighted = enabled and active_control == field
-            value = getattr(settings, field)
-            text_width = _text(f"{value:.3f}", x, y + 2 * scale, 9 * scale,
-                               color if highlighted else (*foreground[:3], alpha), width)
-            if highlighted:
-                underline_y = y + .5 * scale
-                _lines(((x, underline_y), (x + text_width, underline_y)), color, scale)
+        field = name + "_threshold"
+        x, y, width, _ = box["output_values"][field]
+        highlighted = enabled and active_control == field
+        text_width = _text(f"{getattr(settings, field):.3f}", x, y + 2 * scale, 9 * scale,
+                           color if highlighted else (*foreground[:3], alpha), width)
+        if highlighted:
+            underline_y = y + .5 * scale
+            _lines(((x, underline_y), (x + text_width, underline_y)), color, scale)
 
 
-def _draw_roll_off(box, settings, active_control, scale):
-    rect = box["roll_off"]
+def _draw_shared_limit(box, settings, active_control, scale):
+    rect = box["shared_limit"]
     x, y, width, height = rect
     enabled = settings.limit_to_gamut
     alpha = 1. if enabled else .4
-    color = _PALETTE["C"] if active_control == "roll_off" else _PALETTE["orange"]
-    title = box["roll_off_title"]
+    color = _PALETTE["C"] if active_control == "shared_limit" else _PALETTE["orange"]
+    title = box["shared_limit_title"]
     tx, ty, tw, _ = title
-    _text(localization.tr("property.roll_off"), tx, ty + 2 * scale,
+    _text(localization.tr("property.shared_limit"), tx, ty + 2 * scale,
           9 * scale, (*_PALETTE["text"][:3], alpha), tw * .68)
-    _text(f"{settings.roll_off:.3f}", tx + tw, ty + 2 * scale,
+    label_width = _text(f"{settings.shared_limit:.3f}", tx + tw, ty + 2 * scale,
           9 * scale, (*color[:3], alpha), tw * .32, align=1.)
+    if enabled and active_control == "shared_limit":
+        _lines(((tx + tw - label_width, ty), (tx + tw, ty)), color, scale)
     track_y = y + height * .5
     start, end = (x, track_y), (x + width, track_y)
-    thumb_x = x + width * output_geometry.roll_off_position(settings.roll_off)
-    default_x = x + width * output_geometry.roll_off_position(OutputSettings.roll_off)
+    thumb_x = x + width * output_geometry.shared_limit_position(settings.shared_limit)
+    default_x = x + width * output_geometry.shared_limit_position(OutputSettings.shared_limit)
     _lines((start, end), (*_PALETTE["outline"][:3], alpha), 3 * scale)
     _lines(((x, track_y), (thumb_x, track_y)), (*color[:3], .9 * alpha), 2. * scale)
-    # The short white notch marks the default 1.2 roll-off value.
+    # The short white notch marks the default limit.
     _lines(((default_x, y + 1 * scale), (default_x, y + height - 1 * scale)),
            (*_PALETTE["text"][:3], .8 * alpha), 1. * scale)
-    thumb = 4 * scale if active_control == "roll_off" else 3 * scale
+    thumb = 4 * scale if active_control == "shared_limit" else 3 * scale
     _circle((thumb_x, track_y), thumb, (0., 0., 0., alpha), 2. * scale)
     _circle((thumb_x, track_y), thumb - .9 * scale, (*color[:3], alpha), scale)
 
@@ -759,7 +672,7 @@ def _draw_output(box, state, key, controls, active_control):
     marker = output_geometry.marker_scale(rect, scale)
     _circle(screen(white), 4 * marker, _PALETTE["text"], 1.5 * scale)
     _draw_output_values(box, settings, active_control, scale)
-    _draw_roll_off(box, settings, active_control, scale)
+    _draw_shared_limit(box, settings, active_control, scale)
     for name, active in (("limit_to_gamut", settings.limit_to_gamut), ("affected_only", inspecting)):
         bx, by, bw, bh = box[name]
         _fill(box[name], _PALETTE["blue" if active else "header"])
@@ -782,7 +695,7 @@ def _draw_status(box, state):
 
 
 def draw(region, box, state, key, stage, linear, tone, appearance, selected, active_control,
-         warp=None, adaptance=None, warp_tone=4, warp_anchor=None, warp_family="radial",
+         warp=None, toning=None, warp_tone=5, warp_anchor=None, warp_family="radial",
          output=None, output_only=False):
     """Draw only the supplied view, with GPU state restored on exit."""
     import gpu
@@ -803,7 +716,7 @@ def draw(region, box, state, key, stage, linear, tone, appearance, selected, act
             if stage == "LINEAR":
                 _draw_linear(box, state, key, linear)
             elif stage == "WARP":
-                _draw_warp(box, state, key, warp, adaptance, tone, warp_tone, warp_anchor,
+                _draw_warp(box, state, key, warp, toning, tone, warp_tone, warp_anchor,
                            warp_family)
             elif stage == "OUTPUT":
                 _draw_output(box, state, key, output, active_control)

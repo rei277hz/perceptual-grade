@@ -33,7 +33,7 @@ from .grade_parameters import (
 )
 
 
-SCHEMA = 19
+SCHEMA = 20
 MANIFEST_NAME = "node_templates.json"
 BLEND_NAME = "node_templates.blend"
 STACK_SHADER_NAME = "grade_stack.glsl"
@@ -68,9 +68,9 @@ STACK_CONFIG_IMAGE = "_perceptual_grade_stack_config_signature"
 KERNEL_QUALITY = "_perceptual_grade_quality"
 KERNEL_TREE_TYPE = "_perceptual_grade_tree_type"
 KERNEL_WORKING_SPACE = "_perceptual_grade_working_space"
-BAKE_WRAPPER = "_pg_next_bake_wrapper"
-BAKE_LIVE = "_pg_next_bake_live"
-BAKE_READER = "_pg_next_bake_reader"
+BAKE_WRAPPER = "_pg_bake_wrapper"
+BAKE_LIVE = "_pg_bake_live"
+BAKE_READER = "_pg_bake_reader"
 FALLBACK_KERNEL = "_perceptual_grade_fallback_kernel"
 FALLBACK_MODE = "_perceptual_grade_fallback_mode"
 
@@ -790,8 +790,7 @@ def instantiate_grade(prepared, tree_type, parameter_images=None, active_bank=0,
     if active_bank not in (0, 1) or type(generation) is not int or generation < 0:
         raise TemplateAssetError("Grade publication metadata is invalid")
     store = _STORE if store is None else store
-    if (getattr(prepared, "table", None) is None
-            or prepared.tone.reference != 203.):
+    if getattr(getattr(prepared, "tone", None), "reference", None) != 203.:
         raise TemplateAssetError("Grade templates require complete Tone preparation")
     variant = TemplateVariant("grade", tree_type)
     record = store.record(variant)

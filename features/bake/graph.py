@@ -11,8 +11,8 @@ from ...runtime.effective_grade_graph import (
     marked, wrapper_structure_valid as structure_valid,
 )
 
-SIGNATURE = "_pg_next_bake_signature"
-CONTEXT = "_pg_next_bake_context"
+SIGNATURE = "_pg_bake_signature"
+CONTEXT = "_pg_bake_context"
 
 
 def eligible(node):
@@ -43,8 +43,8 @@ def image_valid(node, image):
                 and image.alpha_mode == "CHANNEL_PACKED"
                 and not getattr(image, "use_half_precision", False)
                 and image.get(DOMAIN) != "EMPTY" and image.get(OPERATION) is not None
-                and tuple(image.size) == (image.get("_pg_next_bake_width"),
-                                          image.get("_pg_next_bake_height")))
+                and tuple(image.size) == (image.get("_pg_bake_width"),
+                                          image.get("_pg_bake_height")))
     except (AttributeError, ReferenceError, RuntimeError, TypeError):
         return False
 
@@ -109,7 +109,7 @@ def synchronize(node, *, use_bake):
         uv = marked(tree, UV)
         if uv is None:
             raise RuntimeError("Bake wrapper UV fallback is missing")
-        uv_name = str(image.get("_pg_next_bake_uv_map", "")) if image is not None else ""
+        uv_name = str(image.get("_pg_bake_uv_map", "")) if image is not None else ""
         if uv.uv_map != uv_name:
             uv.uv_map = uv_name
         source = next(item for item in tree.nodes if item.bl_idname == "NodeGroupInput")
@@ -118,8 +118,8 @@ def synchronize(node, *, use_bake):
         links = tuple(reader.inputs["Vector"].links)
         if len(links) != 1 or links[0].from_socket != target:
             tree.links.new(target, reader.inputs["Vector"])
-        interpolation = str(image.get("_pg_next_bake_interpolation", "Linear")) if image else "Linear"
-        extension = str(image.get("_pg_next_bake_extension", "REPEAT")) if image else "REPEAT"
+        interpolation = str(image.get("_pg_bake_interpolation", "Linear")) if image else "Linear"
+        extension = str(image.get("_pg_bake_extension", "REPEAT")) if image else "REPEAT"
         if reader.interpolation != interpolation:
             reader.interpolation = interpolation
         if reader.extension != extension:

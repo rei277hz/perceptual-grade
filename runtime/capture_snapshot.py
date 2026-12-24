@@ -16,7 +16,7 @@ def freeze_snapshot(bpy, route):
     The returned root owns every path in the capture request. Callers retain
     the root until the corresponding helper job and publication have retired.
     """
-    root = Path(tempfile.mkdtemp(prefix="pg-next-capture-"))
+    root = Path(tempfile.mkdtemp(prefix="pg-capture-"))
     try:
         snapshot = root / "snapshot.blend"
         scene = route_datablock(bpy, bpy.data.scenes, route, "scene")

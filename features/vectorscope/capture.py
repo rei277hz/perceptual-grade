@@ -375,7 +375,7 @@ def _compositor_capture(route, scene, context):
             tree.nodes.remove(node)
 
     _root_output(tree, output)
-    with tempfile.TemporaryDirectory(prefix="pg-next-vectorscope-") as directory:
+    with tempfile.TemporaryDirectory(prefix="pg-vectorscope-") as directory:
         token = uuid4().hex
         endpoint, item = _output_node(tree, directory, "scope_" + token + "_")
         tree.links.new(output, endpoint.inputs[item.name])
@@ -561,7 +561,7 @@ def _shader_capture(route, scene, view_layer, context):
     if color_output is None or alpha_aov is None or mask_output is None:
         raise RuntimeError("Shader vectorscope AOV outputs are unavailable")
 
-    with tempfile.TemporaryDirectory(prefix="pg-next-vectorscope-") as directory:
+    with tempfile.TemporaryDirectory(prefix="pg-vectorscope-") as directory:
         _root_output(tree, color_output)
         color_endpoint, color_item = _output_node(tree, directory, "scope_color_" + token + "_")
         alpha_endpoint, alpha_item = _output_node(tree, directory, "scope_alpha_" + token + "_")

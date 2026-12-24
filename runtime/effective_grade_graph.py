@@ -2,14 +2,14 @@
 
 from ..kernel.grade_ui import OUTPUT_INPUTS
 
-WRAPPER = "_pg_next_bake_wrapper"
-LIVE = "_pg_next_bake_live"
-READER = "_pg_next_bake_reader"
-SELECTOR = "_pg_next_bake_selector"
-UV = "_pg_next_bake_uv"
-SCHEMA = "_pg_next_bake_schema"
-DOMAIN = "_pg_next_bake_domain"
-OPERATION = "_pg_next_bake_operation"
+WRAPPER = "_pg_bake_wrapper"
+LIVE = "_pg_bake_live"
+READER = "_pg_bake_reader"
+SELECTOR = "_pg_bake_selector"
+UV = "_pg_bake_uv"
+SCHEMA = "_pg_bake_schema"
+DOMAIN = "_pg_bake_domain"
+OPERATION = "_pg_bake_operation"
 
 
 def marked(tree, key):

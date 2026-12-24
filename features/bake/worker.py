@@ -96,10 +96,10 @@ def _live_target(target):
     tree = target.node_tree
     if tree is None:
         raise ValueError("Bake target has no generated node tree")
-    if tree.get("_pg_next_bake_wrapper"):
+    if tree.get("_pg_bake_wrapper"):
         target.node_tree = tree.copy()
         tree = target.node_tree
-        readers = tuple(node for node in tree.nodes if node.get("_pg_next_bake_live"))
+        readers = tuple(node for node in tree.nodes if node.get("_pg_bake_live"))
         outputs = tuple(node for node in tree.nodes
                         if node.bl_idname == "NodeGroupOutput" and node.is_active_output)
         if len(readers) != 1 or len(outputs) != 1:
@@ -217,7 +217,7 @@ def _target_outputs(root, path, node_name):
             endpoint.is_active_output = True
         outer_outputs = []
         for name, socket, socket_type in zip(
-                ("PG Next Bake Color", "PG Next Bake Alpha"), outputs,
+                ("PG Bake Color", "PG Bake Alpha"), outputs,
                 ("NodeSocketColor", "NodeSocketFloat")):
             field = tree.interface.new_socket(name=name, in_out="OUTPUT",
                                                socket_type=socket_type)
@@ -234,15 +234,15 @@ def _target_outputs(root, path, node_name):
 def _plane(scene):
     import bpy
 
-    mesh = bpy.data.meshes.new("PG Next Bake Plane")
+    mesh = bpy.data.meshes.new("PG Bake Plane")
     mesh.from_pydata(((-1., -1., 0.), (1., -1., 0.),
                      (1., 1., 0.), (-1., 1., 0.)), (), ((0, 1, 2, 3),))
-    uv = mesh.uv_layers.new(name="PG Next Bake UV")
+    uv = mesh.uv_layers.new(name="PG Bake UV")
     for item, value in zip(uv.data, ((0., 0.), (1., 0.), (1., 1.), (0., 1.))):
         item.uv = value
     mesh.uv_layers.active = uv
     uv.active_render = True
-    obj = bpy.data.objects.new("PG Next Bake Plane", mesh)
+    obj = bpy.data.objects.new("PG Bake Plane", mesh)
     scene.collection.objects.link(obj)
     return obj, uv.name
 
@@ -258,11 +258,11 @@ def _configure_cycles_cpu(scene):
 def _material(root, color, alpha):
     import bpy
 
-    material = bpy.data.materials.new("PG Next Bake Material")
+    material = bpy.data.materials.new("PG Bake Material")
     material.use_nodes = True
     tree = material.node_tree
     tree.nodes.clear()
-    color_field = root.interface.new_socket(name="PG Next Bake Color", in_out="OUTPUT",
+    color_field = root.interface.new_socket(name="PG Bake Color", in_out="OUTPUT",
                                             socket_type="NodeSocketColor")
     endpoint = next((item for item in root.nodes
                      if item.bl_idname == "NodeGroupOutput" and item.is_active_output), None)
@@ -272,7 +272,7 @@ def _material(root, color, alpha):
     root.links.new(color, _socket(endpoint.inputs, color_field.identifier))
     alpha_field = None
     if alpha is not None:
-        alpha_field = root.interface.new_socket(name="PG Next Bake Alpha", in_out="OUTPUT",
+        alpha_field = root.interface.new_socket(name="PG Bake Alpha", in_out="OUTPUT",
                                                 socket_type="NodeSocketFloat")
         root.links.new(alpha, _socket(endpoint.inputs, alpha_field.identifier))
     group = tree.nodes.new("ShaderNodeGroup")
@@ -387,13 +387,13 @@ def _shader(inputs, context):
         index = int(route["material_slot"])
         if index < 0 or index >= len(obj.material_slots):
             raise ValueError("UV Shader Bake material slot is absent")
-        scratch = _new_image("PG Next Bake Other Materials", width, height)
+        scratch = _new_image("PG Bake Other Materials", width, height)
         for slot_index, slot in enumerate(obj.material_slots):
             slot.link = "OBJECT"
             if slot_index == index:
                 slot.material = material
             else:
-                other = bpy.data.materials.new("PG Next Bake Excluded Material")
+                other = bpy.data.materials.new("PG Bake Excluded Material")
                 other.use_nodes = True
                 scratch_node = other.node_tree.nodes.new("ShaderNodeTexImage")
                 scratch_node.image = scratch
@@ -413,7 +413,7 @@ def _shader(inputs, context):
     scene.compositing_node_group = None
     configure_linear(scene)
     _select(scene, obj, uv_name)
-    image = _new_image("PG Next Bake Result", width, height)
+    image = _new_image("PG Bake Result", width, height)
     rgb = _bake_pass(scene, obj, material, tree, sink, emission, image, context, margin)
     if alpha_name is not None:
         _set_alpha_output(tree, group, emission, alpha_name)
@@ -428,7 +428,7 @@ def _shader(inputs, context):
         for link in tuple(emission.inputs["Color"].links):
             tree.links.remove(link)
         tree.links.new(value.outputs[0], emission.inputs["Color"])
-        coverage_image = _new_image("PG Next Bake Coverage", width, height)
+        coverage_image = _new_image("PG Bake Coverage", width, height)
         coverage = _bake_pass(scene, obj, material, tree, sink, emission,
                               coverage_image, context, margin)
         rgb[np.max(coverage[..., :3], axis=-1) <= 0.0] = 0.0
@@ -447,11 +447,11 @@ def _compositor(inputs, context):
     tree = compositor_root(bpy, scene, route).copy()
     path = tuple(route["group_path"])
     output, _alpha, tree = _target_outputs(tree, path, str(route["node_name"]))
-    with tempfile.TemporaryDirectory(prefix="pg-next-compositor-bake-") as directory:
+    with tempfile.TemporaryDirectory(prefix="pg-compositor-bake-") as directory:
         for node in tuple(tree.nodes):
             if node.bl_idname in {"CompositorNodeOutputFile", "CompositorNodeViewer", "NodeGroupOutput"}:
                 tree.nodes.remove(node)
-        field = tree.interface.new_socket(name="PG Next Bake Image", in_out="OUTPUT",
+        field = tree.interface.new_socket(name="PG Bake Image", in_out="OUTPUT",
                                           socket_type="NodeSocketColor")
         # Native effects send only the first output to the Render Result.
         tree.interface.move(field, 0)
@@ -459,7 +459,7 @@ def _compositor(inputs, context):
         root_output.is_active_output = True
         tree.links.new(output, _socket(root_output.inputs, field.identifier))
         endpoint = tree.nodes.new("CompositorNodeOutputFile")
-        endpoint.name = "PG Next Bake Output"
+        endpoint.name = "PG Bake Output"
         endpoint.directory = directory
         endpoint.file_name = "bake_"
         item = endpoint.file_output_items.new("RGBA", "bake")
@@ -483,7 +483,7 @@ def _compositor(inputs, context):
             # The snapshot is disposable. A fresh effect has no enable flag
             # curves or neighbors that can alter the Render Result fallback.
             effects.clear()
-            effect = effects.new("PG Next Bake " + uuid4().hex)
+            effect = effects.new("PG Bake " + uuid4().hex)
             effect.node_group = tree
             effect.enable_for_render = True
         try:
@@ -545,7 +545,7 @@ def _result(pixels, inputs, *, backend, device=None):
         raise ValueError("Bake artifact path must not be a symbolic link")
     if pixels.shape[1] * pixels.shape[0] * 16 > MAX_PIXEL_BYTES:
         raise MemoryError("Native Bake output exceeds the pixel budget")
-    image = _new_image("PG Next Bake Completed", int(pixels.shape[1]), int(pixels.shape[0]))
+    image = _new_image("PG Bake Completed", int(pixels.shape[1]), int(pixels.shape[0]))
     route = inputs["route"]
     scene = route_datablock(bpy, bpy.data.scenes, route, "scene")
     if scene is None:

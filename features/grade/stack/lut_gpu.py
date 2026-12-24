@@ -34,7 +34,7 @@ class PreparedStack:
 
 
 def _signature(settings, space, directions):
-    payload = ("six-stage-stack", lut.STACK_COMPOSITION_SCHEMA, space,
+    payload = ("a02-1000-stack", lut.STACK_COMPOSITION_SCHEMA, space,
                tuple(asdict(item) for item in settings))
     if "INVERSE" in directions:
         payload += (lut.STACK_INVERSE_SCHEMA, directions)

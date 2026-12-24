@@ -134,7 +134,7 @@ def _dimension(node, key):
     value = getattr(node, "pg_bake_" + key, None)
     if value is None:
         getter = getattr(node, "get", None)
-        value = getter("_pg_next_bake_" + key, DEFAULT_UV_SIZE) if getter else DEFAULT_UV_SIZE
+        value = getter("_pg_bake_" + key, DEFAULT_UV_SIZE) if getter else DEFAULT_UV_SIZE
     return int(value)
 
 
@@ -192,7 +192,7 @@ def _describe(node, context, *, full, dependencies=None, upstream_grades=None):
         material_slot = active if active in slots else slots[0]
         if destination is not None and bound_domain == "UV":
             width, height = (int(v) for v in destination.size) if full else (
-                destination.get("_pg_next_bake_width"), destination.get("_pg_next_bake_height"))
+                destination.get("_pg_bake_width"), destination.get("_pg_bake_height"))
         else:
             width, height = _dimension(node, "width"), _dimension(node, "height")
     elif domain == "IMAGE":

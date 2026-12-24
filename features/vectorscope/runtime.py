@@ -169,7 +169,7 @@ def _analyze_pixels(settings, rgba, *, final_pixels=False, include_warp=False,
     finished = distribution_finished
     if include_warp:
         warp = warp_scope.analyze(final_rgb[..., :3], final_appearance,
-                                  grade.tone.target, settings.space)
+                                  settings.space)
         finished = time.perf_counter_ns()
         timings.append(("warp_density", distribution_finished, finished))
     output = None

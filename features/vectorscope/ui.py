@@ -276,7 +276,7 @@ def _draw():
     appearance = (callbacks.appearance_settings(node)
                   if not output_only and preferences.stage == "TONE" else None)
     warp = callbacks.warp_settings(node) if not output_only and preferences.stage == "WARP" else None
-    adaptance = callbacks.adaptance_settings(node) if not output_only and preferences.stage == "WARP" else None
+    toning = callbacks.toning_settings(node) if not output_only and preferences.stage == "WARP" else None
     output = callbacks.output_settings(node) if preferences.stage == "OUTPUT" else None
     active_control = None
     if output is not None:
@@ -284,7 +284,7 @@ def _draw():
     elif appearance is not None:
         active_control = _interaction.active_appearance_control(key, box, tone, appearance)
     display.draw(region, box, state, key, preferences.stage, linear, tone, appearance,
-                 preferences.tone_anchor, active_control, warp, adaptance,
+                 preferences.tone_anchor, active_control, warp, toning,
                  preferences.warp_tone, preferences.warp_anchor,
                  preferences.warp_family, output=output, output_only=output_only)
     if (_runtime.timing is not None and state is not None
@@ -409,7 +409,7 @@ def reset(*, preserve_preferences=False):
 
 def register(create_runtime, *, begin, edit, finish, cancel,
              linear_settings, tone_settings, appearance_settings, warp_settings, warp_origin,
-             adaptance_settings, peak_menu, timer_router,
+             toning_settings, timer_router,
              output_settings, toggle_output, end_inspection, scheduler=None):
     global _runtime, _interaction, _draw_handle, _shutting_down, _timer_router
     _timer_router = timer_router
@@ -423,8 +423,7 @@ def register(create_runtime, *, begin, edit, finish, cancel,
                                      appearance_settings=appearance_settings,
                                      warp_settings=warp_settings,
                                      warp_origin=warp_origin,
-                                     adaptance_settings=adaptance_settings,
-                                     peak_menu=peak_menu,
+                                     toning_settings=toning_settings,
                                      output_settings=output_settings,
                                      toggle_output=toggle_output,
                                      end_inspection=end_inspection)

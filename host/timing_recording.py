@@ -152,10 +152,10 @@ def _compositor_bake_state(node):
         "bake_image_metadata": (None if image is None else {
             key: image.get(key)
             for key in (
-                "_pg_next_bake_schema", "_pg_next_bake_domain",
-                "_pg_next_bake_operation", "_pg_next_bake_width",
-                "_pg_next_bake_height", "_pg_next_bake_signature",
-                "_pg_next_bake_source_verification",
+                "_pg_bake_schema", "_pg_bake_domain",
+                "_pg_bake_operation", "_pg_bake_width",
+                "_pg_bake_height", "_pg_bake_signature",
+                "_pg_bake_source_verification",
             ) if image.get(key) is not None
         }),
     }
@@ -183,10 +183,10 @@ def _image_snapshot(image):
         "bake_metadata": {
             key: image.get(key)
             for key in (
-                "_pg_next_bake_schema", "_pg_next_bake_domain",
-                "_pg_next_bake_operation", "_pg_next_bake_width",
-                "_pg_next_bake_height", "_pg_next_bake_signature",
-                "_pg_next_bake_source_verification",
+                "_pg_bake_schema", "_pg_bake_domain",
+                "_pg_bake_operation", "_pg_bake_width",
+                "_pg_bake_height", "_pg_bake_signature",
+                "_pg_bake_source_verification",
             ) if image.get(key) is not None
         },
     }

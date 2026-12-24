@@ -11,33 +11,38 @@ from typing import Optional
 import numpy as np
 
 from ..color_core import chroma_slope
-from .prepare import PreparedGrade
-from .warp6 import anchor_matrix
+from . import a02_spec as spec
+from .prepare import PreparedGrade, raw_opponents
+from .warp6 import sectors
 from .grade_bindings import PARAMETER_IMAGE, PARAMETER_ROLE
 from .tables import TEXTURE_WIDTH, readonly
 
 
-PARAMETER_SCHEMA = 25
+PARAMETER_SCHEMA = 26
 PARAMETER_SHAPE = (1, TEXTURE_WIDTH, 4)
 PARAMETER_CONTENT_SIGNATURE = "_perceptual_grade_parameter_content_signature"
 PARAMETER_BUNDLE_SIGNATURE = "_perceptual_grade_parameter_bundle_signature"
-TONE_JET_COUNT = 257
-MATRIX_RED_SLOT = TONE_JET_COUNT
+MATRIX_RED_SLOT = 0
 MATRIX_BLUE_SLOT = MATRIX_RED_SLOT + 1
 MATRIX_NEUTRAL_SLOT = MATRIX_BLUE_SLOT + 1
 TONE_SCALARS_SLOT = MATRIX_NEUTRAL_SLOT + 1
 TONE_DOMAIN_SLOT = TONE_SCALARS_SLOT + 1
-OUTPUT_MATRIX_ROW_0_SLOT = TONE_DOMAIN_SLOT + 1
+TONE_SEGMENT_SLOTS = tuple(range(TONE_DOMAIN_SLOT + 1, TONE_DOMAIN_SLOT + 5))
+TONE_BOUNDS_SLOTS = tuple(range(TONE_SEGMENT_SLOTS[-1] + 1, TONE_SEGMENT_SLOTS[-1] + 5))
+OUTPUT_MATRIX_ROW_0_SLOT = TONE_BOUNDS_SLOTS[-1] + 1
 OUTPUT_MATRIX_ROW_SLOTS = tuple(range(OUTPUT_MATRIX_ROW_0_SLOT,
                                        OUTPUT_MATRIX_ROW_0_SLOT + 3))
 GRADE_FLAGS_SLOT = OUTPUT_MATRIX_ROW_SLOTS[-1] + 1
-ADAPTANCE_TARGET_SLOTS = tuple(range(GRADE_FLAGS_SLOT + 1, GRADE_FLAGS_SLOT + 5))
-APPEARANCE_SCALARS_SLOT = ADAPTANCE_TARGET_SLOTS[-1] + 1
-APPEARANCE_TONE_SLOT = APPEARANCE_SCALARS_SLOT + 1
-WARP_APPEARANCE_SLOT = APPEARANCE_TONE_SLOT + 1
+TONING_ORIGIN_SLOT = GRADE_FLAGS_SLOT + 1
+TONING_TARGET_SLOTS = tuple(range(TONING_ORIGIN_SLOT + 1, TONING_ORIGIN_SLOT + 6))
+APPEARANCE_SCALARS_SLOT = TONING_TARGET_SLOTS[-1] + 1
+WARP_APPEARANCE_SLOT = APPEARANCE_SCALARS_SLOT + 1
 WARP_ANCHOR_SLOTS = tuple(range(WARP_APPEARANCE_SLOT + 1,
-                                WARP_APPEARANCE_SLOT + 13))
-LAST_PARAMETER_SLOT = WARP_ANCHOR_SLOTS[-1]
+                                WARP_APPEARANCE_SLOT + 19))
+WARP_SEGMENT_SLOTS = tuple(range(WARP_ANCHOR_SLOTS[-1] + 1, WARP_ANCHOR_SLOTS[-1] + 13))
+WARP_DENSITY_SLOTS = tuple(range(WARP_SEGMENT_SLOTS[-1] + 1, WARP_SEGMENT_SLOTS[-1] + 13))
+WARP_EXPOSURE_SLOTS = tuple(range(WARP_DENSITY_SLOTS[-1] + 1, WARP_DENSITY_SLOTS[-1] + 7))
+LAST_PARAMETER_SLOT = WARP_EXPOSURE_SLOTS[-1]
 PARAMETER_ROLES = ("parameter",)
 PARAMETER_ROLE_SHAPES = MappingProxyType({"parameter": PARAMETER_SHAPE})
 
@@ -72,24 +77,36 @@ class PreparedParameters:
             raise ValueError("Grade parameter reserved lanes are invalid")
         tone_anchors = data[0, TONE_DOMAIN_SLOT]
         flags = data[0, GRADE_FLAGS_SLOT]
-        if (data[0, TONE_SCALARS_SLOT, 0] < 0.
-                or np.any(data[0, TONE_SCALARS_SLOT, 1:] <= 0.)
-                or np.any(tone_anchors <= 0.)
-                or np.any(np.diff(tone_anchors) <= 0.)
-                or flags[0] not in (0., 1.) or flags[1] <= 0.
-                or flags[2] not in (0., 1.) or flags[3] not in (0., 1.)):
+        if (not 0. <= data[0, TONE_SCALARS_SLOT, 0] <= np.float32(spec.MAX_BLACK)
+                or np.any(tone_anchors <= 0.) or np.any(np.diff(tone_anchors) <= 0.)
+                or np.any(data[0, TONE_SEGMENT_SLOTS, :3] <= 0.)
+                or np.any(data[0, TONE_SEGMENT_SLOTS, 3] != 1.)
+                or np.any(data[0, TONE_BOUNDS_SLOTS, 2:] <= 0.)
+                or np.any(data[0, TONING_ORIGIN_SLOT:TONING_TARGET_SLOTS[-1], 3] <= 0.)
+                or np.any((flags != 0.) & (flags != 1.))):
             raise ValueError("Grade Tone parameters are outside their valid domain")
+        wheel = data[0, WARP_ANCHOR_SLOTS].reshape(6, 3, 4)
+        if (np.any(wheel[:, 0, 1] <= 0.) or abs(wheel[:, 0, 1].sum() - 360.) > .001
+                or np.any(wheel[:, 0, 2] <= 0.) or np.any(wheel[:, 0, 2] >= 1.)
+                or np.any(wheel[:, 1:, :3] <= 0.) or np.any(wheel[:, 2, 3] != 1.)):
+            raise ValueError("Invalid Grade Warp sectors")
+        segment = data[0, WARP_SEGMENT_SLOTS]
+        density = data[0, WARP_DENSITY_SLOTS]
+        if (np.any(segment[:, 1:3] <= 0.) or np.any(segment[:, 3] <= -2.)
+                or np.any(density[:, 0] <= 0.) or np.any(density[:, 0] + density[:, 1] <= 0.)
+                or np.any(data[0, WARP_DENSITY_SLOTS[0]:LAST_PARAMETER_SLOT + 1, 2:] != (0., 1.))):
+            raise ValueError("Invalid Grade Warp coefficients")
         protection, knee, slope, reserved = data[0, WARP_APPEARANCE_SLOT]
-        if (data[0, APPEARANCE_TONE_SLOT, 3] not in (0., 1.)
-                or not np.float32(.05) <= protection <= 1. or reserved != 1.):
-            raise ValueError("Grade parameter flags are invalid")
-        strength = data[0, APPEARANCE_SCALARS_SLOT, 3]
-        max_knee = chroma_slope.raw_saturation(chroma_slope.LIMITS["saturation_knee"][1])
+        contrast, gain, pivot, strength = data[0, APPEARANCE_SCALARS_SLOT]
+        max_knee = chroma_slope.raw_saturation(spec.LIMITS["saturation_knee"][1])
         # The two factors of the slope constraint round independently in RGBA32F.
-        if (not 0. <= strength <= 4. or not 0. <= knee <= np.float32(max_knee)
-                or abs(slope) > 1. or abs(float(slope) * float(knee)) > .9 + np.finfo(np.float32).eps
-                or (strength > 0. and data[0, APPEARANCE_TONE_SLOT, 3] == 0.)):
-            raise ValueError("Grade chroma compression parameters are outside their valid domain")
+        if (not np.float32(.05) <= protection <= 1. or reserved != 1.
+                or contrast <= 0. or gain <= 0. or pivot <= 0.
+                or not 0. <= strength <= np.float32(spec.MAX_STRENGTH)
+                or not 0. <= knee <= np.float32(max_knee)
+                or abs(slope) > 1.
+                or abs(float(slope) * float(knee)) > spec.MAX_SLOPE_KNEE + np.finfo(np.float32).eps):
+            raise ValueError("Grade Appearance parameters are outside their valid domain")
         output_rows = data[0, OUTPUT_MATRIX_ROW_SLOTS, :3].astype(np.float64)
         neutral_gain = data[0, OUTPUT_MATRIX_ROW_SLOTS, 3].astype(np.float64)
         row_sum = np.sum(output_rows, axis=1)
@@ -225,22 +242,10 @@ def prepare_parameters(prepared: PreparedGrade) -> PreparedParameters:
     """Pack the complete Grade snapshot into the single parameter image."""
     if not isinstance(prepared, PreparedGrade):
         raise TypeError("Grade parameters require a PreparedGrade")
-    table = prepared.table
-    if (table is None or table.cells != TONE_JET_COUNT - 1
-            or table.pixels.shape != PARAMETER_SHAPE
-            or table.jets.shape != (TONE_JET_COUNT, 3)
-            or table.jets.dtype != np.float32):
-        raise ValueError("Grade parameters require the complete 256-cell Tone table")
-    if (not np.isfinite(table.jets).all()
-            or not np.array_equal(table.pixels[0, :TONE_JET_COUNT, :3], table.jets)):
-        raise ValueError("Grade Tone pixels and endpoint jets disagree")
-
     pixels = np.zeros(PARAMETER_SHAPE, dtype=np.float32)
     pixels[..., 3] = 1.
-    settings = prepared
     try:
         with np.errstate(over="raise", invalid="raise"):
-            pixels[0, :TONE_JET_COUNT, :3] = table.jets
             matrix = np.asarray(prepared.linear_to_cones)
             pixels[0, MATRIX_RED_SLOT, :3] = matrix[:, 0]
             pixels[0, MATRIX_BLUE_SLOT, :3] = matrix[:, 2]
@@ -249,14 +254,19 @@ def prepare_parameters(prepared: PreparedGrade) -> PreparedParameters:
             )
             tone = prepared.tone
             pixels[0, TONE_SCALARS_SLOT] = (
-                tone.black, tone.span, tone.slope, tone.high
+                tone.settings.merged_black_level, tone.settings.color_follows_contrast,
+                tone.settings.tone_tangent_stops, tone.settings.shadow_contrast,
             )
-            pixels[0, TONE_DOMAIN_SLOT] = tuple(
-                prepared.tone.target[index] for index in (1, 2, 3, 4)
-            )
+            pixels[0, TONE_DOMAIN_SLOT] = tone.source[1:] * 100.
+            for i, slot in enumerate(TONE_SEGMENT_SLOTS):
+                pixels[0, slot, :3] = tone.rates[i], tone.slopes[i], tone.slopes[i + 1]
+            src, dst = tone.source * 100., tone.target * 100.
+            pixels[0, TONE_BOUNDS_SLOTS] = np.column_stack((
+                src[:-1], dst[:-1], np.diff(src), np.diff(dst),
+            ))
             pixels[0, GRADE_FLAGS_SLOT] = (
-                float(tone.active), table.domain,
-                float(prepared.identity_grade), float(prepared.space == "ACEScg"),
+                float(tone.active), float(prepared.warp.rotates),
+                float(prepared.identity_grade), float(prepared.warp.scales),
             )
             output_matrix = np.asarray(prepared.from_cones)
             if output_matrix.shape != (3, 3) or not np.isfinite(output_matrix).all():
@@ -266,32 +276,39 @@ def prepare_parameters(prepared: PreparedGrade) -> PreparedParameters:
                 math.fsum(float(value) for value in row) for row in output_matrix
             ) / 3.
             pixels[0, OUTPUT_MATRIX_ROW_SLOTS, 3] = neutral_gain
-            targets = np.asarray(settings.adaptance.targets, dtype=np.float64)
-            target_pixels = np.zeros((4, 4), dtype=np.float64)
-            target_pixels[:, :2] = targets
-            target_pixels[:, 3] = 1.
-            pixels[0, ADAPTANCE_TARGET_SLOTS] = target_pixels
-
-            appearance = settings.appearance
+            # One texel holds each raw opponent target, its lightness and
+            # the reciprocal width of the interval departing this knot.
+            pixels[0, TONING_TARGET_SLOTS, :2] = raw_opponents(prepared.toning.targets)
+            pixels[0, TONING_TARGET_SLOTS, 2] = spec.TONING_J
+            pixels[0, TONING_ORIGIN_SLOT:TONING_TARGET_SLOTS[-1], 3] = 1./np.diff((0., *spec.TONING_J))
+            appearance = prepared.appearance
             pixels[0, APPEARANCE_SCALARS_SLOT] = (
-                appearance.saturation_contrast, appearance.saturation_pivot, appearance.tone_crossover,
-                appearance.chroma_compression_strength,
+                appearance.saturation_contrast, 2.**appearance.saturation_stops,
+                chroma_slope.raw_saturation(spec.PIVOT), appearance.sqrt_chroma_compression_strength,
             )
-            pixels[0, APPEARANCE_TONE_SLOT] = (
-                appearance.shadow_chroma, appearance.highlight_chroma,
-                appearance.tone_crossover_width, float(appearance.active),
-            )
-
-            warp = settings.warp
             pixels[0, WARP_APPEARANCE_SLOT] = (
-                warp.neutral_protection, chroma_slope.raw_saturation(appearance.saturation_knee),
+                prepared.warp.neutral_protection, chroma_slope.raw_saturation(appearance.saturation_knee),
                 appearance.compression_slope, 1.,
             )
-            for index, slot in enumerate(WARP_ANCHOR_SLOTS[::2]):
-                # Both directions interpolate the same certified transform.
-                # The inverse also needs each sector's destination hue.
-                pixels[0, slot] = (warp.exposure_stops[index], warp.radial_hue_offset[index], 0., 1.)
-                pixels[0, slot + 1] = anchor_matrix(warp, index).ravel()
+            wheel = sectors(prepared.warp)
+            pixels[0, WARP_ANCHOR_SLOTS] = wheel.reshape(-1, 4)
+            # The inverse uses destination-sector boundaries. In the forward
+            # direction all twelve source intervals have equal width, so we
+            # can address their exact polynomial coefficients directly.
+            offset, gap, split, ev = wheel[:, 0].T
+            widths = gap[:, None] * np.column_stack((split, 1. - split))
+            origins = np.column_stack((offset, offset + widths[:, 0] - 30.))
+            rates = widths / 30.
+            left = wheel[:, 1, :2] / rates
+            curvature = left + wheel[:, 1, 1:3] / rates - 2.
+            pixels[0, WARP_SEGMENT_SLOTS] = np.stack((
+                np.deg2rad(origins), np.deg2rad(widths), left, curvature,
+            ), axis=-1).reshape(-1, 4)
+            density = wheel[:, 2, :3]
+            pixels[0, WARP_DENSITY_SLOTS, :2] = np.stack((
+                density[:, :2], np.diff(density),
+            ), axis=-1).reshape(-1, 2)
+            pixels[0, WARP_EXPOSURE_SLOTS, :2] = np.column_stack((ev, wheel[:, 1, 3] - ev))
     except (FloatingPointError, OverflowError) as error:
         raise ValueError("Grade parameters are not representable as float32") from error
     return PreparedParameters(pixels)

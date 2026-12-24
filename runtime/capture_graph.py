@@ -437,7 +437,7 @@ def _image_state(host, image, *, full):
         str(image.colorspace_settings.name), str(image.alpha_mode),
         packed is not None, int(getattr(packed, "size", 0)) if packed is not None else None,
         _file_observation(host, image),
-        image.get(BAKE_DOMAIN), image.get("_pg_next_bake_operation"),
+        image.get(BAKE_DOMAIN), image.get("_pg_bake_operation"),
     )
     return state, width, height
 

@@ -26,7 +26,7 @@ from bpy.props import (
 from ...color_core import chroma_slope
 from ...kernel import (
     LinearSettings,
-    AdaptanceSettings,
+    ToningSettings,
     AppearanceSettings,
     OutputSettings,
     Warp6Settings,
@@ -68,10 +68,11 @@ from ...kernel.grade_parameters import (
 from .stack.lut_gpu import PreparedStack as _PreparedStack
 from .stack.lut_helper import StackHelperBackend
 from ...kernel.lut import STACK_COMPOSITION_SCHEMA, STACK_INVERSE_SCHEMA
+from ...kernel.a02_spec import HUES, TONING_NAMES
 from ...kernel.settings import D65, SPACES, StackEntrySettings, split_stack_entries, stack_directions
 from ...kernel.tone_ui import (
-    BLACK_COMPRESSION_LIMITS, TONE_DEFAULTS, TONE_FIELDS,
-    TONE_LEVEL_FIELDS, TONE_LIMITS, TONE_PEAKS, clamp_tone_anchor,
+    TONE_SHAPE_LIMITS, TONE_DEFAULTS, TONE_FIELDS,
+    TONE_LEVEL_FIELDS, TONE_LIMITS, clamp_tone_anchor,
 )
 from ...kernel.grade_ui import (
     GRADE_DEFAULTS as _GRADE_UI_DEFAULTS,
@@ -79,7 +80,7 @@ from ...kernel.grade_ui import (
     GRADE_FIELDS as _ALL_GRADE_FIELDS,
     OUTPUT_FIELDS as _OUTPUT_FIELDS, OUTPUT_DEFAULTS, OUTPUT_INPUTS,
     WARP_ANCHOR_FIELDS as _WARP_ANCHOR_FIELDS,
-    ADAPTANCE_FIELDS as _ADAPTANCE_FIELDS,
+    TONING_FIELDS as _TONING_FIELDS,
 )
 from ...kernel.settings import APPEARANCE_LIMITS, OUTPUT_LIMITS
 from .policy import node as node_policy
@@ -173,7 +174,7 @@ _frame_reconcile_scenes = {}
 _compositor_probe_wrapper_leases = {}
 _playback_sessions = {}
 _playback_serial = count(1)
-_KERNEL_SCHEMA = 27
+_KERNEL_SCHEMA = 28
 _KERNEL_KIND = "_perceptual_grade_kernel"
 _KERNEL_SIGNATURE = "_perceptual_grade_signature"
 _KERNEL_QUALITY = "_perceptual_grade_quality"
@@ -211,24 +212,24 @@ _LINEAR_DEFAULTS = {
 }
 
 _TONE_FIELDS = TONE_FIELDS
-_ANIMATABLE_TONE_FIELDS = tuple(name for name in _TONE_FIELDS if name != "peak_nits")
-_GIZMO_TONE_FIELDS = (*TONE_LEVEL_FIELDS, "fit")
-_ADAPTANCE_TONES = ("shadows", "midtones", "white", "highlights")
+_ANIMATABLE_TONE_FIELDS = _TONE_FIELDS
+_GIZMO_TONE_FIELDS = _TONE_FIELDS
+_TONING_TONES = TONING_NAMES
 _WARP_GESTURE_PAIRS = {
     tuple(f"warp_{field}_{anchor}" for field in pair)
     for anchor in range(6)
-    for pair in (("radial_spread", "radial_hue_offset"),
-                 ("perpendicular_spread", "perpendicular_hue_offset"))
+    for pair in (("radial_density", "radial_hue_offset"),
+                 ("midpoint_density", "midpoint_hue"))
 }
-_ADAPTANCE_GESTURE_PAIRS = {
-    (f"adaptance_a_{tone}", f"adaptance_b_{tone}") for tone in range(len(_ADAPTANCE_TONES))
+_TONING_GESTURE_PAIRS = {
+    (f"toning_a_{tone}", f"toning_b_{tone}") for tone in range(len(_TONING_TONES))
 }
 _WARP_SHAPE_FIELDS = {
     f"warp_{field}_{anchor}": (field, anchor)
     for field in FIELD_RANGES if field != "exposure_stops"
     for anchor in range(len(ANCHOR_DEGREES))
 }
-_GIZMO_COLOR_FIELDS = (_WARP_GESTURE_PAIRS | _ADAPTANCE_GESTURE_PAIRS
+_GIZMO_COLOR_FIELDS = (_WARP_GESTURE_PAIRS | _TONING_GESTURE_PAIRS
                        | {(name,) for name in ("warp_neutral_protection", *_WARP_ANCHOR_FIELDS,
                                                 *_APPEARANCE_FIELDS)})
 _GRADE_FIELDS = _ALL_GRADE_FIELDS
@@ -568,13 +569,6 @@ def _warp_settings(settings):
                      for anchor in range(6))
         for field in FIELD_RANGES
     }
-    # Files and keyframes authored with the former one-stop range can
-    # supply out-of-range values. Bound the evaluated snapshot only.
-    low, high = FIELD_RANGES["exposure_stops"]
-    anchors["exposure_stops"] = tuple(
-        min(high, max(low, value)) if math.isfinite(value) else value
-        for value in anchors["exposure_stops"]
-    )
     return Warp6Settings(
         **anchors,
         neutral_protection=_rna_bounded_float(settings.warp_neutral_protection, (.05, 1.)),
@@ -790,7 +784,7 @@ def _linear_owner_for_node(node):
     return node if _is_per_node_grade_node(node) else None
 
 
-def _peak_owner_for_node(node):
+def _tone_owner_for_node(node):
     if _is_stack_node(node):
         return _stack_active_grade(node)
     return _linear_owner_for_node(node)
@@ -822,11 +816,7 @@ def _scope_grade_settings(node, frame=None, context=None, inspect_output=False):
     if inspect_output and owner is not None:
         return _grade_settings(owner, space)
     if node.mute or getattr(node, "pg_use_bake", False):
-        # The capture already contains the displayed pixels. The selected
-        # peak sets the scope axes even when the editable Grade is bypassed.
-        tone = (ToneSettings() if owner is None else
-                ToneSettings(peak_nits=int(_tone_controls(owner).peak_nits)))
-        return Settings(space=space, tone=tone)
+        return Settings(space=space)
     return Settings(space=space) if owner is None else _grade_settings(owner, space)
 
 
@@ -901,11 +891,11 @@ def _scope_warp_origin(node):
     return _WarpOrigin.capture(settings)
 
 
-def _scope_adaptance_settings(node):
-    """Return the authoritative Adaptance settings used by the Warp Gizmo."""
+def _scope_toning_settings(node):
+    """Return the authoritative Toning settings used by the Warp Gizmo."""
     _owner, settings = _grade_settings_for_node(node)
     if settings is None:
-        return AdaptanceSettings()
+        return ToningSettings()
     return _nonlinear_settings(settings)[1]
 
 
@@ -926,7 +916,7 @@ def _signature(kind, values, working_space):
     return hashlib.sha256(payload).hexdigest()
 
 
-def _tone_input_nits(settings):
+def _tone_input_ev(settings):
     # RNA stores binary32 controls; recover exact declared defaults and endpoints.
     return tuple(_rna_bounded_float(getattr(settings, name), (TONE_DEFAULTS[name], *limits))
                  for name, limits in zip(TONE_LEVEL_FIELDS, TONE_LIMITS))
@@ -934,8 +924,9 @@ def _tone_input_nits(settings):
 
 def _tone_settings(settings):
     return ToneSettings(
-        input_nits=_tone_input_nits(settings), fit=settings.fit, peak_nits=int(settings.peak_nits),
-        black_compression_nits=settings.black_compression_nits,
+        input_ev=_tone_input_ev(settings),
+        **{name: _rna_bounded_float(getattr(settings, name), limits)
+           for name, limits in TONE_SHAPE_LIMITS.items()},
     )
 
 
@@ -956,24 +947,23 @@ def _output_settings(settings):
 
 
 def _nonlinear_settings(settings):
-    # F-curves evaluate scalar channels independently. Project the complete
-    # frame once all channels have arrived, without rewriting the animation.
+    # Validate all animation channels together. Reject a folded frame without rewriting keys.
     warp = project_warp(_warp_settings(settings))
-    targets = tuple(tuple(float(getattr(settings, f"adaptance_{axis}_{row}"))
-                        for axis in ("a", "b")) for row in range(4))
-    adaptance = AdaptanceSettings(targets=targets)
+    targets = tuple(tuple(float(getattr(settings, f"toning_{axis}_{row}"))
+                        for axis in ("a", "b")) for row in range(5))
+    toning = ToningSettings(targets=targets)
     appearance = AppearanceSettings(**{
         name: _rna_bounded_float(getattr(settings, name), (_GRADE_DEFAULTS[name], *limits))
         for name, limits in APPEARANCE_LIMITS.items()
     })
-    return warp, adaptance, appearance
+    return warp, toning, appearance
 
 
 def _raw_grade_settings(owner, working_space):
-    warp, adaptance, appearance = _nonlinear_settings(_grade_controls(owner))
+    warp, toning, appearance = _nonlinear_settings(_grade_controls(owner))
     return Settings(linear=_linear_settings(_linear_controls(owner)),
                     tone=_tone_settings(_tone_controls(owner)), warp=warp,
-                    adaptance=adaptance, appearance=appearance,
+                    toning=toning, appearance=appearance,
                     space=working_space)
 
 
@@ -986,20 +976,15 @@ def _snapshot_values(settings):
         settings = Settings(linear=settings)
     linear = settings.linear
     tone = settings.tone
-    warp, adaptance, appearance = settings.warp, settings.adaptance, settings.appearance
+    warp, toning, appearance = settings.warp, settings.toning, settings.appearance
     return tuple(float(value).hex() for value in (
         linear.exposure, *linear.source_xy,
         -linear.balance[0], -linear.balance[1],
         *linear.spread, *linear.heading,
-        *tone.input_nits, tone.fit, tone.reference_nits, tone.peak_nits,
-        tone.black_compression_nits,
-        *warp.exposure_stops,
-        *(value for row in warp.radial_spread for value in (row,)),
-        *(value for row in warp.radial_hue_offset for value in (row,)),
-        *(value for row in warp.perpendicular_spread for value in (row,)),
-        *(value for row in warp.perpendicular_hue_offset for value in (row,)),
+        *tone.input_ev, *(getattr(tone, name) for name in TONE_SHAPE_LIMITS),
+        *(value for field in FIELD_RANGES for value in warp.field(field)),
         warp.neutral_protection,
-        *(value for pair in adaptance.targets for value in pair),
+        *(value for pair in toning.targets for value in pair),
         *(getattr(appearance, name) for name in APPEARANCE_LIMITS),
     ))
 
@@ -2065,7 +2050,7 @@ def _publication_signature(record, prepared):
         linear=prepared.linear.settings,
         tone=prepared.tone.settings,
         warp=prepared.warp,
-        adaptance=prepared.adaptance,
+        toning=prepared.toning,
         appearance=prepared.appearance,
         space=prepared.space,
     )
@@ -3708,9 +3693,9 @@ def _color_gesture_entry(node):
 
 
 def _begin_color_gesture(window_key, node, fields):
-    """Bind one Adaptance a/b pair to its settings owner."""
+    """Bind one Toning a/b pair to its settings owner."""
     fields = tuple(fields)
-    if fields not in _ADAPTANCE_GESTURE_PAIRS:
+    if fields not in _TONING_GESTURE_PAIRS:
         raise ValueError("Invalid Warp gesture fields")
     if not _is_output_node(node):
         return None
@@ -3827,7 +3812,7 @@ def _color_gesture_is_current(window_key, token, node):
 
 
 def _edit_gizmo_gesture(window_key, token, node, values, *, warp_point=None,
-                        perpendicular_side=None, rebase=False):
+                        rebase=False):
     if not _color_gesture_is_current(window_key, token, node):
         return False
     gesture = _color_gestures[token]
@@ -3846,20 +3831,19 @@ def _edit_gizmo_gesture(window_key, token, node, values, *, warp_point=None,
             values = project_source_white(values)
         elif fields[0] in TONE_LEVEL_FIELDS:
             values = (clamp_tone_anchor(
-                _tone_input_nits(controls), TONE_LEVEL_FIELDS.index(fields[0]), values[0],
+                _tone_input_ev(controls), TONE_LEVEL_FIELDS.index(fields[0]), values[0],
             ),)
         else:
             limits = tuple(controls.bl_rna.properties[name] for name in fields)
             values = tuple(max(prop.hard_min, min(prop.hard_max, value))
                            for prop, value in zip(limits, values))
-        values = ((round(values[0]),) if fields == ("fit",)
-                  else tuple(float(np.float32(value)) for value in values))
+        values = tuple(float(np.float32(value)) for value in values)
     elif gesture.stage == "output":
         low, high = OUTPUT_LIMITS[fields[0]]
         values = (float(np.float32(min(high, max(low, values[0])))),)
     _dispatch_gesture(gesture_policy.Event(
         "edit_color_pair", window_id=window_key, gesture_token=token, color_values=values,
-        warp_point=warp_point, perpendicular_side=perpendicular_side, rebase=rebase,
+        warp_point=warp_point, rebase=rebase,
     ))
     return True
 
@@ -3876,7 +3860,7 @@ def _end_color_gesture(window_key, token, node):
 
 
 def _write_color_gesture(gesture, values, *, token=None, warp_point=None,
-                         perpendicular_side=None, rebase=False):
+                         rebase=False):
     try:
         if gesture.stage == "output":
             settings, changed = gesture.owner, _output_changed
@@ -3902,7 +3886,7 @@ def _write_color_gesture(gesture, values, *, token=None, warp_point=None,
         anchor = anchors[0]
         if warp_point is not None:
             projected = warp_geometry.project_handle(origin.warp, anchor, warp_point,
-                                                     perpendicular_side)
+                                                     midpoint=names[0] == "midpoint_density")
         elif len(active_fields) == 1:
             projected = project_warp(origin.warp, active_field=names[0], active_index=anchor,
                                      requested=values[0])
@@ -3911,7 +3895,10 @@ def _write_color_gesture(gesture, values, *, token=None, warp_point=None,
                                           requested=values)
         writes = origin.writes(projected)
     else:
-        if active_fields[0] in _ADAPTANCE_FIELDS:
+        if active_fields[0] in ("saturation_knee", "compression_slope"):
+            project = _slope_authoring_transform(active_fields[0])
+            values = (project(settings, float(np.float32(values[0])), None, False),)
+        if active_fields[0] in _TONING_FIELDS:
             values = tuple(
                 max(settings.bl_rna.properties[name].hard_min,
                     min(settings.bl_rna.properties[name].hard_max, value))
@@ -4096,7 +4083,7 @@ def _consume_gesture_effects(effects):
             if gesture is not None:
                 _write_color_gesture(
                     gesture, action.color_values, token=action.gesture_token,
-                    warp_point=action.warp_point, perpendicular_side=action.perpendicular_side,
+                    warp_point=action.warp_point,
                     rebase=action.rebase,
                 )
     flush_refresh()
@@ -5160,30 +5147,6 @@ def _grade_settings_changed(settings, _context):
         _reset_grade_controls(settings)
 
 
-def _peak_changed(settings, context):
-    _select_peak(settings, settings.peak_nits, context, peak_changed=True)
-
-
-def _select_peak(settings, peak_nits, context, *, peak_changed=False):
-    if settings.as_pointer() in _syncing or _frame_change_active:
-        return False
-    needs_assignment = settings.peak_nits != peak_nits
-    highlight = clamp_tone_anchor(
-        _tone_input_nits(settings), TONE_LEVEL_FIELDS.index("input_highlights"), float(peak_nits),
-    )
-    highlight = float(np.float32(highlight))
-    highlight_changed = settings.input_highlights != highlight
-    if not (peak_changed or needs_assignment or highlight_changed):
-        return False
-    with _suspend(settings):
-        if needs_assignment:
-            settings.peak_nits = peak_nits
-        if highlight_changed:
-            settings.input_highlights = highlight
-    _tone_changed(settings, context)
-    return True
-
-
 def _per_node_grade_changed(node):
     if _frame_change_active:
         return
@@ -5203,8 +5166,8 @@ def _tone_anchor_changed(index):
         if holder is None:
             return
         name = TONE_LEVEL_FIELDS[index]
-        input_nits = _tone_input_nits(settings)
-        value = float(np.float32(clamp_tone_anchor(input_nits, index, input_nits[index])))
+        input_ev = _tone_input_ev(settings)
+        value = float(np.float32(clamp_tone_anchor(input_ev, index, input_ev[index])))
         if value != getattr(settings, name):
             with _suspend(settings):
                 setattr(settings, name, value)
@@ -5325,11 +5288,6 @@ def _linear_setting_properties(*, animatable):
     }
 
 
-def _tone_peak_items():
-    return [(str(peak), localization.native(f"tone.peak.{peak}"), "")
-            for peak in TONE_PEAKS]
-
-
 def _tone_setting_properties(*, animatable):
     fields = {
         name: _float_setting(
@@ -5339,29 +5297,11 @@ def _tone_setting_properties(*, animatable):
         )
         for index, name in enumerate(TONE_LEVEL_FIELDS)
     }
-    fields.update({
-        "fit": IntProperty(
-            name=localization.native("property.fit"),
-            translation_context=localization.CONTEXT,
-            description=localization.native("tooltip.fit"),
-            default=0, min=-2, max=2,
-            options={"ANIMATABLE"} if animatable else set(),
-            update=_tone_changed,
-        ),
-        "peak_nits": EnumProperty(
-            name=localization.native("property.peak"),
-            translation_context=localization.CONTEXT,
-            description=localization.native("tooltip.peak"),
-            default="1000",
-            items=_tone_peak_items(),
-            options=set(), update=_peak_changed,
-        ),
-    })
-    fields["black_compression_nits"] = _float_setting(
-        "property.black_compression_nits", TONE_DEFAULTS["black_compression_nits"],
-        *BLACK_COMPRESSION_LIMITS, 3,
-        _tone_changed, animatable=animatable,
-    )
+    for name, limits in TONE_SHAPE_LIMITS.items():
+        fields[name] = _float_setting(
+            "property." + name, TONE_DEFAULTS[name], *limits, 3,
+            _tone_changed, animatable=animatable,
+        )
     return fields
 
 
@@ -5390,11 +5330,11 @@ def _grade_setting_properties(*, animatable):
         "property.warp_neutral_protection", Warp6Settings.neutral_protection,
         0.05, 1.0, 2, _grade_settings_changed, animatable=animatable, step=1,
     )
-    for tone in range(4):
+    for tone in range(5):
         for axis in ("a", "b"):
-            name = f"adaptance_{axis}_{tone}"
+            name = f"toning_{axis}_{tone}"
             fields[name] = _float_setting(
-                "property.adaptance_" + axis, 0.0, -100.0, 100.0, 1,
+                "property.toning_" + axis, 0.0, -100.0, 100.0, 1,
                 _grade_settings_changed, animatable=animatable, step=10,
             )
     for field, (minimum, maximum) in FIELD_RANGES.items():
@@ -5417,10 +5357,9 @@ def _grade_setting_properties(*, animatable):
     defaults = AppearanceSettings()
     for name, (minimum, maximum) in APPEARANCE_LIMITS.items():
         options = {}
-        if name in chroma_slope.LIMITS:
+        if name in ("compression_slope", "saturation_knee"):
             options["step"] = 1
-            if name != "chroma_compression_strength":
-                options["set_transform"] = _slope_authoring_transform(name)
+            options["set_transform"] = _slope_authoring_transform(name)
         fields[name] = _float_setting(
             "property." + name, getattr(defaults, name), minimum, maximum, 3,
             _grade_settings_changed, animatable=animatable, **options,
@@ -5551,27 +5490,14 @@ def _draw_stack_settings(node, layout):
 def _draw_tone_settings(node, layout):
     is_stack = _is_stack_node(node)
     layout.context_pointer_set("pg_stack_node" if is_stack else "pg_node", node)
-    owner = _peak_owner_for_node(node)
+    owner = _tone_owner_for_node(node)
     if is_stack and owner is None:
         return
     settings = _tone_controls(owner if owner is not None else node)
     column = layout.column()
     column.enabled = owner is not None
-    column.prop(settings, "black_compression_nits", slider=True)
-    for field in TONE_LEVEL_FIELDS:
+    for field in TONE_FIELDS:
         column.prop(settings, field, slider=True)
-    column.prop(settings, "fit", slider=True)
-    peak_row = column.row()
-    peak_row.operator_context = "INVOKE_DEFAULT"
-    value = localization.tr(f"tone.peak.{settings.peak_nits}")
-    peak_operator = peak_row.operator(
-        PG_OT_gizmo_set_peak.bl_idname,
-        text=localization.tr("gizmo.peak", value=value),
-        icon="DOWNARROW_HLT",
-    )
-    if owner is not None:
-        peak_operator.node_pointer = str(node.as_pointer())
-        peak_operator.owner_pointer = str(owner.as_pointer())
     column.label(text=localization.tr("label.reference"))
     column.operator(PG_OT_reset_tone.bl_idname, icon="LOOP_BACK")
 
@@ -5605,20 +5531,23 @@ def _draw_warp_settings(node, layout):
         box = column.box()
         box.label(text=localization.tr("property.warp_" + field))
         grid = box.grid_flow(row_major=True, columns=-2, even_columns=True, align=True)
-        for anchor, degrees in enumerate(ANCHOR_DEGREES):
-            grid.prop(settings, f"warp_{field}_{anchor}", text=f"{degrees:.0f}°", slider=True)
+        for anchor, hue in enumerate(HUES):
+            label = localization.tr("hue." + hue)
+            if field.startswith("midpoint_"):
+                label += "–" + localization.tr("hue." + HUES[(anchor + 1) % 6])
+            grid.prop(settings, f"warp_{field}_{anchor}", text=label, slider=True)
 
 
-def _draw_adaptance_settings(node, layout):
+def _draw_toning_settings(node, layout):
     settings, column = _grade_settings_panel(node, layout)
     if column is None:
         return
-    for tone, tone_name in enumerate(_ADAPTANCE_TONES):
+    for tone, tone_name in enumerate(_TONING_TONES):
         box = column.box()
         box.label(text=localization.tr("tone." + tone_name))
         row = box.row(align=True)
-        row.prop(settings, f"adaptance_a_{tone}", text="a", slider=True)
-        row.prop(settings, f"adaptance_b_{tone}", text="b", slider=True)
+        row.prop(settings, f"toning_a_{tone}", text="a", slider=True)
+        row.prop(settings, f"toning_b_{tone}", text="b", slider=True)
 
 
 def _draw_appearance_settings(node, layout):
@@ -6193,78 +6122,6 @@ class PG_OT_reset_tone(bpy.types.Operator):
         return {"FINISHED"}
 
 
-class PG_OT_gizmo_set_peak(bpy.types.Operator):
-    bl_idname = "perceptual_grade.gizmo_set_peak"
-    bl_label = localization.native("property.peak")
-    bl_description = localization.native("tooltip.peak")
-    bl_translation_context = localization.CONTEXT
-    bl_options = {"INTERNAL", "UNDO"}
-
-    peak_nits: EnumProperty(items=_tone_peak_items(), options={"SKIP_SAVE"})
-    node_pointer: StringProperty(options={"HIDDEN", "SKIP_SAVE"})
-    owner_pointer: StringProperty(options={"HIDDEN", "SKIP_SAVE"})
-
-    def _target(self, context):
-        try:
-            node = _output_node_from_context(context)
-            owner = _peak_owner_for_node(node)
-            if owner is None or not node.select:
-                return None
-            has_node = bool(self.node_pointer)
-            has_owner = bool(self.owner_pointer)
-            if has_node != has_owner:
-                return None
-            if has_node and (str(node.as_pointer()) != self.node_pointer
-                             or str(owner.as_pointer()) != self.owner_pointer):
-                return None
-        except ReferenceError:
-            return None
-        return node, owner
-
-    def invoke(self, context, _event):
-        if self.properties.is_property_set("peak_nits"):
-            return self.execute(context)
-        target = self._target(context)
-        if target is None:
-            return {"CANCELLED"}
-        _show_gizmo_peak_menu(context, target[0])
-        return {"FINISHED"}
-
-    def execute(self, context):
-        target = self._target(context)
-        if target is None:
-            return {"CANCELLED"}
-        _node, owner = target
-        _select_peak(_tone_controls(owner), self.peak_nits, context)
-        if context.area is not None:
-            context.area.tag_redraw()
-        return {"FINISHED"}
-
-
-def _show_gizmo_peak_menu(context, node):
-    owner = _peak_owner_for_node(node)
-    if owner is None:
-        return
-    node_pointer = str(node.as_pointer())
-    owner_pointer = str(owner.as_pointer())
-    selected = _tone_controls(owner).peak_nits
-
-    def draw(menu, _context):
-        menu.layout.operator_context = "EXEC_DEFAULT"
-        for peak in TONE_PEAKS:
-            value = str(peak)
-            icon = "RADIOBUT_ON" if value == selected else "RADIOBUT_OFF"
-            operator = menu.layout.operator(
-                PG_OT_gizmo_set_peak.bl_idname, icon=icon,
-                text=localization.tr(f"tone.peak.{value}"),
-            )
-            operator.peak_nits = value
-            operator.node_pointer = node_pointer
-            operator.owner_pointer = owner_pointer
-
-    context.window_manager.popup_menu(draw, title=localization.tr("property.peak"))
-
-
 class PG_OT_reset_output(bpy.types.Operator):
     bl_idname = "perceptual_grade.reset_output"
     bl_label = localization.native("operator.reset_output")
@@ -6633,9 +6490,9 @@ class PG_PT_warp(bpy.types.Panel):
             _draw_warp_settings(node, self.layout)
 
 
-class PG_PT_adaptance(bpy.types.Panel):
-    bl_idname = "PG_PT_adaptance"
-    bl_label = localization.native("panel.adaptance")
+class PG_PT_toning(bpy.types.Panel):
+    bl_idname = "PG_PT_toning"
+    bl_label = localization.native("panel.toning")
     bl_space_type = "NODE_EDITOR"
     bl_region_type = "UI"
     bl_category = localization.native("panel.category")
@@ -6650,7 +6507,7 @@ class PG_PT_adaptance(bpy.types.Panel):
     def draw(self, context):
         node = _output_node_from_context(context)
         if _is_output_node(node):
-            _draw_adaptance_settings(node, self.layout)
+            _draw_toning_settings(node, self.layout)
 
 
 class PG_PT_appearance(bpy.types.Panel):
@@ -6739,7 +6596,7 @@ def convert_grade_node(node, target_kind):
     presentation["color"] = tuple(node.color)
     custom = {}
     for key, value in node.items():
-        if (key.startswith(("_perceptual_grade", "_pg_next_bake_"))
+        if (key.startswith(("_perceptual_grade", "_pg_bake_"))
                 or key in node.bl_rna.properties):
             continue
         if hasattr(value, "to_dict"):
@@ -7073,10 +6930,10 @@ def register_scope(create_job, *, scheduler=None):
         linear_settings=_scope_linear_settings, tone_settings=_scope_tone_settings,
         appearance_settings=_scope_appearance_settings,
         warp_settings=_scope_warp_settings, warp_origin=_scope_warp_origin,
-        adaptance_settings=_scope_adaptance_settings,
+        toning_settings=_scope_toning_settings,
         output_settings=_scope_output_settings, toggle_output=_toggle_output,
         end_inspection=_end_inspection,
-        peak_menu=_show_gizmo_peak_menu, timer_router=_host_callbacks,
+        timer_router=_host_callbacks,
         scheduler=scheduler)
 
 
@@ -7170,7 +7027,6 @@ def _register():
         PG_OT_match_white,
         PG_OT_reset_directions,
         PG_OT_reset_tone,
-        PG_OT_gizmo_set_peak,
         PG_OT_reset_output,
         PG_OT_add_grade,
         PG_OT_convert_grade,
@@ -7181,7 +7037,7 @@ def _register():
         PG_PT_linear,
         PG_PT_warp,
         PG_PT_tone,
-        PG_PT_adaptance,
+        PG_PT_toning,
         PG_PT_appearance,
         PG_PT_output,
     )

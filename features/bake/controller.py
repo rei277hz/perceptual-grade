@@ -18,17 +18,17 @@ from ...runtime.publication import PublicationDeferred
 
 
 BAKE_SCHEMA = 2
-BAKE_IMAGE_SCHEMA = "_pg_next_bake_schema"
-BAKE_SOURCE_VERIFICATION = "_pg_next_bake_source_verification"
+BAKE_IMAGE_SCHEMA = "_pg_bake_schema"
+BAKE_SOURCE_VERIFICATION = "_pg_bake_source_verification"
 BAKE_SOURCE_VERIFICATION_VERSION = 1
-BAKE_DOMAIN = "_pg_next_bake_domain"
-BAKE_SIGNATURE = "_pg_next_bake_signature"
-BAKE_OPERATION = "_pg_next_bake_operation"
-BAKE_WIDTH = "_pg_next_bake_width"
-BAKE_HEIGHT = "_pg_next_bake_height"
-BAKE_ERROR = "_pg_next_bake_error"
-BAKE_CONTEXT = "_pg_next_bake_context"
-BAKE_NODE_SIGNATURE = "_pg_next_bake_node_receipt"
+BAKE_DOMAIN = "_pg_bake_domain"
+BAKE_SIGNATURE = "_pg_bake_signature"
+BAKE_OPERATION = "_pg_bake_operation"
+BAKE_WIDTH = "_pg_bake_width"
+BAKE_HEIGHT = "_pg_bake_height"
+BAKE_ERROR = "_pg_bake_error"
+BAKE_CONTEXT = "_pg_bake_context"
+BAKE_NODE_SIGNATURE = "_pg_bake_node_receipt"
 
 
 class BakeController:
@@ -298,9 +298,9 @@ class BakeController:
             (image, BAKE_OPERATION, str(uuid4().hex)),
             (image, BAKE_WIDTH, int(result["width"])),
             (image, BAKE_HEIGHT, int(result["height"])),
-            (image, "_pg_next_bake_uv_map", route.get("uv_map")),
-            (image, "_pg_next_bake_interpolation", "Linear"),
-            (image, "_pg_next_bake_extension", "REPEAT"),
+            (image, "_pg_bake_uv_map", route.get("uv_map")),
+            (image, "_pg_bake_interpolation", "Linear"),
+            (image, "_pg_bake_extension", "REPEAT"),
         )
 
     def _set_image(self, node, image):

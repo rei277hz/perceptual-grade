@@ -1,4 +1,4 @@
-"""Pure layout and vectorscope handle geometry for the Next Grade Gizmo.
+"""Pure layout and vectorscope handle geometry for the Grade Gizmo.
 
 Drawing and pointer handling consume these values so the visual and input
 domains cannot drift apart when the editor is resized or scaled.
@@ -8,9 +8,9 @@ from functools import lru_cache
 import math
 
 from ...kernel.prepare import prepare_tone
-from ...kernel.settings import APPEARANCE_LIMITS
+from ...kernel.settings import APPEARANCE_LIMITS, TONE_LIMITS
 from ...kernel.warp6 import FIELD_RANGES
-from . import appearance_scope, output_geometry, output_scope
+from . import output_geometry, output_scope
 from .tone_scope import peak_j as tone_peak_j
 from .analysis import CHROMA_LIMIT, color_bar_targets
 
@@ -18,25 +18,21 @@ from .analysis import CHROMA_LIMIT, color_bar_targets
 _TARGETS = {label: (cb, cr) for label, cb, cr in color_bar_targets()}
 HANDLE_AXES = {"R": "cr", "C": "cr", "B": "yb", "Y": "yb"}
 BALANCE_SIGNS = {"R": 1., "C": -1., "B": 1., "Y": -1.}
-SLIDER_RANGES = {"exposure": (-6., 6.), "fit": (-2., 2.)}
+TONE_RAILS = ("saturation_stops", "saturation_contrast", "sqrt_chroma_compression_strength",
+              "compression_slope", "tone_tangent_stops", "shadow_contrast",
+              "color_follows_contrast", "merged_black_level")
+SLIDER_RANGES = {"exposure": (-6., 6.), **TONE_LIMITS, **APPEARANCE_LIMITS}
 BALANCE_RANGE = (-2., 2.)
 DEFAULT_LINEAR_SIZE = 300.
 DEFAULT_WARP_SIZE = 340.
-DEFAULT_TONE_SIZE = (500., 340.)
+DEFAULT_TONE_SIZE = (580., 388.)
 DEFAULT_OUTPUT_SIZE = (560., 500.)
 MIN_LINEAR_SIZE = 160.
 MAX_LINEAR_SIZE = 900.
 MIN_TONE_SIZE = (280., 232.)
 MAX_TONE_SIZE = (1200., 900.)
 _RESIZE_GRIP = 8.
-CROSSOVER_HANDLE_RADIUS = 4.
-_CROSSOVER_HIT_RADIUS = CROSSOVER_HANDLE_RADIUS + 1.
-_SATURATION_PIVOT_MIN, _SATURATION_PIVOT_MAX = APPEARANCE_LIMITS["saturation_pivot"]
-_TONE_CROSSOVER_MIN, _TONE_CROSSOVER_MAX = APPEARANCE_LIMITS["tone_crossover"]
-_TONE_CROSSOVER_WIDTH_MIN, _TONE_CROSSOVER_WIDTH_MAX = APPEARANCE_LIMITS["tone_crossover_width"]
-TONE_CROSSOVER_WIDTH_RANGE = (_TONE_CROSSOVER_WIDTH_MIN, _TONE_CROSSOVER_WIDTH_MAX)
-DISTRIBUTION_DRAG_FIELDS = frozenset(("linear_spreads", "saturation_contrast", "shadow_chroma", "highlight_chroma"))
-_APPEARANCE_EDGE_FRACTION = .12
+DISTRIBUTION_DRAG_FIELDS = frozenset(("linear_spreads", "saturation_contrast"))
 _LINEAR_HANDLE_HIT_RADIUS = 7.
 _BALANCE_RAIL_WIDTH = 12.
 _BALANCE_RAIL_HEIGHT = 80.
@@ -76,145 +72,23 @@ def curve_point(rect, source, target, peak_j):
             y + min(1., max(0., target / peak_j)) * height)
 
 
-def saturation_pivot_point(rect, value):
-    """Return the handle position for the stored saturation pivot."""
-    x, y, width, _height = rect
-    return (x + value * width, y)
-
-
-def saturation_pivot_guide_x(rect, appearance):
-    return saturation_pivot_point(rect, appearance.saturation_pivot)[0]
-
-
-def saturation_pivot_hit(rect, appearance, point, scale):
-    """Return the saturation pivot part under the pointer, if any."""
-    handle = saturation_pivot_point(rect, appearance.saturation_pivot)
-    band = _CROSSOVER_HIT_RADIUS * scale
-    if math.dist(point, handle) <= band:
-        return "handle"
-    if (contains(rect, point)
-            and abs(point[0] - saturation_pivot_guide_x(rect, appearance)) <= band):
-        return "segment"
-    return None
-
-
-def drag_saturation_pivot(rect, value, dx):
-    """Move the marker in plot space and return its normalized pivot."""
-    position = value + dx / rect[2]
-    return min(_SATURATION_PIVOT_MAX, max(_SATURATION_PIVOT_MIN, position))
-
-
-def tone_crossover_point(rect, peak_j, value):
-    """Return the marker for a normalized output-neutral J crossover."""
-    x, y, _width, height = rect
-    output = appearance_scope.LIGHTNESS_KNEE * value
-    position = 1. if value >= peak_j else appearance_scope.lightness_position(output, peak_j)
-    return (x, y + float(position) * height), value > peak_j
-
-
-def tone_crossover_width_track(rect, scale):
-    x, y, width, _height = rect
-    margin = 7. * scale
-    return (x + margin, y - 11. * scale,
-            max(0., width - 2. * margin), 8. * scale)
-
-
-def _tone_crossover_width_position(value):
-    if value <= 1.:
-        return .5 * math.log(value / _TONE_CROSSOVER_WIDTH_MIN) / math.log(
-            1. / _TONE_CROSSOVER_WIDTH_MIN,
-        )
-    return .5 + .5 * math.log(value) / math.log(_TONE_CROSSOVER_WIDTH_MAX)
-
-
-def _tone_crossover_width_value(position):
-    position = min(1., max(0., position))
-    if position <= .5:
-        fraction = position * 2.
-        return _TONE_CROSSOVER_WIDTH_MIN * math.exp(
-            fraction * math.log(1. / _TONE_CROSSOVER_WIDTH_MIN),
-        )
-    fraction = (position - .5) * 2.
-    return math.exp(fraction * math.log(_TONE_CROSSOVER_WIDTH_MAX))
-
-
-def tone_crossover_width_point(rect, value, scale):
-    x, y, width, height = tone_crossover_width_track(rect, scale)
-    amount = _tone_crossover_width_position(value)
-    return x + amount * width, y + height * .5
-
-
-def drag_tone_crossover_width(rect, value, dx, scale):
-    width = tone_crossover_width_track(rect, scale)[2]
-    if width <= 0. or dx == 0.:
-        return value
-    start = _tone_crossover_width_position(value)
-    return _tone_crossover_width_value(start + dx / width)
-
-
-def appearance_crossover_at(rect, appearance, peak_j, point, scale):
-    """Resolve the existing Tone and Saturation guide hit zones."""
-    x, y, width, height = rect
-    band = _CROSSOVER_HIT_RADIUS * scale
-    if not contains((x - band, y - band, width + 2 * band, height + 2 * band), point):
-        return None
-    marker, _pinned = tone_crossover_point(
-        rect, peak_j, appearance.tone_crossover,
-    )
-    if math.dist(point, marker) <= band:
-        return "tone_crossover"
-    if saturation_pivot_hit(rect, appearance, point, scale) is not None:
-        return "saturation_pivot"
-    if not contains(rect, point):
-        return None
-    if abs(point[1] - marker[1]) <= band:
-        return "tone_crossover"
+def knee_point(rect, value):
+    x, y, width, _ = rect
+    return x + value * width, y
 
 
 def appearance_control_at(rect, appearance, peak_j, point, scale):
-    """Resolve crossover guides before the tonal strips and saturation halves."""
-    if contains(tone_crossover_width_track(rect, scale), point):
-        return "tone_crossover_width"
-    crossover = appearance_crossover_at(rect, appearance, peak_j, point, scale)
-    if crossover is not None:
-        return crossover
-    x, y, width, _height = rect
-    if not contains(rect, point):
-        return None
-    tone_y = tone_crossover_point(
-        rect, peak_j, appearance.tone_crossover,
-    )[0][1]
-    for field, strip in appearance_gain_strips(rect, tone_y, scale).items():
-        if contains(strip, point):
-            return field
-    saturation_x = saturation_pivot_guide_x(rect, appearance)
-    return "linear_spreads" if point[0] < saturation_x else "saturation_contrast"
-
-
-def appearance_gain_regions(rect, saturation_x, tone_y):
-    """Return the four highlight rectangles bounded by the visible guides."""
+    """The guide moves the compression knee. Each half has a separate drag."""
     x, y, width, height = rect
-    return {
-        "linear_spreads": (x, y, saturation_x - x, height),
-        "saturation_contrast": (saturation_x, y, x + width - saturation_x, height),
-        "shadow_chroma": (x, y, width, tone_y - y),
-        "highlight_chroma": (x, tone_y, width, y + height - tone_y),
-    }
-
-
-def appearance_gain_strips(rect, tone_y, scale):
-    """Return percentage-height edge zones clear of the Tone crossover."""
-    x, y, width, height = rect
-    top = y + height
-    band = _CROSSOVER_HIT_RADIUS * scale
-    strip = height * _APPEARANCE_EDGE_FRACTION
-    strips = {}
-    if tone_y - y > band:
-        strips["shadow_chroma"] = (x, y, width, min(strip, tone_y - y - band))
-    if top - tone_y > band:
-        thickness = min(strip, top - tone_y - band)
-        strips["highlight_chroma"] = (x, top - thickness, width, thickness)
-    return strips
+    handle = knee_point(rect, appearance.saturation_knee)
+    band = 5. * scale
+    if math.dist(point, handle) <= band:
+        return "saturation_knee"
+    if contains(rect, point):
+        if abs(point[0] - handle[0]) <= band:
+            return "saturation_knee"
+        return "linear_spreads" if point[0] < x + .5 * width else "saturation_contrast"
+    return None
 
 
 def drag_linear_spreads(spreads, dx, width):
@@ -227,30 +101,6 @@ def drag_linear_spreads(spreads, dx, width):
     stops = dx / width
     factor = limit if stops >= math.log2(limit) else 2. ** stops
     return tuple(100. * (length * factor - 1.) for length in lengths)
-
-
-def drag_appearance_gain(rect, field, value, dx, appearance):
-    """Map horizontal travel to Saturation Contrast or tonal chroma."""
-    low, high = APPEARANCE_LIMITS[field]
-    if field == "saturation_contrast":
-        width = max(1., rect[2] * (1. - appearance.saturation_pivot))
-        position = math.log(value / low) / math.log(high / low)
-        position = min(1., max(0., position + dx / width))
-        return low * math.exp(position * math.log(high / low))
-    return min(high, max(low, value + dx / rect[2] * (high - low)))
-
-
-def drag_tone_crossover(rect, peak_j, value, dy):
-    """Map vertical plot motion directly to normalized output-neutral J."""
-    if dy == 0.:
-        return value
-    if value >= peak_j and dy > 0.:
-        return value
-    (_marker_x, marker_y), _pinned = tone_crossover_point(rect, peak_j, value)
-    target = (marker_y - rect[1] + dy) / rect[3]
-    output_j = (appearance_scope.lightness_at_position(target, peak_j)
-                / appearance_scope.LIGHTNESS_KNEE)
-    return min(_TONE_CROSSOVER_MAX, max(_TONE_CROSSOVER_MIN, output_j))
 
 
 def tone_anchor_levels(model):
@@ -339,7 +189,7 @@ def layout(stage, width, height, scale=1.0, position=(24.0, 24.0), size=None):
             selector = _rect(controls_x, scope_y + side - 28 * scale,
                              controls_width, 22 * scale)
             selector_gap = 2 * scale
-            selector_width = max(0., (controls_width - 4 * selector_gap) / 5.)
+            selector_width = max(0., (controls_width - 5 * selector_gap) / 6.)
             row_top = selector[1] - 18 * scale
             rows = len(FIELD_RANGES) + 1
             row_height = min(36 * scale, (row_top - py - 27 * scale) / rows)
@@ -348,7 +198,7 @@ def layout(stage, width, height, scale=1.0, position=(24.0, 24.0), size=None):
                 "warp_tones": tuple(_rect(
                     controls_x + index * (selector_width + selector_gap), selector[1],
                     selector_width, selector[3],
-                ) for index in range(5)),
+                ) for index in range(6)),
                 "warp_anchor_title": _rect(controls_x, row_top, controls_width, 14 * scale),
                 "warp_sliders": {
                     field: _rect(controls_x, row_top - (index + 1) * row_height,
@@ -379,19 +229,17 @@ def layout(stage, width, height, scale=1.0, position=(24.0, 24.0), size=None):
         header_y = py + panel_height - 84 * scale
         row_step = min(30 * scale, max(17 * scale, (panel_height - 180 * scale) / 3))
         threshold_x = column_x + 16 * scale
-        value_width = max(0., (column_width - 19 * scale) * .5)
-        limit_x = threshold_x + value_width + 3 * scale
+        value_width = max(0., column_width - 19 * scale)
         output_values = {}
         output_labels = {}
         for index, name in enumerate(output_geometry.HUES):
             baseline = header_y - (17 * scale + index * row_step)
             output_labels[name] = _rect(column_x, baseline - 5 * scale,
                                         13 * scale, 14 * scale)
-            for field, field_x in ((name + "_threshold", threshold_x),
-                                   (name + "_limit", limit_x)):
-                output_values[field] = _rect(field_x, baseline - 5 * scale,
-                                             value_width, 14 * scale)
-        roll_off_track = _rect(column_x, output_labels["yellow"][1] - 33 * scale,
+            output_values[name + "_threshold"] = _rect(
+                threshold_x, baseline - 5 * scale, value_width, 14 * scale,
+            )
+        shared_limit_track = _rect(column_x, output_labels["yellow"][1] - 33 * scale,
                                column_width, 14 * scale)
         result.update({
             "output": _rect(chart_left + (chart_width - plot_width) * .5,
@@ -402,14 +250,12 @@ def layout(stage, width, height, scale=1.0, position=(24.0, 24.0), size=None):
             "output_headers": {
                 "threshold": _rect(threshold_x, header_y - 4 * scale,
                                    value_width, 12 * scale),
-                "limit": _rect(limit_x, header_y - 4 * scale,
-                               value_width, 12 * scale),
             },
             "output_labels": output_labels,
             "output_values": output_values,
-            "roll_off_title": _rect(column_x, roll_off_track[1] + 14 * scale,
+            "shared_limit_title": _rect(column_x, shared_limit_track[1] + 14 * scale,
                                      column_width, 12 * scale),
-            "roll_off": roll_off_track,
+            "shared_limit": shared_limit_track,
             "limit_to_gamut": _rect(inner_x, py + 28 * scale, button_width, 22 * scale),
             "affected_only": _rect(inner_x + button_width + 6 * scale,
                                   py + 28 * scale, button_width, 22 * scale),
@@ -420,26 +266,25 @@ def layout(stage, width, height, scale=1.0, position=(24.0, 24.0), size=None):
         tone_x = inner_x + appearance_column + 14 * scale
         inner_right = inner_x + inner_width
         curve_x = tone_x + 20 * scale
-        curve_y = py + 72 * scale
-        curve_right = inner_right - 34 * scale
+        curve_y = py + 98 * scale
+        curve_right = inner_right - 6 * scale
         curve_top = py + panel_height - 86 * scale
         curve_width = curve_right - curve_x
         curve_height = curve_top - curve_y
         appearance_width = appearance_column - 26 * scale
         appearance_height = curve_height
         title_y = py + panel_height - 58 * scale
-        peak_width = min(116 * scale, inner_right - tone_x - 66 * scale)
-        peak_x = inner_right - peak_width
+        rail_width = (inner_width - 18 * scale) / 4
+        for index, field in enumerate(TONE_RAILS):
+            result[field] = _rect(inner_x + (index % 4) * (rail_width + 6 * scale),
+                                  py + (47 - 22 * (index // 4)) * scale, rail_width, 21 * scale)
         result.update({
             "appearance": _rect(inner_x + 26 * scale, curve_y,
                                 appearance_width, appearance_height),
             "curve": _rect(curve_x, curve_y, curve_width, curve_height),
-            "curve_title": _rect(tone_x, title_y, peak_x - tone_x - 6 * scale, 24 * scale),
-            "peak": _rect(peak_x, title_y, peak_width, 24 * scale),
+            "curve_title": _rect(tone_x, title_y, inner_right - tone_x, 24 * scale),
             "exposure": _rect(curve_x, curve_y - 16 * scale, curve_width, 16 * scale),
             "exposure_track": ((curve_x, curve_y), (curve_right, curve_y)),
-            "fit": _rect(curve_right, curve_y, 34 * scale, curve_height),
-            "fit_track": ((curve_right, curve_y), (curve_right, curve_top)),
         })
     grip = _RESIZE_GRIP * scale
     x, y, panel_width, panel_height = result["rect"]

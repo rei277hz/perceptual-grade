@@ -55,7 +55,6 @@ class Action:
     frame: Optional[float] = None
     color_values: Optional[tuple[float, ...]] = None
     warp_point: Optional[tuple[float, float]] = None
-    perpendicular_side: Optional[int] = None
     rebase: bool = False
 
 
@@ -89,7 +88,6 @@ class Event:
     color_values: Optional[tuple[float, ...]] = None
     color_pair: bool = False
     warp_point: Optional[tuple[float, float]] = None
-    perpendicular_side: Optional[int] = None
     rebase: bool = False
 
 
@@ -396,7 +394,7 @@ def step(state: State, event: Event) -> tuple[State, Effects]:
                 return state, Effects()
             return state, Effects((Action(
                 "write_color_pair", gesture_token=gesture.token, color_values=event.color_values,
-                warp_point=event.warp_point, perpendicular_side=event.perpendicular_side,
+                warp_point=event.warp_point,
                 rebase=event.rebase,
             ),))
         return cancel_color(
