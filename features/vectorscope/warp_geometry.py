@@ -1,4 +1,4 @@
-"""Handle geometry on the compressed modCAM16 saturation disk."""
+"""Handle geometry on the modCAM16 saturation disk."""
 
 from dataclasses import dataclass
 from functools import lru_cache
@@ -6,11 +6,9 @@ import math
 
 import numpy as np
 
-from ...kernel.prepare import saturation_position, saturation_value
-from ...kernel.settings import SATURATION_AXIS_SCALE
+from ...kernel.pg01_spec import TONING_J
 from ...kernel.warp6 import ANCHOR_DEGREES, FIELD_RANGES, project, project_pair
-from .appearance_scope import saturation_coordinates
-from ...kernel.a02_spec import TONING_J
+from .appearance_scope import saturation_coordinates, saturation_position, saturation_value
 
 
 # Keep the target tied to the shared chart equation as it evolves.
@@ -42,7 +40,7 @@ def radial_point(warp, index):
 def _spoke_point(index, spread, hue):
     angle = math.radians(ANCHOR_DEGREES[index] + hue)
     saturation = _REFERENCE_RAW_SATURATION * (1. + .01 * spread)
-    radius = saturation / math.hypot(SATURATION_AXIS_SCALE, saturation)
+    radius = float(saturation_position(saturation))
     return -radius * math.sin(angle), radius * math.cos(angle)
 
 
@@ -81,7 +79,7 @@ def _opponent_direction(point):
     radius = math.hypot(x, y)
     if radius == 0.:
         return 0., np.zeros(2)
-    saturation = saturation_value(min(radius, np.nextafter(1., 0.)))
+    saturation = float(saturation_value(min(radius, np.nextafter(1., 0.))))
     return saturation, np.array((y, -x)) / radius
 
 

@@ -6,12 +6,14 @@ import asyncio
 from collections import deque
 from concurrent.futures import CancelledError
 from concurrent.futures import TimeoutError as FutureTimeout
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 import json
 import threading
 from typing import Optional
 
+from ..policy import host_preparation as host_policy
 from ..policy import preparation as preparation_policy
+from ..policy import preparation_failure as failure_policy
 from . import timing_recording
 
 
@@ -49,6 +51,14 @@ class Publication:
     playback_session: Optional[int] = None
 
 
+def receipt_slot(previous, publication):
+    return preparation_policy.stage_receipt(
+        previous is not None and previous.signature == publication.signature
+        and previous.lane == publication.lane,
+        previous is not None and previous.quality == "full" and previous.error is None,
+        publication.quality == "preview", publication.error is not None)
+
+
 @dataclass(frozen=True)
 class _WorkResult:
     """Correlate a receipt with the request that supplied its prepared value."""
@@ -67,15 +77,20 @@ class _Lane:
     serial_lock: Optional[asyncio.Lock] = None
 
 
-@dataclass
+@dataclass(eq=False)
 class _HostWork:
-    lane: str
     snapshot: _Input
     future: asyncio.Future
-    on_preview: object
     job: Optional[object] = None
-    preview_emitted: bool = False
-    yielding: bool = False
+    state: host_policy.State = field(default_factory=host_policy.new)
+
+    @property
+    def lane(self):
+        return self.snapshot.lane
+
+    @property
+    def yielding(self):
+        return host_policy.retiring(self.state)
 
 
 @dataclass(eq=False)
@@ -93,6 +108,10 @@ class _Source:
 class _Record:
     state: object
     changed: asyncio.Event
+
+
+class _WithdrawnPreparation(CancelledError):
+    """The work was withdrawn while undemanded, without a backend failure."""
 
 
 class PreparationCoordinatorError(RuntimeError):
@@ -122,6 +141,7 @@ class PreparationRuntime:
         self._host_lock = threading.Lock()
         self._host_queue = deque()
         self._host_active = None
+        self._pumping_host = False
         self.closed = False
         self._lock = threading.RLock()
         self._close_lock = threading.Lock()
@@ -135,7 +155,7 @@ class PreparationRuntime:
         self._prepared = {}
         self._tasks = set()
         self._failure = None
-        self._failure_acknowledged = False
+        self._failure_delivery = None
         self._shutdown_task = None
         self._ready = threading.Event()
         self._thread = threading.Thread(
@@ -238,19 +258,42 @@ class PreparationRuntime:
     @property
     def pending_failure(self) -> Optional[BaseException]:
         with self._lock:
-            return None if self._failure_acknowledged else self._failure
+            delivery = self._failure_delivery
+            return self._failure if delivery is not None and delivery.phase != "delivered" else None
 
-    def acknowledge_failure(self):
-        """Finish host delivery after an admitted fail-closed update."""
+    def admit_preparation(self, *, protected=False):
+        """Fence host scheduling and request another pass for an unprotected reader."""
         with self._lock:
-            if self._failure is not None:
-                self._failure_acknowledged = True
+            effects = failure_policy.work(self._failure is not None, protected)
+            if effects.action == "demand":
+                self._failure_delivery, _ = failure_policy.step(
+                    self._failure_delivery, failure_policy.Event("demand"))
+            return effects.action == "prepare"
+
+    def begin_failure_delivery(self, *, admitted):
+        """Return an identity token for this pass without holding the lock over RNA."""
+        with self._lock:
+            if self._failure_delivery is None:
+                return None
+            self._failure_delivery, effects = failure_policy.step(
+                self._failure_delivery, failure_policy.Event("turn", admitted=admitted))
+            return self._failure_delivery if effects.action == "protect" else None
+
+    def finish_failure_delivery(self, attempt, *, same_generation, complete, protected):
+        with self._lock:
+            if self._failure_delivery is None:
+                return False
+            self._failure_delivery, effects = failure_policy.step(
+                self._failure_delivery, failure_policy.Event(
+                    "verified", current=attempt is self._failure_delivery,
+                    same_generation=same_generation, complete=complete, protected=protected))
+            return effects.action == "acknowledge"
 
     @property
     def pending(self):
         with self._lock:
             pending = (bool(self._pending or self._publications)
-                       if self._failure is None else not self._failure_acknowledged)
+                       if self._failure is None else self.pending_failure is not None)
             with self._host_lock:
                 return pending or bool(self._host_queue or self._host_active)
 
@@ -294,21 +337,22 @@ class PreparationRuntime:
                     or any(job[0] == name for job in self._jobs)
                     or host_busy)
 
+    def host_retirement(self):
+        """Observe the current writer's need for background retirement."""
+        with self._lock, self._host_lock:
+            work = self._host_active
+            if work is None:
+                return host_policy.Retirement()
+            return host_policy.retirement(
+                work.state, not self.closed and self._failure is None,
+                self._has_demand_locked(work.snapshot.request_signature),
+            )
+
     def has_orphaned_host_work(self):
-        """Whether an active host job has no remaining request-signature demand."""
-        with self._lock:
-            with self._host_lock:
-                work = self._host_active
-                return (work is not None
-                        and not self._has_demand_locked(
-                            work.snapshot.request_signature))
+        return self.host_retirement().delay_ms is not None
 
     def poll_orphaned_host_work(self):
-        """Advance only an active host job whose request is no longer demanded.
-
-        Passing an empty source selection prevents this poll from starting queued
-        work. A request arriving before the poll makes the job owned again.
-        """
+        """Retire an orphan or failed writer without starting queued work."""
         if not self.has_orphaned_host_work():
             return False
         self.pump_main_thread((), preempt=False)
@@ -316,52 +360,34 @@ class PreparationRuntime:
 
     def request_yield(self, source):
         """Request cooperative retirement of this source's active host job."""
-        with self._lock:
+        with self._lock, self._host_lock:
             subscription = self._sources.get(source)
-            if subscription is None or subscription.latest is None:
+            work = self._host_active
+            if (work is None or subscription is None or subscription.latest is None
+                    or work.snapshot.request_signature != subscription.latest.request_signature):
                 return False
-            signature = subscription.latest.request_signature
-            with self._host_lock:
-                work = self._host_active
-                if (work is None or work.snapshot.request_signature != signature
-                        or work.yielding):
-                    return False
-                cancel = (None if work.job is None
-                          else getattr(work.job, "cancel", None))
-                if work.job is not None and not callable(cancel):
-                    return False
-                work.yielding = True
-        if cancel is not None:
-            try:
-                cancel()
-            except Exception:
-                with self._host_lock:
-                    if self._host_active is work:
-                        work.yielding = False
-                raise
-        return True
+            effects = self._host_event_locked(work, "yield")
+        return self._cancel_host_job(work, effects)
 
     def request_yield_lane(self, lane):
         """Request cooperative retirement of the active job in one host lane."""
-        with self._host_lock:
+        with self._lock, self._host_lock:
             work = self._host_active
             if work is None or work.lane != lane:
                 return False
             if work.yielding:
                 return True
-            cancel = (None if work.job is None
-                      else getattr(work.job, "cancel", None))
-            if work.job is not None and not callable(cancel):
-                return False
-            work.yielding = True
-        if cancel is not None:
-            try:
-                cancel()
-            except Exception:
-                with self._host_lock:
-                    if self._host_active is work:
-                        work.yielding = False
-                raise
+            effects = self._host_event_locked(work, "yield")
+        return self._cancel_host_job(work, effects)
+
+    def _cancel_host_job(self, work, effects):
+        if not effects.cancel:
+            return False
+        try:
+            work.job.cancel()
+        except Exception as error:
+            self._host_failure(work, error)
+            raise
         return True
 
     def poll_yielded_lane(self, lane):
@@ -450,23 +476,53 @@ class PreparationRuntime:
                    and source.latest.request_signature == signature
                    for source in self._sources.values())
 
+    def _host_event_locked(self, work, kind, *, selected=False, preempt=False):
+        """Apply queue and slot effects atomically under coordinator then host lock."""
+        owner = self._host_active
+        work.state, effects = host_policy.step(work.state, host_policy.Event(
+            kind, admitted=not self.closed and self._failure is None,
+            demanded=self._has_demand_locked(work.snapshot.request_signature),
+            blocked=owner is not None and owner.state.phase == "blocked",
+            available=owner is None, selected=selected, current=owner is work,
+            cancellable=callable(getattr(work.job, "cancel", None)),
+            preempt=preempt, progressive=work.snapshot.progressive,
+        ))
+        if effects.claim:
+            self._host_queue.remove(work)
+            self._host_active = work
+        if effects.release:
+            work.job = None
+            self._host_active = None
+        if effects.enqueue:
+            self._host_queue.append(work)
+        return effects
+
+    def _host_event(self, work, kind):
+        with self._lock, self._host_lock:
+            return self._host_event_locked(work, kind)
+
+    def _unavailable_error_locked(self, completion):
+        if completion == "withdrawn":
+            return _WithdrawnPreparation("Queued preparation is no longer demanded")
+        if self._failure is not None:
+            return PreparationCoordinatorError(self._failure)
+        if self.closed:
+            return RuntimeError("Preparation runtime is shutting down")
+        if self._host_active is not None and self._host_active.state.phase == "blocked":
+            return RuntimeError("Host preparation blocked by incomplete writer retirement")
+        return RuntimeError("Host preparation was not admitted")
+
     def _discard_unwanted_host_work_locked(self):
         with self._host_lock:
-            retained = deque()
             discarded = []
-            while self._host_queue:
-                work = self._host_queue.popleft()
-                if self._has_demand_locked(work.snapshot.request_signature):
-                    retained.append(work)
-                else:
-                    discarded.append(work)
-            self._host_queue = retained
-        for work in discarded:
-            self._jobs.pop(_job_key(work.snapshot.request_signature), None)
-            self._finish_host_work(
-                work,
-                error=RuntimeError("Queued preparation is no longer demanded"),
-            )
+            for work in tuple(self._host_queue):
+                effects = self._host_event_locked(work, "reconcile")
+                if effects.complete is not None:
+                    self._host_queue.remove(work)
+                    self._jobs.pop(_job_key(work.snapshot.request_signature), None)
+                    discarded.append((work, self._unavailable_error_locked(effects.complete)))
+        for work, error in discarded:
+            self._finish_host_work(work, error=error)
 
     def _schedule_locked(self, source):
         if not source.wake_pending:
@@ -552,7 +608,8 @@ class PreparationRuntime:
     def _publish_locked(self, source, publication):
         """Coalesce effect-authorized receipts within one subscription lifetime."""
         slots = self._publications.setdefault(source, {})
-        if publication.error is not None:
+        slot = receipt_slot(slots.get("success"), publication)
+        if slot == "error":
             if self.on_event is not None:
                 previous = slots.get("error")
                 self._observe(
@@ -565,9 +622,7 @@ class PreparationRuntime:
             slots["error"] = publication
             return
         previous = slots.get("success")
-        if (previous is not None and previous.signature == publication.signature
-                and previous.lane == publication.lane and previous.quality == "full"
-                and publication.quality == "preview"):
+        if slot is None:
             if self.on_event is not None:
                 self._observe(
                     "preparation_publication_skipped", source_id=id(source.key),
@@ -616,7 +671,7 @@ class PreparationRuntime:
             )
         try:
             if lane.host_owner is not None:
-                prepared = await self._execute_on_host(snapshot, lane)
+                prepared = await self._execute_on_host(snapshot)
             else:
                 if snapshot.progressive:
                     raise RuntimeError("Async preparation lanes are final-only")
@@ -626,8 +681,10 @@ class PreparationRuntime:
                     async with lane.serial_lock:
                         with self._lock:
                             self._raise_failure()
-                            if not self._has_demand_locked(snapshot.request_signature):
-                                raise RuntimeError("Queued preparation is no longer demanded")
+                            admission = preparation_policy.serial_admission(
+                                self._has_demand_locked(snapshot.request_signature))
+                            if admission != "prepare":
+                                raise self._unavailable_error_locked(admission)
                         if lane is self._lanes.get("grade") and timing_recording.active() is not None:
                             with timing_recording.preparation(snapshot.signature):
                                 prepared = await lane.prepare(snapshot.payload)
@@ -658,140 +715,117 @@ class PreparationRuntime:
                 if self._jobs.get(job_key) is asyncio.current_task():
                     del self._jobs[job_key]
 
-    async def _execute_on_host(self, snapshot, lane):
+    async def _execute_on_host(self, snapshot):
         future = self.loop.create_future()
-        work = _HostWork(
-            snapshot.lane,
-            snapshot,
-            future,
-            (lambda prepared: self._emit_preview(snapshot, prepared))
-            if snapshot.progressive else None,
-        )
-        with self._lock:
-            self._raise_failure()
-            if self.closed:
-                raise RuntimeError("Preparation runtime is closed")
-            if not self._has_demand_locked(snapshot.request_signature):
-                raise RuntimeError("Host preparation is no longer demanded")
-            with self._host_lock:
-                self._host_queue.append(work)
+        work = _HostWork(snapshot, future)
+        with self._lock, self._host_lock:
+            effects = self._host_event_locked(work, "submit")
+            if not effects.enqueue:
+                raise self._unavailable_error_locked(effects.complete)
         return await future
 
     def pump_main_thread(self, sources=None, *, preempt=False):
-        """Advance one host step, optionally starting only selected sources.
-
-        A priority caller may ask an unrelated job to yield once a selected
-        request is queued. Its snapshot stays pending and can restart after
-        the physical writer retires. Jobs without cancellation finish normally.
-        """
+        """Advance one host turn. Empty selections only service the owner."""
         if threading.current_thread() is not threading.main_thread():
             raise RuntimeError("Host preparation must be pumped on the main thread")
-        with self._lock:
-            failure = self._failure
+        if self._pumping_host:
+            return False
+        self._pumping_host = True
+        try:
+            return self._pump_host(sources, preempt)
+        finally:
+            self._pumping_host = False
+
+    def _pump_host(self, sources, preempt):
+        with self._lock, self._host_lock:
             signatures = (None if sources is None else {
                 subscription.latest.request_signature for source in sources
                 if (subscription := self._sources.get(source)) is not None
                 and subscription.latest is not None
             })
-            with self._host_lock:
-                selected = next((work for work in self._host_queue
-                                 if signatures is None
-                                 or work.snapshot.request_signature in signatures), None)
-                if self._host_active is None and failure is None:
-                    if selected is not None:
-                        self._host_queue.remove(selected)
-                        self._host_active = selected
+            if self._host_active is None:
+                for work in self._host_queue:
+                    selected = signatures is None or work.snapshot.request_signature in signatures
+                    effects = self._host_event_locked(work, "select", selected=selected)
+                    if effects.claim:
+                        break
+                else:
+                    return False
+            else:
                 work = self._host_active
-        if work is None:
-            return False
+                effects = self._host_event_locked(
+                    work, "shutdown" if self.closed else "turn",
+                    preempt=(preempt and signatures is not None
+                             and work.snapshot.request_signature not in signatures
+                             and any(item.snapshot.request_signature in signatures
+                                     for item in self._host_queue)),
+                )
 
-        lane = self._lanes[work.lane]
+        # Never hold either lock across a backend call or a synchronous preview
+        # handoff to the coordinator loop. Every receipt checks the same owner.
+        quality = prepared = None
         try:
-            if failure is not None and work.job is None:
-                raise PreparationCoordinatorError(failure)
-            if work.yielding and work.job is None:
-                self._retire_host_job(work)
-                if self._resume_host_work(work):
+            if effects.claim:
+                work.job = self._lanes[work.lane].host_owner.create_job(
+                    work.snapshot.payload, work.snapshot.progressive,
+                )
+                effects = self._host_event(work, "shutdown" if self.closed else "turn")
+            if effects.cancel:
+                work.job.cancel()
+            if effects.poll:
+                receipt = work.job.advance()
+                if receipt is None:
                     return True
-                raise CancelledError("Host preparation yielded before job creation")
-            if (preempt and failure is None and selected is not None
-                    and signatures is not None and not work.yielding
-                    and work.snapshot.request_signature not in signatures):
-                cancel = getattr(work.job, "cancel", None)
-                if callable(cancel):
-                    cancel()
-                    work.yielding = True
-            if (failure is not None or work.preview_emitted) and not work.yielding:
-                with self._lock:
-                    still_demanded = failure is None and self._has_demand_locked(
-                        work.snapshot.request_signature
-                    )
-                if not still_demanded:
-                    cancel = getattr(work.job, "cancel", None)
-                    if callable(cancel):
-                        cancel()
-                    elif failure is None:
-                        raise RuntimeError("Host preparation superseded after its preview")
-            if work.job is None:
-                work.job = lane.host_owner.create_job(
-                    work.snapshot.payload,
-                    work.snapshot.progressive,
-                )
-            receipt = work.job.advance()
-            if receipt is None:
-                return True
-            quality, prepared = receipt
-            if quality == "preview":
-                if not work.snapshot.progressive:
-                    raise RuntimeError("A final-only host job emitted a preview")
-                if not work.yielding and self.failure is None:
-                    work.on_preview(prepared)
-                work.preview_emitted = True
-                return True
-            if quality != "full":
-                raise RuntimeError(f"Unknown host preparation quality: {quality}")
+                quality, prepared = receipt
+                if quality not in ("preview", "full"):
+                    raise RuntimeError(f"Unknown host preparation quality: {quality}")
+                effects = self._host_event(work, quality)
+                if effects.preview:
+                    self._emit_preview(work.snapshot, prepared)
         except Exception as error:
-            try:
-                self._retire_host_job(work)
-            except Exception as cleanup_error:
-                error = ExceptionGroup(
-                    "Host preparation and cleanup both failed",
-                    [error, cleanup_error],
-                )
-            if (work.yielding and isinstance(error, CancelledError)
-                    and self._resume_host_work(work)):
-                return True
-            self._finish_host_work(work, error=error)
+            self._host_failure(work, error)
             return True
 
-        try:
-            self._retire_host_job(work)
-        except Exception as error:
-            self._finish_host_work(work, error=error)
-            return True
-        self._finish_host_work(work, prepared=prepared)
+        if effects.close:
+            error = None
+            if quality == "preview":
+                error = RuntimeError("A final-only host job emitted a preview")
+            self._retire_host_job(work, prepared=prepared, error=error)
         return True
 
-    def _resume_host_work(self, work):
-        with self._lock:
-            if (self.closed or self._failure is not None
-                    or not self._has_demand_locked(work.snapshot.request_signature)):
-                return False
-            work.yielding = False
-            work.preview_emitted = False
-            with self._host_lock:
-                self._host_queue.append(work)
-            return True
+    def _host_failure(self, work, error):
+        kind = "cancelled" if isinstance(error, CancelledError) else "failure"
+        effects = self._host_event(work, kind)
+        if effects.close:
+            self._retire_host_job(work, error=error)
 
-    def _retire_host_job(self, work):
+    def _retire_host_job(self, work, *, prepared=None, error=None):
+        """Only confirmed close releases the slot, even if the future failed."""
         try:
             if work.job is not None:
                 work.job.close()
-        finally:
-            work.job = None
-            with self._host_lock:
-                if self._host_active is work:
-                    self._host_active = None
+        except Exception as cleanup_error:
+            if error is None:
+                error = cleanup_error
+            else:
+                error = ExceptionGroup(
+                    "Host preparation and cleanup both failed", [error, cleanup_error],
+                )
+            with self._lock:
+                with self._host_lock:
+                    effects = self._host_event_locked(work, "close_failed")
+                if effects.complete == "failure":
+                    self._discard_unwanted_host_work_locked()
+        else:
+            effects = self._host_event(work, "closed")
+        if effects.complete == "result":
+            self._finish_host_work(work, prepared=prepared)
+        elif effects.complete == "withdrawn":
+            self._finish_host_work(work, error=_WithdrawnPreparation("Host preparation withdrawn"))
+        elif effects.complete == "failure":
+            if error is None:
+                error = CancelledError("Host preparation was withdrawn")
+            self._finish_host_work(work, error=error)
 
     def _finish_host_work(self, work, *, prepared=None, error=None):
         def finish():
@@ -845,11 +879,14 @@ class PreparationRuntime:
             # Admit slider updates before completion chooses its successor.
             self._sync_locked(source)
             error = outcome.error
-            record.state, effects = preparation_policy.step(record.state,
-                preparation_policy.Event(
-                "preparation_result", snapshot.request_signature,
-                None if error is None else str(error),
-            ))
+            if isinstance(error, _WithdrawnPreparation):
+                event = preparation_policy.Event("preparation_withdrawn", snapshot.request_signature)
+            else:
+                event = preparation_policy.Event(
+                    "preparation_result", snapshot.request_signature,
+                    None if error is None else str(error),
+                )
+            record.state, effects = preparation_policy.step(record.state, event)
             if self.on_event is not None:
                 self._observe(
                     "preparation_result", source_id=id(source.key),
@@ -885,16 +922,13 @@ class PreparationRuntime:
             if self._failure is not None:
                 return
             self._failure = error
+            self._failure_delivery = failure_policy.new()
             self._pending.clear()
             self._publications.clear()
             self._prepared.clear()
-            with self._host_lock:
-                queued = tuple(self._host_queue)
-                self._host_queue.clear()
+            self._discard_unwanted_host_work_locked()
             loop = getattr(self, "loop", None)
             if loop is not None and loop.is_running():
-                for work in queued:
-                    self._finish_host_work(work, error=PreparationCoordinatorError(error))
                 for record in self._records.values():
                     record.changed.set()
 
@@ -930,19 +964,21 @@ class PreparationRuntime:
             )
             for source in sources_to_collect:
                 slots = self._publications.pop(source)
-                if self._sources.get(source.key) is not source:
-                    continue
-                # A current failure revokes output directly, without installing
-                # the successful result that preceded it in the same host turn.
-                publication = slots.get("error") or slots.get("success")
-                if (publication is not None and publication.quality == "preview"
-                        and (source.latest is None or not source.latest.progressive)):
+                success = slots.get("success")
+                live = self._sources.get(source.key) is source
+                slot = preparation_policy.collect_slot(
+                    live, "error" in slots,
+                    success is not None and success.quality == "preview",
+                    source.latest is not None and source.latest.progressive)
+                publication = slots.get(slot)
+                if slot is None and success is not None:
+                    publication = success
                     if self.on_event is not None:
                         self._observe(
                             "preparation_collection_skipped", source_id=id(source.key),
                             subscription_id=id(source), signature=publication.signature,
                             lane=publication.lane, quality=publication.quality,
-                            reason="preview_no_longer_requested",
+                            reason="preview_no_longer_requested" if live else "detached",
                         )
                     continue
                 if publication is not None:
@@ -986,6 +1022,8 @@ class PreparationRuntime:
     def wait(self, sources=None, *, preempt=False):
         if threading.current_thread() is self._thread:
             raise RuntimeError("The coordinator cannot block on its own preparation")
+        if threading.current_thread() is threading.main_thread() and self._pumping_host:
+            raise RuntimeError("Cannot wait inside a host preparation callback")
         if sources is not None:
             sources = tuple(sources)
         with self._lock:
@@ -1033,14 +1071,7 @@ class PreparationRuntime:
                 source.dirty = True
                 if self._failure is None:
                     self._sync_locked(source)
-        with self._host_lock:
-            queued = tuple(self._host_queue)
-            self._host_queue.clear()
-        for work in queued:
-            if not work.future.done():
-                work.future.set_exception(
-                    RuntimeError("Preparation runtime is shutting down")
-                )
+            self._discard_unwanted_host_work_locked()
         while self._tasks:
             await asyncio.gather(*tuple(self._tasks), return_exceptions=True)
             # A completed task can remain registered until its done callback
@@ -1053,35 +1084,48 @@ class PreparationRuntime:
             self._prepared.clear()
             self._jobs.clear()
 
+    def _close_host_owners(self):
+        failures = []
+        for name, lane in self._lanes.items():
+            if lane.host_owner is None:
+                continue
+            try:
+                lane.host_owner.close()
+            except Exception as error:
+                failures.append(error)
+            else:
+                # A successfully closed backend also confirms retirement of
+                # any retained job whose individual close could not do so.
+                with self._lock, self._host_lock:
+                    work = self._host_active
+                    if work is not None and work.lane == name:
+                        self._host_event_locked(work, "closed")
+                    lane.host_owner = None
+        return failures
+
     def close(self):
         if threading.current_thread() is self._thread:
             raise RuntimeError("The coordinator cannot join its own thread")
+        if threading.current_thread() is threading.main_thread() and self._pumping_host:
+            raise RuntimeError("Cannot close inside a host preparation callback")
         with self._close_lock:
-            failures = []
-            if not self._thread.is_alive():
-                for lane in self._lanes.values():
-                    if lane.host_owner is not None:
-                        try:
-                            if threading.current_thread() is not threading.main_thread():
-                                raise RuntimeError("Host preparation must close on the main thread")
-                            lane.host_owner.close()
-                        except Exception as error:
-                            failures.append(error)
-                        else:
-                            lane.host_owner = None
-                if failures:
-                    raise ExceptionGroup("Preparation runtime cleanup failed", failures)
-                return
             if (threading.current_thread() is not threading.main_thread()
                     and any(lane.host_owner is not None for lane in self._lanes.values())):
                 raise RuntimeError("Host preparation must close on the main thread")
+            if not self._thread.is_alive():
+                if self._host_active is not None:
+                    # A coordinator failure may have skipped async shutdown.
+                    self.pump_main_thread(())
+                failures = self._close_host_owners()
+                if failures:
+                    raise ExceptionGroup("Preparation runtime cleanup failed", failures)
+                return
+            failures = []
             with self._lock:
                 self.closed = True
                 future = asyncio.run_coroutine_threadsafe(self.aclose(), self.loop)
             try:
                 if any(lane.host_owner is not None for lane in self._lanes.values()):
-                    if threading.current_thread() is not threading.main_thread():
-                        raise RuntimeError("Host preparation must close on the main thread")
                     while not future.done():
                         self.pump_main_thread()
                         try:
@@ -1092,14 +1136,7 @@ class PreparationRuntime:
             except Exception as error:
                 failures.append(error)
             finally:
-                for lane in self._lanes.values():
-                    if lane.host_owner is not None:
-                        try:
-                            lane.host_owner.close()
-                        except Exception as error:
-                            failures.append(error)
-                        else:
-                            lane.host_owner = None
+                failures.extend(self._close_host_owners())
                 try:
                     self.loop.call_soon_threadsafe(self._stop.set)
                     self._thread.join()

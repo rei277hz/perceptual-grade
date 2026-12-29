@@ -16,7 +16,7 @@ from ...runtime import timing_recording
 
 SCHEMA = 1
 # Version the persisted digest independently of the worker route payload.
-FINGERPRINT_SCHEMA = 9
+FINGERPRINT_SCHEMA = 14
 DEFAULT_UV_SIZE = 2048
 MAX_UV_SIZE = 16384
 # These modifiers preserve loop topology and UV coordinates. Blender exposes
@@ -285,12 +285,14 @@ def describe(node, context=None, *, dependencies=None, upstream_grades=None):
                      upstream_grades=upstream_grades)
 
 
-def preview(node, context=None, *, dependencies=None):
+def preview(node, context=None, *, dependencies=None, upstream_grades=None):
     """Return route controls without pixel/file content reads or UV overlap work."""
-    return _describe(node, context, full=False, dependencies=dependencies)
+    return _describe(node, context, full=False, dependencies=dependencies,
+                     upstream_grades=upstream_grades)
 
 
-def observe(node, context=None, *, dependencies=None, call_site="unclassified"):
+def observe(node, context=None, *, dependencies=None, upstream_grades=None,
+            call_site="unclassified"):
     """Return a passive eligibility observation suitable for node UI drawing."""
     try:
         pointer = node.as_pointer()
@@ -298,7 +300,7 @@ def observe(node, context=None, *, dependencies=None, call_site="unclassified"):
         pointer = None
     with timing_recording.observe_bake_route(pointer, call_site):
         try:
-            route = preview(node, context, dependencies=dependencies)
+            route = preview(node, context, dependencies=dependencies, upstream_grades=upstream_grades)
             return dict(state="ready", code=None, detail=None, route=route)
         except RouteBlocked as error:
             return dict(state="blocked", code=error.code, detail=str(error), route=None)

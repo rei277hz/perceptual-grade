@@ -3,11 +3,88 @@
 # pg-book: technical-report/en#grade-policy.bake
 
 from concurrent.futures import CancelledError
+import logging
 from pathlib import Path
 from threading import current_thread, main_thread
 from time import perf_counter_ns
 
+from ..policy import capture_ownership
 from .execution import HelperRuntime
+
+
+_LOG = logging.getLogger(__name__)
+
+
+class CaptureOwner:
+    """Retain a single attempt's outcome until its helper has stopped.
+
+    The owning feature supplies the current job by attempt identity. A restart
+    can reuse the same Bake entry or plot ticket, but gets a fresh owner.
+    """
+
+    def __init__(self, current_job):
+        self._current_job = current_job
+        self._state = capture_ownership.new()
+        self.result = None
+        self._reported_error = False
+
+    def _event(self, kind, **values):
+        job = self._current_job(self)
+        self._state, effects = capture_ownership.step(
+            self._state, capture_ownership.Event(kind, current=job is not None, **values),
+        )
+        return job, effects
+
+    def _report_retry(self):
+        if not self._reported_error:
+            self._reported_error = True
+            _LOG.warning("Capture retirement failed and will retry", exc_info=True)
+
+    def _cancel(self, job):
+        try:
+            job.cancel()
+        except Exception:
+            self._event("cancel_failed")
+            self._report_retry()
+            return False
+        return True
+
+    def pause(self):
+        job, effects = self._event("pause")
+        return effects.cancel and self._cancel(job)
+
+    def needs_cancel_retry(self):
+        return capture_ownership.needs_cancel_retry(self._state)
+
+    def poll(self, *, accept_result=False, shutdown=False):
+        """Return release authority exactly once, after confirmed retirement."""
+        job, effects = self._event(
+            "shutdown" if shutdown else "turn",
+            accept_result=accept_result and self.result is None,
+        )
+        if effects.cancel:
+            self._cancel(job)
+        if effects.advance:
+            try:
+                result = job.advance()
+            except Exception as error:
+                result = error
+            if result is None:
+                return False
+            job, effects = self._event("receipt", failed=isinstance(result, BaseException))
+            if effects.inspect:
+                self.result = result
+        if not effects.inspect:
+            return False
+        try:
+            retired = job.retired() is True
+        except Exception:
+            self._report_retry()
+            retired = False
+        job, effects = self._event("retirement", retired=retired)
+        if effects.cancel:
+            self._cancel(job)
+        return effects.release
 
 
 class CaptureHelperBackend:
@@ -100,7 +177,7 @@ class CaptureHelperJob:
 
     def retired(self):
         _require_main_thread()
-        return self.handle is None or self.handle.poll()
+        return self.handle is None or self.handle.retired() or self.handle.poll()
 
 
 def _require_main_thread():
@@ -108,4 +185,4 @@ def _require_main_thread():
         raise RuntimeError("Capture helper transport must be polled on Blender's main thread")
 
 
-__all__ = ("CaptureHelperBackend", "CaptureHelperJob")
+__all__ = ("CaptureHelperBackend", "CaptureHelperJob", "CaptureOwner")

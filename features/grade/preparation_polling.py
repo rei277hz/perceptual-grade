@@ -22,20 +22,25 @@ def observe_orphaned_work(runtime, scheduler):
     if runtime is None:
         scheduler.withdraw(_RETIREMENT_TASK)
         return
-    if runtime.has_orphaned_host_work():
-        if not scheduler.has(_RETIREMENT_TASK):
+    polling = runtime.host_retirement()
+    if polling.delay_ms is not None:
+        resources = ("gpu",) if polling.reserve_gpu else ()
+        if (not scheduler.has(_RETIREMENT_TASK)
+                or scheduler.resources(_RETIREMENT_TASK) != resources):
             scheduler.submit(
                 _RETIREMENT_TASK,
                 "lifecycle",
                 lambda: _advance_orphaned_work(runtime),
-                resources=("gpu",),
+                resources=resources,
             )
     elif scheduler.has(_RETIREMENT_TASK):
         scheduler.withdraw(_RETIREMENT_TASK)
 
 
 def _advance_orphaned_work(runtime):
-    return (0.01 if runtime.poll_orphaned_host_work() else None)
+    runtime.poll_orphaned_host_work()
+    delay = runtime.host_retirement().delay_ms
+    return None if delay is None else delay / 1000.0
 
 
 __all__ = (

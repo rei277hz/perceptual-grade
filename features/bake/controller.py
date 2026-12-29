@@ -10,7 +10,7 @@ from uuid import uuid4
 import numpy as np
 
 from . import graph as bake_graph, routes as bake_routes
-from .freshness import BakeReceipt, BakeSources
+from .freshness import BakeReceipt, BakeSources, source_key
 from .manager import BakeManager
 from .policy import bake as bake_policy
 from ...runtime.image_publication import ImageSnapshot, write_metadata
@@ -34,11 +34,18 @@ BAKE_NODE_SIGNATURE = "_pg_bake_node_receipt"
 class BakeController:
     def __init__(self, bpy, *, gate, nodes, prepare_kernels, wrapper,
                  ensure_wrapper, synchronize_output, live_error, fail_output,
-                 block_nodes, timer_callback):
+                 block_nodes, timer_callback, reader_inventory=None,
+                 verify_kernels=None, verify_blocked=None, verify_reader=None,
+                 lifecycle_generation=lambda: 0):
         self.bpy = bpy
         self.gate = gate
         self.nodes = nodes
+        self.reader_inventory = reader_inventory
         self.prepare_kernels = prepare_kernels
+        self.verify_kernels = verify_kernels
+        self.verify_blocked = verify_blocked
+        self.verify_reader = verify_reader
+        self.lifecycle_generation = lifecycle_generation
         self.wrapper = wrapper
         self.ensure_wrapper = ensure_wrapper
         self.synchronize_output = synchronize_output
@@ -49,6 +56,7 @@ class BakeController:
         self.timer_router = None
         self.scheduler = None
         self._scheduler_jobs_key = ("bake", "jobs")
+        self._scheduler_retry_key = ("bake", "cancel_retry")
         self._scheduler_reconcile_prefix = ("bake", "consistency")
         self.manager = None
         self.sources = BakeSources()
@@ -69,6 +77,7 @@ class BakeController:
         previous = self.scheduler
         if previous is not None and previous is not scheduler:
             previous.withdraw(self._scheduler_jobs_key)
+            previous.withdraw(self._scheduler_retry_key)
             for pointer in tuple(self.pending_invalidations | self.pending_reconciliations):
                 previous.withdraw(self._reconcile_task_key(pointer))
         self.scheduler = scheduler
@@ -91,6 +100,7 @@ class BakeController:
             self.timer_router.unregister_timer("bake", self.timer_callback)
         if self.scheduler is not None:
             self.scheduler.withdraw(self._scheduler_jobs_key)
+            self.scheduler.withdraw(self._scheduler_retry_key)
             for pointer in tuple(self.pending_invalidations | self.pending_reconciliations):
                 self.scheduler.withdraw(self._reconcile_task_key(pointer))
         self.manager = None
@@ -120,6 +130,8 @@ class BakeController:
             self._update_jobs_schedule()
 
     def clear(self):
+        if self.manager is not None:
+            self.manager.reset_recoveries()
         if self.scheduler is not None:
             self.scheduler.withdraw(self._scheduler_jobs_key)
             for pointer in self.pending_invalidations | self.pending_reconciliations:
@@ -128,11 +140,28 @@ class BakeController:
         self.pending_invalidations.clear()
         self.pending_reconciliations.clear()
 
+    def require_contained(self, nodes=None):
+        if self.manager is None:
+            return
+        pending = self.manager.recoveries()
+        if not pending:
+            return
+        if nodes is None or any(self._reads_image(node, entry["bake_image"])
+                                for node in nodes for entry in pending):
+            raise RuntimeError("Bake image recovery is incomplete")
+
+    def _quarantined(self, image):
+        if self.manager is None or image is None:
+            return False
+        return any(entry["state"].phase in {"containing", "containment_pending"}
+                   and entry.get("bake_image") == image for entry in self.manager.recoveries())
+
     def image_poll(self, _node, image):
         if image is None:
             return True
         try:
-            return (image.library is None and image.get(BAKE_IMAGE_SCHEMA) == BAKE_SCHEMA
+            return (not self._quarantined(image)
+                    and image.library is None and image.get(BAKE_IMAGE_SCHEMA) == BAKE_SCHEMA
                     and image.source in {"FILE", "GENERATED"} and image.is_float
                     and image.packed_file is not None and not image.is_dirty
                     and image.get(BAKE_DOMAIN) in {"EMPTY", "IMAGE", "UV", "COMPOSITOR"})
@@ -182,15 +211,32 @@ class BakeController:
         return 0.02 if manager.jobs else None
 
     def _scheduler_pause(self):
-        if self.manager is not None:
-            self.manager.pause()
+        if self.manager is None:
+            return
+        self.manager.pause()
+        owner = self.manager.cancellation_retry()
+        if owner is not None and self.scheduler is not None and self.scheduler.phase != "closed":
+            # A replacement plot can be queued behind this very job on the
+            # shared helper. Its capture turn cannot also drive our retry.
+            self.scheduler.submit(
+                self._scheduler_retry_key, "lifecycle",
+                lambda: self._retry_capture_cancellation(owner), pause_group="capture",
+            )
+
+    def _retry_capture_cancellation(self, owner):
+        manager = self.manager
+        if manager is None or manager.cancellation_retry() is not owner:
+            return None
+        manager.retry_cancellation(owner)
+        self._release_request_sources(manager)
+        return 0.02 if manager.cancellation_retry() is owner else None
 
     def _scheduler_jobs_error(self, error):
         manager = self.manager
         entry = None if manager is None else manager.active
         if entry is not None:
             self._report_failure(entry, error)
-            manager.pause()
+            self._scheduler_pause()
 
     def _schedule_reconciliations(self):
         scheduler = self.scheduler
@@ -218,8 +264,15 @@ class BakeController:
     def _scheduler_reconcile_advance(self, pointer):
         if pointer not in self.pending_invalidations and pointer not in self.pending_reconciliations:
             return None
-        nodes = {node.as_pointer(): node for node in self.nodes()
-                 if bake_routes.is_bake_target(node)}
+        generation = self.lifecycle_generation()
+        try:
+            nodes = {node.as_pointer(): node for node in self.nodes()
+                     if bake_routes.is_bake_target(node)}
+        except PublicationDeferred:
+            # Only a complete inventory can retire a missing reader.
+            return 0.02
+        if generation != self.lifecycle_generation():
+            return None
         node = nodes.get(pointer)
         if node is None:
             self.pending_invalidations.discard(pointer)
@@ -230,20 +283,27 @@ class BakeController:
             return 0.02
         try:
             with gate.graph_commit():
+                if generation != self.lifecycle_generation():
+                    return None
                 self.reconcile_in_scope(
                     (node,), inventory={pointer: node}, scoped=True,
                     retry_errors=True,
                 )
         except PublicationDeferred:
+            if not bake_policy.reader_retry(generation == self.lifecycle_generation(), False, False):
+                return None
             self.pending_reconciliations.add(pointer)
             return 0.02
         except Exception as error:
+            if not bake_policy.reader_retry(generation == self.lifecycle_generation(), False, False):
+                return None
             self.pending_reconciliations.add(pointer)
             self.fail_output(node, str(error))
             raise
         pending = (pointer in self.pending_invalidations
                    or pointer in self.pending_reconciliations)
-        return 0.02 if pending else None
+        return (0.02 if bake_policy.reader_retry(generation == self.lifecycle_generation(),
+                                                 pending, True) else None)
 
     def _release_request_sources(self, manager):
         for key in tuple(self.sources.bindings):
@@ -252,9 +312,10 @@ class BakeController:
                 self.sources.forget(key)
 
     def image_valid(self, node):
-        return bake_graph.image_valid(node, getattr(node, "pg_bake_image", None))
+        image = getattr(node, "pg_bake_image", None)
+        return not self._quarantined(image) and bake_graph.image_valid(node, image)
 
-    def set_mode(self, node, enabled, *, reconcile=True):
+    def set_mode(self, node, enabled, *, reconcile=True, admitted=False):
         policy = bake_policy.output_policy(
             bool(enabled), self.image_valid(node),
             self.live_error(node),
@@ -264,6 +325,8 @@ class BakeController:
         self.mode_updates.add(pointer)
         try:
             node.pg_use_bake = enabled
+            if admitted and bool(node.pg_use_bake) != enabled:
+                raise RuntimeError("Bake reader rejected its output selection")
         finally:
             self.mode_updates.discard(pointer)
         if not reconcile:
@@ -272,10 +335,10 @@ class BakeController:
             with self.gate().graph_commit():
                 self.synchronize_output(node, use_bake=enabled)
         except PublicationDeferred:
+            if admitted:
+                raise
             self.pending_reconciliations.add(pointer)
             self.ensure_timer()
-        else:
-            self.pending_reconciliations.discard(pointer)
         return enabled
 
     def receipt_signature(self, node):
@@ -284,10 +347,12 @@ class BakeController:
 
     def write_receipt(self, node, signature, backend_signature=None,
                       source_invalidated=False):
-        write_metadata(((node, BAKE_NODE_SIGNATURE,
-                         None if signature is None else BakeReceipt(
-                             signature, backend_signature, source_invalidated,
-                         ).encode()),))
+        encoded = None if signature is None else BakeReceipt(
+            signature, backend_signature, source_invalidated,
+        ).encode()
+        write_metadata(((node, BAKE_NODE_SIGNATURE, encoded),))
+        if node.get(BAKE_NODE_SIGNATURE) != encoded:
+            raise RuntimeError("Could not verify Bake source receipt")
 
     def _image_metadata(self, image, route, result):
         return (
@@ -312,6 +377,145 @@ class BakeController:
         finally:
             self.image_updates.discard(pointer)
 
+    def _reads_image(self, node, image):
+        if not bake_routes.is_bake_target(node):
+            return False
+        if node.pg_bake_image == image:
+            return True
+        # A failure between unbinding the ID and synchronizing the private
+        # wrapper can leave a native image reader connected.
+        wrapper = self.wrapper(node)
+        return wrapper is not None and any(
+            item.get(bake_graph.READER) and item.image == image for item in wrapper.nodes
+        )
+
+    def _readers(self, image, *, fallback=()):
+        """Return every identifiable reader even if part of the scan failed."""
+        try:
+            if self.reader_inventory is None:
+                nodes, errors = tuple(self.nodes()), ()
+            else:
+                nodes, errors = self.reader_inventory()
+        except Exception as error:
+            nodes, errors = (), (error,)
+        readers = {}
+        complete = not errors
+        for candidates in (nodes, fallback):
+            for candidate in candidates:
+                try:
+                    if self._reads_image(candidate, image):
+                        readers[candidate.as_pointer()] = candidate
+                except Exception:
+                    complete = False
+            if complete:
+                break
+        return tuple(readers.values()), complete
+
+    def _require_readers(self, image, node):
+        readers, complete = self._readers(image)
+        if (not complete or node not in readers
+                or any(reader.pg_bake_image != image for reader in readers)):
+            raise RuntimeError("Could not inventory all Bake Image readers")
+        return readers
+
+    def _same_generation(self, entry):
+        return entry["bake_generation"] == self.lifecycle_generation()
+
+    @staticmethod
+    def _same_operation(entry):
+        return entry["bake_image"].get(BAKE_OPERATION) in entry["bake_operations"]
+
+    def _require_owner(self, entry, reader, expected_image):
+        current = self._same_generation(entry)
+        if not bake_policy.reader_owned(
+                current, current and reader.pg_bake_image == expected_image,
+                current and self._same_operation(entry)):
+            raise RuntimeError("Bake reader or Image was replaced during publication")
+
+    def _require_original_readers(self, entry):
+        """Never replay a saved Image over a changed set of readers."""
+        if not self._same_generation(entry):
+            raise RuntimeError("Bake publication was superseded")
+        image = entry["bake_image"]
+        readers, complete = self._readers(image)
+        expected = ({entry["node_key"]} if entry["bake_created_image"] else
+                    {reader.as_pointer() for reader, _, _ in entry["bake_reader_snapshots"]})
+        current = {reader.as_pointer() for reader in readers if reader.pg_bake_image == image}
+        if not bake_policy.restoration_allowed(
+                self._same_generation(entry), self._same_operation(entry), complete,
+                expected == current and len(readers) == len(current)):
+            raise RuntimeError("Bake Image operation or reader inventory changed")
+        return readers
+
+    @staticmethod
+    def _write_verified(entries):
+        write_metadata(entries)
+        if any(owner.get(key) != value for owner, key, value in entries):
+            raise RuntimeError("Could not verify restored Bake metadata")
+
+    def _verify_readers(self, entry, expected):
+        image = entry["bake_image"]
+        for reader in self._require_original_readers(entry):
+            self._require_owner(entry, reader, image)
+            selected, receipt = expected[reader.as_pointer()]
+            if not bake_policy.reader_verified(
+                    reader.get(BAKE_NODE_SIGNATURE) == receipt,
+                    bool(reader.pg_use_bake) == selected, self.verify_reader(reader)):
+                raise RuntimeError("Could not verify Bake reader receipt or output")
+        self._require_original_readers(entry)
+
+    @staticmethod
+    def _invalidate_image(image):
+        write_metadata(((image, BAKE_IMAGE_SCHEMA, None),))
+        if image.get(BAKE_IMAGE_SCHEMA) is not None:
+            raise RuntimeError("Bake Image validity could not be revoked")
+
+    @staticmethod
+    def _publish_metadata(image, entries):
+        # A packed buffer alone never makes a partially replaced image valid.
+        metadata = tuple(item for item in entries if item[1] != BAKE_IMAGE_SCHEMA)
+        schema, = (item for item in entries if item[1] == BAKE_IMAGE_SCHEMA)
+        write_metadata(metadata)
+        image.update()
+        packed_clean = image.packed_file is not None and not image.is_dirty
+        verified = all(owner.get(key) == value for owner, key, value in metadata)
+        if not bake_policy.publish_image_validity(packed_clean, verified):
+            raise RuntimeError("Bake Image packing or metadata verification failed")
+        write_metadata((schema,))
+        if image.get(BAKE_IMAGE_SCHEMA) != schema[2]:
+            raise RuntimeError("Bake Image schema publication failed")
+
+    def _commit_metadata(self, entry, entries):
+        # A failed metadata write can leave either of this transaction's
+        # operation IDs installed. No third ID authorizes restoration.
+        operation, = (value for _, key, value in entries if key == BAKE_OPERATION)
+        entry["bake_operations"] = (*entry["bake_operations"], operation)
+        self._publish_metadata(entry["bake_image"], entries)
+        entry["bake_operations"] = (operation,)
+
+    def _verify_image_snapshot(self, image, snapshot, size):
+        if (image.packed_file is None or image.is_dirty or tuple(image.size) != size
+                or image.colorspace_settings.name != snapshot.colorspace
+                or image.alpha_mode != snapshot.alpha_mode
+                or getattr(image, "use_half_precision", None) != snapshot.half_precision
+                or any(owner.get(key) != value for owner, key, value in snapshot.metadata)):
+            raise RuntimeError("Restored Bake Image changed during reader activation")
+
+    def _restore_tracking(self, entry):
+        node = entry["node"]
+        pointer = entry["node_key"]
+        baseline = entry["bake_binding"]
+        if baseline is None:
+            self.sources.forget(pointer)
+        else:
+            self.sources.bind_snapshot(pointer, baseline)
+        if entry["bake_pending_invalidation"]:
+            self.pending_invalidations.add(pointer)
+        if bake_policy.restored_source_stale(
+                None if baseline is None else self.sources.matches(baseline),
+                pointer in self.pending_invalidations):
+            self._persist_source_change(node)
+
     def _publish(self, entry, result, error):
         """Consume the bake publish effect inside the manager's admitted scope."""
         node = entry["node"]
@@ -319,6 +523,7 @@ class BakeController:
         try:
             if error is not None:
                 raise error
+            entry["bake_generation"] = self.lifecycle_generation()
             route = entry["route"]
             path = Path(result["path"]).resolve()
             if not path.is_relative_to(entry["root"].resolve()):
@@ -341,31 +546,42 @@ class BakeController:
                 raise RuntimeError("Bake artifact contains nonfinite pixels")
             image = node.pg_bake_image
             created = image is None
-            if not created and not bake_graph.image_allowed(node, image):
+            if (not self._same_generation(entry)
+                    or (None if created else source_key(image)) != entry["destination_key"]):
+                raise RuntimeError("Bake destination changed during publication")
+            if not created and (self._quarantined(image) or not bake_graph.image_allowed(node, image)):
                 raise RuntimeError("Bake destination is not a managed float Image")
+            if not created:
+                readers = self._require_readers(image, node)
+                entry["bake_reader_snapshots"] = tuple(
+                    (reader, bool(reader.pg_use_bake), reader.get(BAKE_NODE_SIGNATURE))
+                    for reader in readers
+                )
+            entry["bake_binding"] = self.sources.bindings.get(entry["node_key"])
+            entry["bake_pending_invalidation"] = entry["node_key"] in self.pending_invalidations
+            entry["bake_receipt_snapshot"] = tuple(
+                (node, key, node.get(key)) for key in (BAKE_NODE_SIGNATURE, BAKE_CONTEXT)
+            )
             if created:
                 image = self.bpy.data.images.new(
                     "Perceptual Grade Bake", width, height, alpha=True, float_buffer=True,
                 )
             entry["bake_image"] = image
             entry["bake_created_image"] = created
-            entry["bake_receipt_snapshot"] = tuple(
-                (node, key, node.get(key)) for key in (BAKE_NODE_SIGNATURE, BAKE_CONTEXT)
-            )
+            entry["bake_operations"] = (image.get(BAKE_OPERATION),)
+            if created:
+                entry["destination_key"] = source_key(image)
             if not created:
-                readers = tuple(reader for reader in self.nodes()
-                                if bake_routes.is_bake_target(reader)
-                                and reader.pg_bake_image == image)
-                entry["bake_reader_snapshots"] = tuple(
-                    (reader, bool(reader.pg_use_bake), reader.get(BAKE_NODE_SIGNATURE))
-                    for reader in readers
-                )
                 for reader, selected, _receipt in entry["bake_reader_snapshots"]:
                     if selected:
-                        self.set_mode(reader, False)
+                        self._require_owner(entry, reader, image)
+                        self.set_mode(reader, False, admitted=True)
+                self._require_original_readers(entry)
             metadata = self._image_metadata(image, route, result)
             entry["bake_old_size"] = tuple(image.size)
             entry["bake_snapshot"] = None if created else ImageSnapshot.capture(image, metadata)
+            if not created:
+                self._invalidate_image(image)
             # Changing interpretation can reload the packed buffer at its old size.
             if image.colorspace_settings.name != "Non-Color":
                 image.colorspace_settings.name = "Non-Color"
@@ -378,12 +594,12 @@ class BakeController:
             image.pixels.foreach_set(values)
             image.update()
             image.pack()
-            if image.packed_file is None or image.is_dirty:
-                raise RuntimeError("Bake Image could not be packed")
-            write_metadata(metadata)
-            image.update()
+            self._require_owner(entry, node, None if created else image)
+            self._commit_metadata(entry, metadata)
             if created:
+                self._require_owner(entry, node, None)
                 self._set_image(node, image)
+            self._require_original_readers(entry)
         except Exception:
             publish_failed = True
             raise
@@ -399,84 +615,162 @@ class BakeController:
         node = entry["node"]
         route = entry["route"]
         image = getattr(node, "pg_bake_image", None)
-        if image is None or image.get(BAKE_SIGNATURE) != route["receipt_signature"]:
+        if (image is None or image != entry["bake_image"]
+                or image.get(BAKE_SIGNATURE) != route["receipt_signature"]):
             raise RuntimeError("Bake Image changed before activation")
+        self._require_original_readers(entry)
         if self.wrapper(node) is None:
             self.ensure_wrapper(node)
-        node[BAKE_CONTEXT] = json.dumps(self._context(route), separators=(",", ":"))
-        self.write_receipt(node, route["receipt_signature"],
-                            bake_routes.backend_signature(route))
+        self._require_owner(entry, node, image)
+        context = json.dumps(self._context(route), separators=(",", ":"))
+        self._write_verified(((node, BAKE_CONTEXT, context),))
+        backend = bake_routes.backend_signature(route)
+        self.write_receipt(node, route["receipt_signature"], backend)
+        entry["bake_pending_invalidation"] |= entry["node_key"] in self.pending_invalidations
         self._remember_observation(node)
-        self.set_mode(node, True)
-        if not node.pg_use_bake:
-            raise RuntimeError("Bake output could not be activated")
-        write_metadata(((node, BAKE_ERROR, None),))
-        self._tag_readers(image, updated_node=node)
+        self._require_owner(entry, node, image)
+        self.set_mode(node, True, admitted=True)
+        self._write_verified(((node, BAKE_ERROR, None),))
+        self._tag_readers(entry, changed=True)
+        expected = {entry["node_key"]: (True, BakeReceipt(route["receipt_signature"], backend).encode())}
         for reader, selected, _receipt in entry.get("bake_reader_snapshots", ()):
-            if reader != node and selected and self.toggle_available(reader):
-                self.set_mode(reader, True)
+            if reader != node:
+                self._require_owner(entry, reader, image)
+                expected[reader.as_pointer()] = selected, reader.get(BAKE_NODE_SIGNATURE)
+                if selected:
+                    self.set_mode(reader, True, admitted=True)
         self.ensure_timer()
+        self._verify_readers(entry, expected)
+        if node.get(BAKE_CONTEXT) != context or not self.image_valid(node):
+            raise RuntimeError("Bake output could not be activated")
 
-    def _tag_readers(self, image, *, updated_node=None):
-        if updated_node is not None:
+    def _tag_readers(self, entry, *, changed):
+        image = entry["bake_image"]
+        readers = self._require_original_readers(entry)
+        if changed:
             self.mark_sources((image,))
-        for reader in self.nodes():
-            if bake_routes.is_bake_target(reader) and reader.pg_bake_image == image:
-                if updated_node is not None and reader != updated_node:
-                    self._persist_source_change(reader)
-                self.synchronize_output(reader, use_bake=reader.pg_use_bake)
-                reader.id_data.update_tag()
-                if reader.node_tree is not None:
-                    reader.node_tree.update_tag()
+        for reader in readers:
+            self._require_owner(entry, reader, image)
+            if changed and reader != entry["node"]:
+                self._persist_source_change(reader)
+            self.synchronize_output(reader, use_bake=reader.pg_use_bake)
+            reader.id_data.update_tag()
+            if reader.node_tree is not None:
+                reader.node_tree.update_tag()
 
-    def _rollback(self, entry, _result, error):
+    def _rollback(self, entry, _result, _error):
+        """Restore once within the original admission and acknowledge success."""
         image = entry.get("bake_image")
+        if image is None:
+            return True
+        if not self._same_generation(entry) or not self._same_operation(entry):
+            raise RuntimeError("Bake Image operation was superseded")
+        node = entry["node"]
+        if entry["bake_created_image"]:
+            # A new image can acquire another reader before activation fails.
+            # Revoke its durable validity even if it cannot be removed.
+            self._invalidate_image(image)
+            if node.pg_bake_image == image:
+                self._require_owner(entry, node, image)
+                self._set_image(node, None)
+                self._require_owner(entry, node, None)
+                self.set_mode(node, False, admitted=True)
+                self._require_owner(entry, node, None)
+                self._write_verified(entry["bake_receipt_snapshot"])
+                self._restore_tracking(entry)
+            readers, complete = self._readers(image)
+            if not bake_policy.restoration_allowed(
+                    self._same_generation(entry), self._same_operation(entry),
+                    complete, not readers):
+                raise RuntimeError("Could not release all readers of the failed Bake Image")
+            if image.users == 0:
+                self.bpy.data.images.remove(image, do_unlink=True)
+            return True
+
+        self._require_original_readers(entry)
         snapshot = entry.get("bake_snapshot")
-        node = entry.get("node")
+        if snapshot is not None:
+            self._invalidate_image(image)
+            snapshot.restore_properties(image)
+            old_size = entry["bake_old_size"]
+            if tuple(image.size) != old_size:
+                image.scale(*old_size)
+            self._require_original_readers(entry)
+            image.pixels.foreach_set(snapshot.pixels)
+            image.update()
+            image.pack()
+            self._require_original_readers(entry)
+            self._commit_metadata(entry, snapshot.metadata)
+        self._require_owner(entry, node, image)
+        self._write_verified(entry["bake_receipt_snapshot"])
+        expected = {}
+        for reader, selected, receipt in entry["bake_reader_snapshots"]:
+            self._require_owner(entry, reader, image)
+            if reader != node:
+                self._write_verified(((reader, BAKE_NODE_SIGNATURE, receipt),))
+            expected[reader.as_pointer()] = selected, receipt
+        self._require_owner(entry, node, image)
+        self._restore_tracking(entry)
+        # Restoration may have marked the previous receipt as invalidated.
+        expected[entry["node_key"]] = expected[entry["node_key"]][0], node.get(BAKE_NODE_SIGNATURE)
+        if snapshot is not None:
+            self._tag_readers(entry, changed=False)
+        for reader, selected, _receipt in entry["bake_reader_snapshots"]:
+            self._require_owner(entry, reader, image)
+            self.set_mode(reader, selected, admitted=True)
+        self._verify_readers(entry, expected)
+        if any(owner.get(key) != value for owner, key, value in entry["bake_receipt_snapshot"]
+               if key == BAKE_CONTEXT):
+            raise RuntimeError("Restored Bake context changed during reader activation")
+        if snapshot is not None:
+            self._verify_image_snapshot(image, snapshot, old_size)
+        return True
+
+    @staticmethod
+    def _image_invalid(image):
         try:
-            if image is None:
-                return
-            if entry.get("bake_created_image"):
-                if node is not None:
-                    if node.pg_bake_image == image:
-                        self._set_image(node, None)
-                    self.set_mode(node, False)
-                    write_metadata(entry.get("bake_receipt_snapshot", ()))
-                    self.sources.forget(node.as_pointer())
-                if image.users == 0:
-                    self.bpy.data.images.remove(image, do_unlink=True)
-                return
-            if snapshot is not None:
-                old_size = entry.get("bake_old_size", tuple(image.size))
-                snapshot.restore_properties(image)
-                if tuple(image.size) != tuple(old_size):
-                    image.scale(*old_size)
-                image.pixels.foreach_set(snapshot.pixels)
-                image.update()
-                image.pack()
-                if image.packed_file is None or image.is_dirty:
-                    raise RuntimeError("Restored Bake Image could not be packed")
-                write_metadata(snapshot.metadata)
-                image.update()
-            if node is not None:
-                write_metadata(entry["bake_receipt_snapshot"])
-                for reader, _selected, receipt in entry.get("bake_reader_snapshots", ()):
-                    write_metadata(((reader, BAKE_NODE_SIGNATURE, receipt),))
-                self.sources.forget(node.as_pointer())
-            if snapshot is not None:
-                self._tag_readers(image)
-            if node is not None:
-                node[BAKE_ERROR] = str(error)
-                for reader, selected, _receipt in entry.get("bake_reader_snapshots", ()):
-                    self.set_mode(reader, selected)
-        except Exception as rollback_error:
-            if image is not None:
-                write_metadata(((image, BAKE_IMAGE_SCHEMA, None),))
-                readers = tuple(candidate for candidate in self.nodes()
-                                if bake_routes.is_bake_target(candidate)
-                                and candidate.pg_bake_image == image)
-                self.block_nodes(readers, rollback_error)
-            raise ExceptionGroup("Bake Image rollback failed", [error, rollback_error])
+            return image.get(BAKE_IMAGE_SCHEMA) is None
+        except ReferenceError:
+            return True
+        except Exception:
+            return False
+
+    def _contain(self, entry, error):
+        """Revoke validity and verify every live reader after protective writes."""
+        image = entry["bake_image"]
+        if not self._same_generation(entry):
+            return False, False, False
+        try:
+            if self._same_operation(entry):
+                self._invalidate_image(image)
+        except Exception:
+            # A failed revocation must not suppress independent reader protection.
+            pass
+        previous = (reader for reader, _, _ in entry.get("bake_reader_snapshots", ()))
+        readers, complete = self._readers(image, fallback=(entry["node"], *previous))
+        blocked = True
+        for reader in readers:
+            try:
+                if not self._same_generation(entry):
+                    return False, False, False
+                if not self._reads_image(reader, image):
+                    continue
+                failures = self.block_nodes((reader,), error)
+                if failures is None or failures:
+                    blocked = False
+            except Exception:
+                blocked = False
+        # A callback may have attached a new reader, revived an earlier one,
+        # or republished the schema while protecting a different reader.
+        current, final_complete = self._readers(image)
+        try:
+            verified = all(self.verify_blocked(reader) for reader in current)
+        except Exception:
+            verified = False
+        return (
+            self._image_invalid(image), complete and final_complete,
+            bake_policy.containment_verified(blocked, self._same_generation(entry), verified),
+        )
 
     def tick(self):
         manager = self.manager
@@ -526,17 +820,30 @@ class BakeController:
         except (AttributeError, ReferenceError, RuntimeError):
             return
 
-    def current_signature(self, node, route):
-        if not self.sources.matches(route["source_revisions"]):
+    def current_signature(self, node, route, *, upstream_grades=None):
+        key = ("request", node.as_pointer())
+        baseline = route["source_revisions"]
+        if self.sources.bindings.get(key) != baseline or not self.sources.matches(baseline):
             return None
         dependencies = []
         current = bake_routes.observe(
-            node, route, dependencies=dependencies,
+            node, route, dependencies=dependencies, upstream_grades=upstream_grades,
             call_site="bake_current_signature",
         )["route"]
-        if current is None or self.sources.changed(("request", node.as_pointer()), dependencies):
+        if (current is None or self.sources.bindings.get(key) != baseline
+                or self.sources.changed(key, dependencies)):
             return None
         return current["request_signature"]
+
+    def _observe_snapshot(self, node, route, *, prepare=False):
+        # Resolve the actual readers again. The same route digest can be
+        # produced by new Blender nodes with the same name and settings.
+        upstream = []
+        signature = self.current_signature(node, route, upstream_grades=upstream)
+        if signature != route["request_signature"]:
+            return None, False
+        operation = self.prepare_kernels if prepare else self.verify_kernels
+        return signature, operation(node, upstream)
 
     def _remember_observation(self, node):
         dependencies = []
@@ -555,7 +862,9 @@ class BakeController:
             return None
         if track_sources:
             pointer = node.as_pointer()
-            if self.sources.source_changed(pointer, dependencies):
+            if self.sources.source_changed(
+                    pointer, dependencies,
+                    same_route=route["receipt_signature"] == self.receipt_signature(node)):
                 self._persist_source_change(node)
                 self.sources.bind(pointer, dependencies)
             elif pointer not in self.sources.bindings:
@@ -594,9 +903,36 @@ class BakeController:
     def request(self, node, context):
         if self.manager is None:
             raise RuntimeError("Bake manager is unavailable")
+        if self._quarantined(node.pg_bake_image):
+            raise RuntimeError("Bake Image recovery is incomplete")
         pointer = node.as_pointer()
         if pointer in self.manager.jobs:
             raise RuntimeError("This node already has a Bake request")
+        generation = self.lifecycle_generation()
+        destination = node.pg_bake_image
+
+        def observe(owner, accepted):
+            if generation != self.lifecycle_generation():
+                return None
+            entry = self.manager.jobs.get(pointer)
+            if entry is None or entry["route"] is not accepted:
+                return None
+            signature = self.current_signature(owner, accepted)
+            if generation != self.lifecycle_generation() or self.manager.jobs.get(pointer) is not entry:
+                return None
+            image = owner.pg_bake_image
+            if (None if image is None else source_key(image)) != entry["destination_key"]:
+                return None
+            return signature
+
+        def inspect(owner, accepted, *, prepare=False):
+            if generation != self.lifecycle_generation() or owner.pg_bake_image != destination:
+                return None, False
+            result = self._observe_snapshot(owner, accepted, prepare=prepare)
+            if generation != self.lifecycle_generation() or owner.pg_bake_image != destination:
+                return None, False
+            return result
+
         dependencies = []
         upstream_grades = []
         with self.gate().commit():
@@ -608,24 +944,29 @@ class BakeController:
         if self.scheduler is None:
             self.prepare_kernels(node, upstream_grades)
         with self.gate().commit():
+            if generation != self.lifecycle_generation() or node.pg_bake_image != destination:
+                raise RuntimeError("Bake owner changed during admission")
             if self.wrapper(node) is None:
                 self.ensure_wrapper(node)
             write_metadata(((node, BAKE_ERROR, None),))
             request_key = ("request", pointer)
-            self.sources.bind(request_key, dependencies)
+            self.sources.bind_snapshot(request_key, route["source_revisions"])
             try:
                 self.manager.request(
-                    node, route, self._publish, self.current_signature,
+                    node, route, self._publish, observe,
+                    snapshot_observation=inspect,
+                    destination_key=None if destination is None else source_key(destination),
                     activate_callback=self._activate,
                     rollback_callback=self._rollback,
+                    contain_callback=self._contain,
                     failure_callback=self._report_failure,
                     publication_context=self.gate().commit,
-                    prepare_kernels=(self.prepare_kernels if self.scheduler is not None else None),
+                    prepare_kernels=lambda owner, accepted: inspect(owner, accepted, prepare=True)[1],
                     defer_snapshot=self.scheduler is not None,
-                    upstream_grades=upstream_grades,
                 )
             except BaseException:
-                self.sources.forget(request_key)
+                if pointer not in self.manager.jobs:
+                    self.sources.forget(request_key)
                 raise
         self.ensure_timer()
 
@@ -733,8 +1074,8 @@ class BakeController:
         else:
             self.queue_reconcile((node,))
 
-    def mark_sources(self, dependencies):
-        affected = self.sources.invalidate(dependencies)
+    def mark_sources(self, dependencies, *, complete=True):
+        affected = self.sources.invalidate(dependencies, complete=complete)
         self.pending_invalidations.update(key for key in affected if isinstance(key, int))
         if affected:
             self.ensure_timer()
@@ -826,6 +1167,9 @@ class BakeController:
                 self.pending_invalidations.discard(pointer)
 
         for pointer, node in selected.items():
+            # Consume only the work this pass observed. A native callback may
+            # request another turn for the same pointer during synchronization.
+            self.pending_reconciliations.discard(pointer)
             using_bake = bool(node.pg_use_bake)
             job = None if self.manager is None else self.manager.jobs.get(pointer)
             has_receipt = self.receipt_signature(node) is not None
@@ -855,4 +1199,3 @@ class BakeController:
                 if retry_errors:
                     raise
                 self.fail_output(node, str(error))
-            self.pending_reconciliations.discard(pointer)

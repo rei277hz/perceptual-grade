@@ -8,20 +8,19 @@ from functools import lru_cache
 import math
 
 from ...kernel.prepare import prepare_tone
-from ...kernel.settings import APPEARANCE_LIMITS, TONE_LIMITS
+from ...kernel.pg01_spec import LIMITS
 from ...kernel.warp6 import FIELD_RANGES
-from . import output_geometry, output_scope
+from ...kernel.settings import OUTPUT_LIMITS
+from . import output_scope
 from .tone_scope import peak_j as tone_peak_j
 from .analysis import CHROMA_LIMIT, color_bar_targets
 
 
 _TARGETS = {label: (cb, cr) for label, cb, cr in color_bar_targets()}
 HANDLE_AXES = {"R": "cr", "C": "cr", "B": "yb", "Y": "yb"}
-BALANCE_SIGNS = {"R": 1., "C": -1., "B": 1., "Y": -1.}
-TONE_RAILS = ("saturation_stops", "saturation_contrast", "sqrt_chroma_compression_strength",
-              "compression_slope", "tone_tangent_stops", "shadow_contrast",
-              "color_follows_contrast", "merged_black_level")
-SLIDER_RANGES = {"exposure": (-6., 6.), **TONE_LIMITS, **APPEARANCE_LIMITS}
+# Each rail rises toward a brighter endpoint. Positive Balance darkens red or blue.
+BALANCE_SIGNS = {"R": -1., "C": 1., "B": -1., "Y": 1.}
+EXPOSURE_RANGE = LIMITS["exposure"]
 BALANCE_RANGE = (-2., 2.)
 DEFAULT_LINEAR_SIZE = 300.
 DEFAULT_WARP_SIZE = 340.
@@ -32,7 +31,6 @@ MAX_LINEAR_SIZE = 900.
 MIN_TONE_SIZE = (280., 232.)
 MAX_TONE_SIZE = (1200., 900.)
 _RESIZE_GRIP = 8.
-DISTRIBUTION_DRAG_FIELDS = frozenset(("linear_spreads", "saturation_contrast"))
 _LINEAR_HANDLE_HIT_RADIUS = 7.
 _BALANCE_RAIL_WIDTH = 12.
 _BALANCE_RAIL_HEIGHT = 80.
@@ -70,37 +68,6 @@ def curve_point(rect, source, target, peak_j):
     x, y, width, height = rect
     return (x + min(1., max(0., source / peak_j)) * width,
             y + min(1., max(0., target / peak_j)) * height)
-
-
-def knee_point(rect, value):
-    x, y, width, _ = rect
-    return x + value * width, y
-
-
-def appearance_control_at(rect, appearance, peak_j, point, scale):
-    """The guide moves the compression knee. Each half has a separate drag."""
-    x, y, width, height = rect
-    handle = knee_point(rect, appearance.saturation_knee)
-    band = 5. * scale
-    if math.dist(point, handle) <= band:
-        return "saturation_knee"
-    if contains(rect, point):
-        if abs(point[0] - handle[0]) <= band:
-            return "saturation_knee"
-        return "linear_spreads" if point[0] < x + .5 * width else "saturation_contrast"
-    return None
-
-
-def drag_linear_spreads(spreads, dx, width):
-    """Apply a common scale to the two press-time axis lengths."""
-    lengths = tuple(1. + spread / 100. for spread in spreads)
-    longest = max(lengths)
-    if dx == 0. or longest == 0.:
-        return spreads
-    limit = 2.5 / longest
-    stops = dx / width
-    factor = limit if stops >= math.log2(limit) else 2. ** stops
-    return tuple(100. * (length * factor - 1.) for length in lengths)
 
 
 def tone_anchor_levels(model):
@@ -149,7 +116,7 @@ def layout(stage, width, height, scale=1.0, position=(24.0, 24.0), size=None):
     inner_width = panel_width - 24 * scale
     # Reserve the full wordmark when it fits. On narrow panels keep all
     # four tabs clear of the close button and let the wordmark shorten.
-    tab_x = px + min(132 * scale, panel_width - 210 * scale)
+    tab_x = px + min(132 * scale, panel_width - 235 * scale)
     result = {
         "rect": _rect(px, py, panel_width, panel_height),
         "bounds": _rect(12 * scale, 12 * scale, available_width, available_height),
@@ -157,6 +124,9 @@ def layout(stage, width, height, scale=1.0, position=(24.0, 24.0), size=None):
                  else (panel_width / scale, panel_height / scale)),
         "header": _rect(px, py + panel_height - header_height,
                          panel_width, header_height),
+        "reset_page": _rect(px + panel_width - 53.0 * scale,
+                            py + panel_height - 27.0 * scale,
+                            22.0 * scale, 22.0 * scale),
         "close": _rect(px + panel_width - 28.0 * scale,
                         py + panel_height - 27.0 * scale,
                         22.0 * scale, 22.0 * scale),
@@ -226,65 +196,41 @@ def layout(stage, width, height, scale=1.0, position=(24.0, 24.0), size=None):
         plot_height = unit * output_scope.Y_MAX
         button_width = (inner_width - 6 * scale) * .5
         column_x = inner_x + inner_width - column_width
-        header_y = py + panel_height - 84 * scale
-        row_step = min(30 * scale, max(17 * scale, (panel_height - 180 * scale) / 3))
-        threshold_x = column_x + 16 * scale
-        value_width = max(0., column_width - 19 * scale)
-        output_values = {}
-        output_labels = {}
-        for index, name in enumerate(output_geometry.HUES):
-            baseline = header_y - (17 * scale + index * row_step)
-            output_labels[name] = _rect(column_x, baseline - 5 * scale,
-                                        13 * scale, 14 * scale)
-            output_values[name + "_threshold"] = _rect(
-                threshold_x, baseline - 5 * scale, value_width, 14 * scale,
-            )
-        shared_limit_track = _rect(column_x, output_labels["yellow"][1] - 33 * scale,
-                               column_width, 14 * scale)
+        row_height = min(44 * scale, (panel_height - 132 * scale) / len(OUTPUT_LIMITS))
+        row_top = py + panel_height - 66 * scale
         result.update({
             "output": _rect(chart_left + (chart_width - plot_width) * .5,
                             chart_bottom + (chart_height - plot_height) * .5,
                             plot_width, plot_height),
             "output_title": _rect(inner_x, py + panel_height - 53 * scale,
                                   inner_width, 18 * scale),
-            "output_headers": {
-                "threshold": _rect(threshold_x, header_y - 4 * scale,
-                                   value_width, 12 * scale),
+            "output_sliders": {
+                field: _rect(column_x, row_top - (index + 1) * row_height,
+                             column_width, row_height)
+                for index, field in enumerate(OUTPUT_LIMITS)
             },
-            "output_labels": output_labels,
-            "output_values": output_values,
-            "shared_limit_title": _rect(column_x, shared_limit_track[1] + 14 * scale,
-                                     column_width, 12 * scale),
-            "shared_limit": shared_limit_track,
-            "limit_to_gamut": _rect(inner_x, py + 28 * scale, button_width, 22 * scale),
+            "clip_negative": _rect(inner_x, py + 28 * scale, button_width, 22 * scale),
             "affected_only": _rect(inner_x + button_width + 6 * scale,
                                   py + 28 * scale, button_width, 22 * scale),
         })
     else:
-        # Both plots reserve a left gutter for their vertical tick labels.
-        appearance_column = 104 * scale + .45 * (inner_width - 256 * scale)
-        tone_x = inner_x + appearance_column + 14 * scale
+        # Keep the outer Saturation Contrast cap clear of the curve's y-axis labels.
+        appearance_x = inner_x + 26 * scale
+        gap = 34 * scale
         inner_right = inner_x + inner_width
-        curve_x = tone_x + 20 * scale
-        curve_y = py + 98 * scale
         curve_right = inner_right - 6 * scale
-        curve_top = py + panel_height - 86 * scale
-        curve_width = curve_right - curve_x
-        curve_height = curve_top - curve_y
-        appearance_width = appearance_column - 26 * scale
-        appearance_height = curve_height
-        title_y = py + panel_height - 58 * scale
-        rail_width = (inner_width - 18 * scale) / 4
-        for index, field in enumerate(TONE_RAILS):
-            result[field] = _rect(inner_x + (index % 4) * (rail_width + 6 * scale),
-                                  py + (47 - 22 * (index // 4)) * scale, rail_width, 21 * scale)
+        plot_width = curve_right - appearance_x - gap
+        plot_height = panel_height - 150 * scale
+        side = min(.55 * plot_width, plot_height)
+        curve_x = curve_right - side
+        curve_y = py + 64 * scale + .5 * (plot_height - side)
+        tone_x = curve_x - 22 * scale
+        title_y = curve_y + side + 28 * scale
         result.update({
-            "appearance": _rect(inner_x + 26 * scale, curve_y,
-                                appearance_width, appearance_height),
-            "curve": _rect(curve_x, curve_y, curve_width, curve_height),
+            "appearance": _rect(appearance_x, curve_y, plot_width - side, side),
+            "curve": _rect(curve_x, curve_y, side, side),
             "curve_title": _rect(tone_x, title_y, inner_right - tone_x, 24 * scale),
-            "exposure": _rect(curve_x, curve_y - 16 * scale, curve_width, 16 * scale),
-            "exposure_track": ((curve_x, curve_y), (curve_right, curve_y)),
+            "tone_readout": _rect(inner_x, curve_y - 39 * scale, inner_width, 13 * scale),
         })
     grip = _RESIZE_GRIP * scale
     x, y, panel_width, panel_height = result["rect"]
@@ -405,7 +351,7 @@ def handle_positions(rect, linear, scale=1.0):
 def handle_balance(linear, label):
     """Return the user-facing balance value shown at one color endpoint."""
     axis = HANDLE_AXES[label]
-    value = -linear.balance[int(axis == "yb")]
+    value = linear.balance[int(axis == "yb")]
     return value * BALANCE_SIGNS[label]
 
 

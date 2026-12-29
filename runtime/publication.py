@@ -6,9 +6,9 @@ from contextlib import contextmanager
 from collections import deque
 from dataclasses import dataclass, field, replace
 import threading
-from typing import Optional
+from typing import Literal, Optional
 
-from ..policy import render_preflight
+from ..policy import publication, render_preflight
 
 
 JOBS = ("RENDER", "RENDER_PREVIEW", "OBJECT_BAKE", "COMPOSITE",
@@ -17,10 +17,27 @@ MODAL_READERS = frozenset({
     "OBJECT_OT_lightprobe_cache_bake",
     "OBJECT_OT_bake_image",
 })
+_WRITER_ACTIONS = {
+    "commit": ("reserve",),
+    "graph": ("join", "reserve"),
+    "confirm": ("enter",),
+}
 
 
 class PublicationDeferred(RuntimeError):
     """Host activity currently prevents publishing a prepared image."""
+
+
+def _error_text(error):
+    # Host exceptions can format RNA on demand. Never do that under a lock.
+    try:
+        return str(error)
+    except Exception:
+        return type(error).__name__
+
+
+def _failure_event(error):
+    return render_preflight.Event("failed", error=_error_text(error))
 
 
 @dataclass(frozen=True)
@@ -43,6 +60,7 @@ class RenderPreflightTicket:
     _finished: threading.Event = field(default_factory=threading.Event)
     _error: Optional[BaseException] = None
     _lock: threading.Lock = field(default_factory=threading.Lock)
+    _invalidated: bool = False
 
     def _resolve(self, event, *, error=None):
         with self._lock:
@@ -54,21 +72,15 @@ class RenderPreflightTicket:
                 )
             return effects
 
-    def fail(self, error):
-        return self._resolve(render_preflight.Event("failed", error=str(error)),
-                             error=error)
+    def _reject(self, message):
+        return self._resolve(render_preflight.Event("failed", error=message),
+                             error=PublicationDeferred(message))
 
     @property
     def failure_authorized(self):
+        """Terminal outcome only. Host writes require a fresh gate effect."""
         with self._lock:
             return self.state.phase == "failed"
-
-    def deliver(self):
-        with self._lock:
-            if self.state.phase in ("released", "failed"):
-                self._finished.set()
-                return True
-            return False
 
     def wait(self):
         if threading.current_thread() is threading.main_thread():
@@ -76,6 +88,13 @@ class RenderPreflightTicket:
         self._finished.wait()
         if self._error is not None:
             raise self._error
+
+
+@dataclass(frozen=True)
+class _RenderScope:
+    ticket: RenderPreflightTicket
+    expected_job: Optional[str]
+    authority: Literal["publish", "protect"]
 
 
 class PublicationGate:
@@ -89,25 +108,30 @@ class PublicationGate:
     def __init__(self, bpy):
         self._bpy = bpy
         self._lock = threading.Lock()
-        self._callbacks = 0
+        self._state = publication.new()
         self._evaluations = {}
-        self._epoch = 0
-        self._committing = False
         self._preflight_queue = deque()
         self._preflight_active = None
         self._preflight_scope = None
+
+    @property
+    def _committing(self):
+        return self._state.writer != "idle" or self._preflight_scope is not None
+
+    def _step_locked(self, event):
+        self._state, effects = publication.step(self._state, event)
+        return effects.action
 
     @contextmanager
     def callback(self):
         """Mark a render/compositor callback as active while it records events."""
         with self._lock:
-            self._epoch += 1
-            self._callbacks += 1
+            self._step_locked(publication.Event("callback"))
         try:
             yield
         finally:
             with self._lock:
-                self._callbacks -= 1
+                self._step_locked(publication.Event("returned"))
 
     def evaluation_started(self, kind, identity=0, *, snapshot=None):
         """Latch a render or compositor evaluation until its terminal callback."""
@@ -119,8 +143,8 @@ class PublicationGate:
                for identity, generation in frozen):
             raise TypeError("Evaluation snapshots must contain plain integer identities and generations")
         with self._lock:
-            self._epoch += 1
-            receipt = EvaluationReceipt(kind, key[1], self._epoch, frozen)
+            self._step_locked(publication.Event("evaluation"))
+            receipt = EvaluationReceipt(kind, key[1], self._state.epoch, frozen)
             self._evaluations.setdefault(key, deque()).append(receipt)
             return receipt.epoch
 
@@ -141,22 +165,29 @@ class PublicationGate:
             return replace(receipt, successful=bool(successful))
 
     def _invalidate_render_preflight_locked(self, lease, successful):
-        tickets = []
-        for _ in range(len(self._preflight_queue)):
-            ticket = self._preflight_queue.popleft()
-            if ticket.lease is lease:
-                tickets.append(ticket)
-            else:
-                self._preflight_queue.append(ticket)
-        active = self._preflight_active
-        if active is not None and active.lease is lease:
-            tickets.append(active)
-            self._preflight_active = None
         message = ("Render ended before Grade preflight completed" if successful
                    else "Render was cancelled during Grade preflight")
-        for ticket in tickets:
-            ticket.fail(PublicationDeferred(message))
-            ticket.deliver()
+        self._detach_locked("cancel", message, lease=lease)
+
+    def _tickets_locked(self):
+        tickets = tuple(self._preflight_queue)
+        if self._preflight_active is not None:
+            tickets += (self._preflight_active,)
+        return tickets
+
+    def _detach_locked(self, kind, message, *, lease=None):
+        for ticket in self._tickets_locked():
+            if self._ticket_action_locked(ticket, kind, ended=lease) == "detach":
+                ticket._reject(message)
+                self._deliver_locked(ticket)
+
+    def _deliver_locked(self, ticket):
+        """Consume a detach or delivery while ownership is still exclusive."""
+        if self._preflight_active is ticket:
+            self._preflight_active = None
+        else:
+            self._preflight_queue.remove(ticket)
+        ticket._finished.set()
 
     def evaluation_active(self, kind, identity=0) -> bool:
         """Report whether this scene still has a matching native evaluation."""
@@ -174,10 +205,30 @@ class PublicationGate:
             return None
         return key[1], receipts[0].epoch
 
-    def _owns_render_lease_locked(self, ticket):
+    def _ticket_action_locked(self, ticket, kind, *, ended=None, worker=False,
+                              failure_handled=False):
+        """Sample queue identity, scope and lease together before each effect."""
+        position = None
+        if self._preflight_active is ticket:
+            position = "active"
+        elif ticket in self._preflight_queue:
+            position = "queued"
         receipts = self._evaluations.get(("render", ticket.state.scene_identity), ())
-        return (len(self._evaluations) == 1 and len(receipts) == 1
-                and receipts[0] is ticket.lease)
+        observed = ended if ended is not None else (receipts[0] if receipts else None)
+        scope = self._preflight_scope
+        entered = scope is not None and scope.ticket is ticket
+        return render_preflight.ticket_effect(ticket.state, render_preflight.TicketEvent(
+            kind, position=position,
+            lease_epoch=None if ticket.lease is None else ticket.lease.epoch,
+            observed_epoch=None if observed is None else observed.epoch,
+            lease_conflict=len(receipts) > 1,
+            occupied=self._preflight_active is not None or (scope is not None and not entered),
+            blocked=bool(self._state.callbacks or len(self._evaluations) != 1
+                         or self._committing and not entered),
+            entered=entered, delivered=ticket._finished.is_set(),
+            invalidated=ticket._invalidated, worker=worker,
+            failure_handled=failure_handled,
+        )).action
 
     def current_compositor(self):
         """Return the sole observed compositor scene and evaluation epoch."""
@@ -195,21 +246,21 @@ class PublicationGate:
             ticket = RenderPreflightTicket(
                 render_preflight.new(scene_identity, frame, subframe), lease,
             )
-            if lease is None:
-                ticket.fail(PublicationDeferred(
-                    "Render preflight requires one matching active render lease"))
+            action = self._ticket_action_locked(ticket, "request")
+            if action == "reject":
+                ticket._reject("Render preflight requires one matching active render lease")
+            elif action != "queue":
+                raise PublicationDeferred("Render ticket was not authorized")
             self._preflight_queue.append(ticket)
             return ticket
 
     def invalidate_render_preflights(self):
         """Fence tickets issued before Blender replaces the working scene IDs."""
         with self._lock:
-            tickets = list(self._preflight_queue)
-            if self._preflight_active is not None:
-                tickets.append(self._preflight_active)
-            for ticket in tickets:
-                ticket.fail(PublicationDeferred(
-                    "Render preflight was invalidated by host lifecycle reset"))
+            for ticket in self._tickets_locked():
+                if self._ticket_action_locked(ticket, "invalidate") == "invalidate":
+                    ticket._invalidated = True
+                    ticket._reject("Render preflight was invalidated by host lifecycle reset")
 
     def take_render_preflight(
             self, exact: Optional[RenderPreflightTicket] = None,
@@ -218,15 +269,10 @@ class PublicationGate:
         if threading.current_thread() is not threading.main_thread():
             raise RuntimeError("Render preflight must be taken on Blender's main thread")
         with self._lock:
-            if self._preflight_active is not None or not self._preflight_queue:
+            ticket = exact if exact is not None else next(iter(self._preflight_queue), None)
+            if ticket is None or self._ticket_action_locked(ticket, "claim") != "claim":
                 return None
-            if exact is None:
-                ticket = self._preflight_queue.popleft()
-            elif exact in self._preflight_queue:
-                self._preflight_queue.remove(exact)
-                ticket = exact
-            else:
-                return None
+            self._preflight_queue.remove(ticket)
             self._preflight_active = ticket
             return ticket
 
@@ -239,41 +285,29 @@ class PublicationGate:
         """Clear lifecycle receipts after load/undo once host work is quiescent."""
         if threading.current_thread() is not threading.main_thread():
             raise RuntimeError("Publication gate reset requires Blender's main thread")
-        reason = self._activity_reason()
-        if reason is not None:
-            raise PublicationDeferred(reason)
-        with self._lock:
-            if self._committing or self._callbacks or self._evaluations:
-                raise PublicationDeferred(
-                    "Cannot reset publication state during an active evaluation")
-            self._epoch += 1
-            epoch = self._epoch
-            tickets = tuple(self._preflight_queue)
-            self._preflight_queue.clear()
-            if self._preflight_active is not None:
-                tickets += (self._preflight_active,)
-                self._preflight_active = None
-            self._evaluations.clear()
-        error = PublicationDeferred("Render preflight was invalidated by host lifecycle reset")
-        for ticket in tickets:
-            ticket.fail(error)
-            ticket.deliver()
-        return epoch
+        with self._admit("reset"):
+            self._detach_locked("reset", "Render preflight was invalidated by host lifecycle reset")
+            return self._state.epoch
 
     def quiescent_since(self, epoch):
         """Check tracked activity since a reset already verified host quiescence."""
         if threading.current_thread() is not threading.main_thread():
             return False
         with self._lock:
-            return (self._epoch == epoch and not self._committing and not self._callbacks
-                    and not self._evaluations and not self._preflight_queue
-                    and self._preflight_active is None)
+            event = self._observation_locked("release", epoch)
+            return self._step_locked(event) == "release"
+
+    def _job_running(self, job):
+        running = self._bpy.app.is_job_running(job)
+        if type(running) is not bool:
+            raise ValueError("Unknown Blender job status for " + job)
+        return running
 
     def _activity_reason(self, *, render_preflight_job=None) -> Optional[str]:
         try:
             managers = tuple(self._bpy.data.window_managers)
             if (render_preflight_job is None
-                    and any(manager.is_interface_locked for manager in managers)):
+                    and any(manager.is_interface_locked is not False for manager in managers)):
                 return "Blender interface is locked"
             for manager in managers:
                 for window in tuple(manager.windows):
@@ -283,11 +317,71 @@ class PublicationGate:
             for job in JOBS:
                 if job == render_preflight_job:
                     continue
-                if self._bpy.app.is_job_running(job):
+                if self._job_running(job):
                     return "Blender job is active: " + job
-        except (AttributeError, ReferenceError, RuntimeError, TypeError, ValueError) as error:
-            return "Could not inspect Blender publication state: " + str(error)
+        except Exception as error:
+            return "Could not inspect Blender publication state: " + _error_text(error)
         return None
+
+    def _observation_locked(self, kind, epoch, *, clear=False, ticket=None, entering=None):
+        scope = self._preflight_scope
+        request = entering or "publish"
+        if kind != "render" and scope is not None:
+            ticket = scope.ticket
+            request = scope.authority
+        authority = None
+        if ticket is not None:
+            authority = self._ticket_action_locked(ticket, request) == request
+        return publication.Event(
+            kind, observed_epoch=epoch, native_clear=clear,
+            evaluating=bool(self._evaluations), render_authority=authority,
+            tickets=bool(self._preflight_queue or self._preflight_active is not None),
+        )
+
+    @contextmanager
+    def _admit(self, kind, *, epoch=None, ticket=None, entering=None):
+        """Inspect outside the lock, then consume the policy decision under it.
+
+        Callers leave this internal context before running any Blender code.
+        """
+        if threading.current_thread() is not threading.main_thread():
+            raise PublicationDeferred("Image publication requires Blender's main thread")
+        with self._lock:
+            if epoch is None:
+                epoch = self._state.epoch
+            event = self._observation_locked(kind, epoch, ticket=ticket, entering=entering)
+            exclusion = publication.exclusion(self._state, event)
+            if exclusion is not None and kind != "reset":
+                raise PublicationDeferred(exclusion)
+            scope = self._preflight_scope
+            expected_job = scope.expected_job if scope is not None and event.render_authority else None
+        if entering:
+            try:
+                jobs = tuple(job for job in ("RENDER", "RENDER_PREVIEW") if self._job_running(job))
+            except Exception as error:
+                raise PublicationDeferred("Could not inspect Blender render jobs") from error
+            if len(jobs) > 1:
+                raise PublicationDeferred("Could not identify one expected render job")
+            # Synchronous/background renders may have no Window Manager job.
+            expected_job = jobs[0] if jobs else None
+        reason = self._activity_reason(render_preflight_job=expected_job)
+        with self._lock:
+            event = self._observation_locked(
+                kind, epoch, clear=reason is None, ticket=ticket, entering=entering,
+            )
+            state, effects = publication.step(self._state, event)
+            if effects.action not in _WRITER_ACTIONS.get(kind, (kind,)):
+                raise PublicationDeferred(reason or publication.exclusion(self._state, event)
+                                          or "Publication was not authorized")
+            self._state = state
+            yield effects.action, expected_job
+
+    def _allowed(self, kind):
+        try:
+            with self._admit(kind):
+                return True
+        except PublicationDeferred:
+            return False
 
     def quiescent(self) -> bool:
         """Observe reclaim readiness, including inside an ordinary commit.
@@ -295,15 +389,7 @@ class PublicationGate:
         This query grants no permission to mutate host data. In particular an
         active render preflight is never a quiescent reclamation boundary.
         """
-        if threading.current_thread() is not threading.main_thread():
-            return False
-        with self._lock:
-            if self._callbacks or self._evaluations:
-                return False
-        if self._activity_reason() is not None:
-            return False
-        with self._lock:
-            return not self._callbacks and not self._evaluations
+        return self._allowed("quiet")
 
     def retirement_allowed(self) -> bool:
         """Observe a quiescent or exclusively admitted render-preflight scope.
@@ -312,210 +398,149 @@ class PublicationGate:
         scope records the expected render job only after preflight validation;
         the render worker is then parked behind its unfinished ticket.
         """
-        if self.quiescent():
-            return True
-        if threading.current_thread() is not threading.main_thread():
-            return False
-        with self._lock:
-            scope = self._preflight_scope
-            if scope is None or not self._committing or self._callbacks:
-                return False
-            ticket, expected_job = scope
-            if (self._preflight_active is not ticket or ticket._finished.is_set()
-                    or not self._owns_render_lease_locked(ticket)):
-                return False
-        if self._activity_reason(render_preflight_job=expected_job) is not None:
-            return False
-        with self._lock:
-            return (self._preflight_scope == scope and self._committing
-                    and not self._callbacks and self._owns_render_lease_locked(ticket)
-                    and self._preflight_active is ticket and not ticket._finished.is_set())
-
-    def _observation_reason(self) -> Optional[str]:
-        with self._lock:
-            if self._committing:
-                return "An image publication is already active"
-            if self._callbacks:
-                return "Image publication is deferred from a native callback"
-            if self._evaluations:
-                return "Blender render or compositor evaluation is active"
-        return None
+        return self._allowed("retire")
 
     def reason(self) -> Optional[str]:
         """Return why publication is blocked, or ``None`` when admitted."""
-        if threading.current_thread() is not threading.main_thread():
-            return "Image publication requires Blender's main thread"
-        reason = self._observation_reason()
-        if reason is not None:
-            return reason
-        reason = self._activity_reason()
-        if reason is not None:
-            return reason
-        # A callback may have started while host job state was inspected.
-        return self._observation_reason()
+        try:
+            with self._admit("check"):
+                return None
+        except PublicationDeferred as error:
+            return str(error)
 
     def blocked(self) -> bool:
         return self.reason() is not None
 
-    @contextmanager
     def graph_commit(self):
-        """Compose graph reconciliation with an admitted foreground scope.
+        """Recheck all readers before composing with an admitted writer."""
+        return self._write("graph")
 
-        Normal publication and render preflight may invoke nested graph
-        consumers.
-        """
-        if threading.current_thread() is not threading.main_thread():
-            raise PublicationDeferred("Graph reconciliation requires Blender's main thread")
-        with self._lock:
-            composing = self._committing and not self._callbacks
-        if composing:
-            yield
-        else:
-            with self.commit():
-                yield
-
-    @contextmanager
     def commit(self):
         """Admit one synchronous image publication or raise Deferred."""
-        reason = self.reason()
-        if reason is not None:
-            raise PublicationDeferred(reason)
+        return self._write("commit")
 
-        with self._lock:
-            if self._committing or self._callbacks or self._evaluations:
-                raise PublicationDeferred("Blender evaluation became active")
-            self._committing = True
+    @contextmanager
+    def _write(self, kind):
+        with self._admit(kind) as (action, _):
+            epoch = self._state.epoch
+        if action == "join":
+            yield
+            return
         try:
-            reason = self._activity_reason()
-            if reason is not None:
-                raise PublicationDeferred(reason)
-            with self._lock:
-                if self._callbacks or self._evaluations:
-                    raise PublicationDeferred("Blender evaluation became active")
+            with self._admit("confirm", epoch=epoch):
+                pass
             yield
         finally:
             with self._lock:
-                self._committing = False
+                self._step_locked(publication.Event("leave"))
 
     @contextmanager
     def render_preflight(self, ticket, *, defer=False, deliver_failure=True):
-        """Commit only the main-thread reconcile requested by an active render.
+        """Admit only this render's main-thread writes.
 
-        This scope exempts only that render's active lease and identified job,
-        along with its interface lock. Other render jobs, modal bake operations
-        and compositor leases still defer publication. A host adapter can defer
-        failed-ticket delivery until it has applied the policy-authorized failure.
+        The Blender adapter defers failure delivery until it has reconciled
+        visible output. Only a worker blocked before entry can be requeued.
         """
+        if threading.current_thread() is not threading.main_thread():
+            raise PublicationDeferred("Render preflight requires Blender's main thread")
+        with self._lock:
+            if self._preflight_active is not ticket or self._preflight_scope is not None:
+                raise PublicationDeferred("Render preflight ticket is not active")
+
         error = None
-        claimed = False
-        acquired = False
-        entered = False
-        retry = False
+        failure_event = None
         try:
-            if threading.current_thread() is not threading.main_thread():
-                raise PublicationDeferred("Render preflight requires Blender's main thread")
-            with self._lock:
-                if self._preflight_active is not ticket:
-                    raise PublicationDeferred("Render preflight ticket is not active")
-                claimed = True
-                if self._committing or self._callbacks:
-                    raise PublicationDeferred("Another host callback or publication is active")
-                if not self._owns_render_lease_locked(ticket):
-                    raise PublicationDeferred("Another native evaluation is active")
-
-            render_jobs = tuple(job for job in ("RENDER", "RENDER_PREVIEW")
-                                if self._bpy.app.is_job_running(job))
-            if len(render_jobs) > 1:
-                raise PublicationDeferred("Could not identify one expected render job")
-            # Synchronous/background renders may have no Window Manager job.
-            expected_job = render_jobs[0] if render_jobs else None
-
-            with self._lock:
-                if self._committing or self._callbacks:
-                    raise PublicationDeferred("Another host callback or publication is active")
-                if not self._owns_render_lease_locked(ticket):
-                    raise PublicationDeferred("Render evaluation changed during preflight")
-                self._committing = True
-                acquired = True
-
-            reason = self._activity_reason(render_preflight_job=expected_job)
-            if reason is not None:
-                raise PublicationDeferred(reason)
-            with self._lock:
-                if self._callbacks or not self._owns_render_lease_locked(ticket):
-                    raise PublicationDeferred("Another native evaluation became active")
-                self._preflight_scope = ticket, expected_job
-            entered = True
+            with self._admit("render", ticket=ticket, entering="enter") as (_, expected_job):
+                self._preflight_scope = _RenderScope(ticket, expected_job, "publish")
             yield
         except BaseException as failure:
             error = failure
+            failure_event = _failure_event(failure)
             raise
         finally:
             with self._lock:
-                if acquired:
+                retry = (isinstance(error, PublicationDeferred)
+                         and self._ticket_action_locked(ticket, "defer", worker=defer) == "requeue")
+                if self._preflight_scope is not None and self._preflight_scope.ticket is ticket:
                     self._preflight_scope = None
-                    self._committing = False
-                if claimed and self._preflight_active is ticket:
-                    retry = defer and not entered and isinstance(error, PublicationDeferred)
-                    if retry:
-                        self._preflight_active = None
-                        # Admission can race with a second host reader. Keep
-                        # the request live for the next foreground timer turn;
-                        # only failures after yielding are terminal.
-                        self._preflight_queue.appendleft(ticket)
-                    elif (deliver_failure or (error is None
-                            and ticket.state.phase == "released")):
-                        self._preflight_active = None
-            if claimed and not retry:
-                if error is not None:
-                    ticket.fail(error)
-                elif ticket.state.phase == "waiting":
-                    ticket.fail(RuntimeError(
-                        "Render preflight exited without an exact publication receipt"))
-                if (deliver_failure or ticket.state.phase == "released"):
-                    ticket.deliver()
+                if retry:
+                    self._preflight_active = None
+                    self._preflight_queue.appendleft(ticket)
+                else:
+                    if self._ticket_action_locked(ticket, "fail") == "fail":
+                        if failure_event is None:
+                            failure_event = render_preflight.Event(
+                                "failed",
+                                error="Render preflight exited without an exact publication receipt",
+                            )
+                        ticket._resolve(failure_event, error=error)
+                    if deliver_failure or ticket.state.phase == "released":
+                        self._finish_locked(ticket, failure_handled=deliver_failure)
+
+    def require_render_preflight(self, ticket):
+        """Recheck authority after a potentially reentrant host operation."""
+        with self._admit("render", ticket=ticket):
+            pass
 
     def publish_render_preflight(self, ticket, *, scene_identity, frame, subframe,
-                                 signature, published_signature):
+                                 signature, published_signature, inventory_complete,
+                                 bindings_verified):
         """Resolve the admitted ticket from the main thread's observed frame."""
-        if threading.current_thread() is not threading.main_thread():
-            raise PublicationDeferred("Render preflight publication requires Blender's main thread")
-        with self._lock:
-            scope = self._preflight_scope
-            if (self._preflight_active is not ticket or scope is None
-                    or scope[0] is not ticket or not self._committing
-                    or self._callbacks or ticket._finished.is_set()):
-                raise PublicationDeferred("Render preflight ticket is outside its admitted scope")
-            if not self._owns_render_lease_locked(ticket):
-                raise PublicationDeferred("Another native evaluation became active")
-            expected_job = scope[1]
-
-        reason = self._activity_reason(render_preflight_job=expected_job)
-        if reason is not None:
-            raise PublicationDeferred(reason)
-
-        with self._lock:
-            if (self._preflight_active is not ticket
-                    or self._preflight_scope != scope or not self._committing
-                    or self._callbacks or ticket._finished.is_set()
-                    or not self._owns_render_lease_locked(ticket)):
-                raise PublicationDeferred("Render preflight authorization changed before publication")
+        with self._admit("render", ticket=ticket):
             return ticket._resolve(render_preflight.Event(
                 "published", scene_identity=scene_identity, frame=frame, subframe=subframe,
                 signature=signature, published_signature=published_signature,
+                inventory_complete=inventory_complete, bindings_verified=bindings_verified,
             ))
 
+    def fail_render_preflight(self, ticket, error):
+        """Settle an inline ticket when its exact dispatch could not run."""
+        event = _failure_event(error)
+        with self._lock:
+            if self._ticket_action_locked(ticket, "fail") == "fail":
+                ticket._resolve(event, error=error)
+
+    def render_failure_current(self, ticket):
+        """A terminal outcome alone never permits writing scene output."""
+        if threading.current_thread() is not threading.main_thread():
+            return False
+        with self._lock:
+            return self._ticket_action_locked(ticket, "finish") == "revoke"
+
+    def reconcile_render_failure(self, ticket, revoke):
+        """Revoke live output before waking its worker, even on callback failure."""
+        if threading.current_thread() is not threading.main_thread():
+            raise RuntimeError("Render preflight failure requires Blender's main thread")
+        with self._lock:
+            if ticket.state.phase != "failed":
+                return
+            action = self._ticket_action_locked(ticket, "finish")
+            if action == "deliver":
+                self._deliver_locked(ticket)
+        if action == "revoke":
+            try:
+                with self._admit("render", ticket=ticket, entering="protect") as (_, expected_job):
+                    self._preflight_scope = _RenderScope(ticket, expected_job, "protect")
+                try:
+                    revoke(self, ticket)
+                finally:
+                    with self._lock:
+                        self._preflight_scope = None
+            finally:
+                self.finish_render_preflight_failure(ticket)
+
+    def _finish_locked(self, ticket, *, failure_handled):
+        if self._ticket_action_locked(
+                ticket, "finish", failure_handled=failure_handled) != "deliver":
+            return False
+        self._deliver_locked(ticket)
+        return True
+
     def finish_render_preflight_failure(self, ticket):
-        """Deliver a terminal failure after the host adapter revokes output."""
+        """Deliver a terminal failure after the adapter attempts revocation."""
         if threading.current_thread() is not threading.main_thread():
             raise RuntimeError("Render preflight failure requires Blender's main thread")
         with self._lock:
             if ticket.state.phase != "failed":
                 return False
-            if self._preflight_active is ticket:
-                self._preflight_active = None
-            elif ticket in self._preflight_queue:
-                self._preflight_queue.remove(ticket)
-            else:
-                return False
-        return ticket.deliver()
+            return self._finish_locked(ticket, failure_handled=True)

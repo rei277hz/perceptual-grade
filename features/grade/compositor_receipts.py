@@ -4,14 +4,13 @@ from collections import deque
 from dataclasses import dataclass
 import threading
 
+from .policy import compositor as policy
+
 
 @dataclass(frozen=True)
 class MembershipEffects:
-    previous: dict
-
-    @property
-    def reevaluate_scenes(self):
-        return {scene for (scene, _node), old in self.previous.items() if old is None}
+    rollback: dict
+    reevaluate_scenes: set
 
 
 class CompositorReceipts:
@@ -20,98 +19,103 @@ class CompositorReceipts:
         self._bindings = {}
         self._completed = {}
         self._pending = deque()
-        self._serial = 0
+        self._serial = policy.new().serial
+
+    def _apply_locked(self, events):
+        """Apply one transaction of distinct pairs under a common serial."""
+        rollback = {}
+        reevaluate = set()
+        serial = self._serial
+        for (scene, node), event in events.items():
+            current = policy.State(self._serial, self._bindings.get(scene, {}).get(node))
+            after, effects = policy.step(current, event)
+            if after == current:
+                continue
+            serial = after.serial
+            if event.kind != "restore":
+                rollback[scene, node] = policy.Event(
+                    "restore", revision=serial, previous=current.generation)
+            if after.generation is None:
+                bindings = self._bindings.get(scene)
+                if bindings is not None:
+                    bindings.pop(node, None)
+                    if not bindings:
+                        del self._bindings[scene]
+            else:
+                self._bindings.setdefault(scene, {})[node] = after.generation
+            if effects.reevaluate:
+                reevaluate.add(scene)
+        self._serial = serial
+        return MembershipEffects(rollback, reevaluate)
 
     def bind(self, nodes_by_scene, *, baked_nodes=()):
         """Bind live outputs under a fresh generation and withdraw baked outputs."""
-        previous = {}
+        events = {
+            (scene, node): policy.Event("publish")
+            for scene, nodes in nodes_by_scene.items() for node in nodes
+        }
         with self._lock:
-            if nodes_by_scene:
-                self._serial += 1
-            for scene, nodes in nodes_by_scene.items():
-                bindings = self._bindings.setdefault(scene, {})
-                for node in nodes:
-                    previous[scene, node] = bindings.get(node)
-                    bindings[node] = self._serial
             if baked_nodes:
-                for scene, bindings in tuple(self._bindings.items()):
+                for scene, bindings in self._bindings.items():
                     for node in baked_nodes:
                         if node in bindings:
-                            previous[scene, node] = bindings.pop(node)
-                    if not bindings:
-                        del self._bindings[scene]
-        return previous
+                            events[scene, node] = policy.Event("publish", live=False)
+            return self._apply_locked(events).rollback
 
-    def reconcile(self, nodes_by_scene):
-        """Match scene membership, preserving generations for unchanged pairs."""
+    def reconcile(self, nodes_by_scene, *, complete=True):
+        """An incomplete scan cannot establish either presence or absence."""
         desired = {
             (scene, node)
             for scene, nodes in nodes_by_scene.items()
             for node in nodes
         }
-        previous = {}
         with self._lock:
             current = {
                 (scene, node)
                 for scene, bindings in self._bindings.items()
                 for node in bindings
             }
-            removed = current - desired
-            added = desired - current
-            if added:
-                self._serial += 1
-            for scene, node in removed:
-                bindings = self._bindings[scene]
-                previous[scene, node] = bindings.pop(node)
-                if not bindings:
-                    del self._bindings[scene]
-            for scene, node in added:
-                previous[scene, node] = None
-                self._bindings.setdefault(scene, {})[node] = self._serial
-        return MembershipEffects(previous)
+            return self._apply_locked({
+                pair: policy.Event("membership", live=pair in desired, complete=complete)
+                for pair in current | desired
+            })
 
-    def restore(self, previous):
+    def restore(self, rollback):
         with self._lock:
-            for (scene, node), generation in previous.items():
-                bindings = self._bindings.setdefault(scene, {})
-                if generation is None:
-                    bindings.pop(node, None)
-                else:
-                    bindings[node] = generation
-                if not bindings:
-                    self._bindings.pop(scene, None)
+            self._apply_locked(rollback)
 
     def snapshot(self, scene):
         with self._lock:
             return dict(self._bindings.get(scene, {}))
 
     def completed(self, receipt):
-        """Queue only plain successful terminal receipts from any thread."""
-        if receipt is None or not receipt.successful:
+        """Queue plain terminal receipts from any thread."""
+        if receipt is None:
             return
         with self._lock:
-            self._pending.append((receipt.identity, receipt.epoch, receipt.snapshot))
+            self._pending.append((receipt.identity, receipt.epoch,
+                                  receipt.snapshot, receipt.successful))
 
     def collect(self):
         """Accept later successful snapshots on the main-thread adapter tick."""
         with self._lock:
             while self._pending:
-                scene, epoch, snapshot = self._pending.popleft()
+                scene, epoch, snapshot, successful = self._pending.popleft()
                 previous = self._completed.get(scene)
-                if previous is None or epoch > previous[0]:
+                if policy.accept_completion(None if previous is None else previous[0],
+                                            epoch, successful):
                     self._completed[scene] = epoch, dict(snapshot)
 
-    def awaiting(self, node, scenes):
+    def awaiting(self, node, scenes, *, complete=True):
         """Current binding differs from the last completed visible snapshot."""
+        pending = policy.awaiting(complete)
         with self._lock:
             for scene in scenes:
                 generation = self._bindings.get(scene, {}).get(node)
-                if generation is None:
-                    return True
                 completed = self._completed.get(scene)
-                if completed is None or completed[1].get(node) != generation:
-                    return True
-        return False
+                sampled = None if completed is None else completed[1].get(node)
+                pending = policy.awaiting(complete, pending, True, generation, sampled)
+        return pending
 
     def node_identities(self):
         with self._lock:
@@ -123,6 +127,8 @@ class CompositorReceipts:
 
     def forget(self, node):
         with self._lock:
+            # Invalidate rollback of a withdrawal even if already unbound.
+            self._serial += 1
             for scene, bindings in tuple(self._bindings.items()):
                 bindings.pop(node, None)
                 if not bindings:
@@ -130,12 +136,13 @@ class CompositorReceipts:
             for _epoch, snapshot in self._completed.values():
                 snapshot.pop(node, None)
             self._pending = deque(
-                (scene, epoch, tuple((identity, generation)
-                                     for identity, generation in snapshot if identity != node))
-                for scene, epoch, snapshot in self._pending)
+                (scene, epoch, tuple((identity, generation) for identity, generation in snapshot
+                                     if identity != node), successful)
+                for scene, epoch, snapshot, successful in self._pending)
 
     def reset(self):
         with self._lock:
+            self._serial += 1
             self._bindings.clear()
             self._completed.clear()
             self._pending.clear()

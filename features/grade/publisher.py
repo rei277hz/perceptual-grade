@@ -18,8 +18,10 @@ from ...kernel.grade_parameters import (
     set_parameter_bundle_signature,
 )
 from ...runtime.image_publication import write_metadata
+from ...runtime.publication import PublicationDeferred
 from ...runtime import timing_recording
 from .bank_publication import run_bank_publication
+from .policy import bank_publication as bank_policy
 from .policy import node as node_policy
 from .resources import OWNER as PARAMETER_OWNER
 from .resources import OWNER_NODE as PARAMETER_OWNER_NODE
@@ -33,6 +35,9 @@ class GradePublicationOperations:
     node_stores: dict
     resources: Any
     all_grade_nodes: Callable[[], tuple]
+    source_matches: Callable[[Any, str], bool]
+    error_output_installed: Callable[[Any], bool]
+    output_bound: Callable[[Any], bool]
     kernel_for_node: Callable[[Any], Any]
     snapshot_values: Callable[[Any], Any]
     preparation_signature: Callable[[Any, str], str]
@@ -71,14 +76,39 @@ class PublicationTransaction:
 def publish_grade_parameters(operations, source, authorized_records, prepared, *,
                              admitted, playback_session=None, recovery=None):
     """Stage, select, and deliver one complete fixed-bank generation."""
-    users = tuple(
-        record for record in authorized_records
-        if record.get("source") is source
-        and operations.lifecycle.admits(recovery, record["node"].as_pointer())
-        and operations.node_stores.get(record["node"].as_pointer()) is record
-    )
+    lifecycle = operations.lifecycle
+    epoch = lifecycle.generation
+
+    def current():
+        return lifecycle.generation == epoch and lifecycle.admits(recovery)
+
+    def source_readers():
+        return {pointer: record for pointer, record in operations.node_stores.items()
+                if record.get("source") is source and lifecycle.admits(recovery, pointer)}
+
+    # Keep the actual subscriptions. A replacement can reuse a Blender pointer.
+    readers = source_readers()
+
+    def reader_allowed(record):
+        if not current():
+            return False
+        node = record["node"]
+        pointer = node.as_pointer()
+        return bank_policy.reader_allowed(
+            lifecycle.admits(recovery, pointer),
+            readers.get(pointer) is record and operations.node_stores.get(pointer) is record,
+            record.get("source") is source and operations.source_matches(node, prepared.space),
+        )
+
+    def complete():
+        return (current() and source_readers().keys() == readers.keys()
+                and all(reader_allowed(record) for record in readers.values()))
+
+    users = tuple(authorized_records)
     if not users:
         return ()
+    if not all(reader_allowed(record) for record in users):
+        raise PublicationDeferred("Grade publication readers were superseded")
 
     created, failures = [], []
     resources = operations.resources
@@ -197,6 +227,8 @@ def publish_grade_parameters(operations, source, authorized_records, prepared, *
         return True
 
     def stage(candidate_bank, _errors, *, repair=False):
+        if repair and not complete():
+            raise RuntimeError("Grade readers changed before bank repair")
         parameters = prepared.parameters or timed("prepare_parameter_image", prepare_parameters, prepared)
         pixels_by_role = parameters.roles
         content_signatures = {
@@ -299,9 +331,25 @@ def publish_grade_parameters(operations, source, authorized_records, prepared, *
             for primary in verified_banks
         )}
 
+    def selected(bank, *, verify_bindings=False):
+        return all(
+            kernel.get(PARAMETER_ACTIVE_BANK) == bank
+            and kernel.get(PARAMETER_GENERATION) == generation
+            and kernel.get(PARAMETER_SIGNATURE) == preparation_signature
+            and tuple(kernel.get(key) for key in PARAMETER_BANK_BINDINGS) == resource.banks
+            and resource.banks[bank].get(PARAMETER_SIGNATURE) == preparation_signature
+            and kernel.get(operations.kernel_signature_key) == operations.signature(
+                kernel.bl_idname, values, prepared.space)
+            # Full binding verification also checks the native selector.
+            and (operations.parameter_kernel_structure_valid(kernel) if verify_bindings
+                 else operations.read_parameter_selector(kernel) == bank)
+            for kernel in transaction.kernels.values()
+        )
+
     def select(bank, _errors):
-        kernels = transaction.kernels
-        for kernel in kernels.values():
+        if not complete():
+            raise RuntimeError("Grade readers changed before bank selection")
+        for kernel in transaction.kernels.values():
             operations.set_parameter_selector(kernel, bank)
             kernel[PARAMETER_ACTIVE_BANK] = bank
             kernel[PARAMETER_GENERATION] = generation
@@ -310,23 +358,28 @@ def publish_grade_parameters(operations, source, authorized_records, prepared, *
             kernel[operations.kernel_signature_key] = operations.signature(
                 tree_type, values, prepared.space,
             )
-        for node, _previous in transaction.outer_before:
-            kernel = kernels[node.id_data.bl_idname]
+        for record in users:
+            if not reader_allowed(record):
+                raise RuntimeError("Grade reader changed during bank selection")
+            node = record["node"]
+            kernel = transaction.kernels[node.id_data.bl_idname]
             if operations.kernel_for_node(node) != kernel:
                 operations.replace_node_kernel(node, kernel)
-        selected = {operations.read_parameter_selector(kernel)
-                    for kernel in kernels.values()}
-        if selected != {bank} or any(
-                kernel.get(PARAMETER_ACTIVE_BANK) != bank
-                or kernel.get(PARAMETER_GENERATION) != generation
-                or kernel.get(PARAMETER_SIGNATURE) != preparation_signature
-                or kernel.get(PARAMETER_SIGNATURE)
-                != kernel.get(PARAMETER_BANK_BINDINGS[bank]).get(PARAMETER_SIGNATURE)
-                or kernel.get(operations.kernel_signature_key) != operations.signature(
-                    kernel.bl_idname, values, prepared.space)
-                for kernel in kernels.values()):
+        if not selected(bank) or any(
+                operations.kernel_for_node(node) != transaction.kernels[node.id_data.bl_idname]
+                for node, _previous in transaction.outer_before):
             raise RuntimeError("Grade parameter selector readback did not match the staged bank")
-        return {"selected_bank": selected.pop()}
+        return {"selected_bank": bank}
+
+    def installed(record):
+        node = record["node"]
+        kernel = transaction.kernels[node.id_data.bl_idname]
+        state = record["state"]
+        # A permitted lagging gesture/playback preview has this installed
+        # signature, even when the desired settings have already advanced.
+        return (state.error is None and state.applied_quality == "full"
+                and state.applied_signature == kernel.get(operations.kernel_signature_key)
+                and operations.kernel_for_node(node) == kernel and operations.output_bound(node))
 
     def deliver(candidate_bank, _errors):
         resources.publish(resource, candidate_bank, generation)
@@ -337,6 +390,8 @@ def publish_grade_parameters(operations, source, authorized_records, prepared, *
         transaction.receipt_before = operations.record_compositor_bindings(users)
         delivery_errors = []
         for record in users:
+            if not reader_allowed(record):
+                raise RuntimeError("Grade reader changed during bank delivery")
             event_kind = ("recovery_result" if record["state"].error is not None
                           else "installation_result")
             delivery_errors.extend(operations.dispatch(record["node"], node_policy.Event(
@@ -347,10 +402,21 @@ def publish_grade_parameters(operations, source, authorized_records, prepared, *
             ), recovery=recovery))
         if delivery_errors:
             raise ExceptionGroup("Grade installation delivery failed", delivery_errors)
+        if not complete():
+            return {"complete": False}
         operations.tag_compositor_outputs(users)
-        return {"delivered": True}
+        # Notification can re-enter Blender. Observe the actual bindings again
+        # after all callbacks, including unchanged readers sharing this kernel.
+        if not complete():
+            return {"complete": False}
+        verified = (resource.active_bank == candidate_bank and resource.generation == generation
+                    and selected(candidate_bank, verify_bindings=True)
+                    and all(installed(record) for record in readers.values()))
+        return {"complete": True, "verified": verified}
 
     def restore_selector(bank, _errors):
+        if not complete():
+            raise RuntimeError("Grade readers changed before selector restoration")
         restoration_errors = []
         kernels = transaction.kernels.values()
         for kernel in kernels:
@@ -361,8 +427,10 @@ def publish_grade_parameters(operations, source, authorized_records, prepared, *
                     write_metadata(((kernel, key, value),))
             except Exception as error:
                 restoration_errors.append(error)
-        for node, previous in transaction.outer_before:
+        for record, (node, previous) in zip(users, transaction.outer_before, strict=True):
             try:
+                if not reader_allowed(record):
+                    raise RuntimeError("Grade reader changed before bank rollback")
                 if operations.kernel_for_node(node) != previous:
                     operations.replace_node_kernel(node, previous)
             except Exception as error:
@@ -396,36 +464,94 @@ def publish_grade_parameters(operations, source, authorized_records, prepared, *
             raise ExceptionGroup("Grade bank selector restoration failed", restoration_errors)
         return {"selected_bank": selected.pop()}
 
+    subscriptions = None
+    additional = {}
+
     def fail_closed(_bank, errors):
+        nonlocal subscriptions
+        if subscriptions is None:
+            # Observe other owners only on failure. A native reader can still
+            # share our images after being assigned a different Grade.
+            subscriptions = {
+                pointer: (record, record.get("source"))
+                for pointer, record in operations.node_stores.items()
+            }
         error = errors[0] if errors else RuntimeError("Grade bank publication failed")
-        affected = tuple(record for record in operations.node_stores.values()
-                         if record.get("source") is source)
         installation_errors = []
-        for record in affected or users:
+        for record in readers.values():
             try:
-                pointer = record["node"].as_pointer()
-                if (not pointer
-                        or operations.node_stores.get(pointer) is not record
-                        or not operations.lifecycle.admits(recovery, pointer)):
+                if not reader_allowed(record):
                     continue
                 installation_errors.extend(operations.fail_installation(
                     (record,), None, error, recovery=recovery))
             except Exception as failure:
                 installation_errors.append(failure)
+        # A damaged active bank may still have unregistered native readers.
+        # Reserve the global scan for failure and repair, never a slider update.
+        live = set()
+        remaining = False
+        try:
+            native = operations.all_grade_nodes() if current() else ()
+        except Exception as failure:
+            installation_errors.append(failure)
+            native = ()
+        for node in native:
+            if not current():
+                break
+            pointer = node.as_pointer()
+            admitted = lifecycle.admits(recovery, pointer)
+            same_source = operations.source_matches(node, prepared.space)
+            if admitted and same_source:
+                live.add(pointer)
+            kernel = operations.kernel_for_node(node)
+            shares_bank = resource.banks is not None and kernel is not None and any(
+                kernel.get(key) in resource.banks for key in PARAMETER_BANK_BINDINGS)
+            remaining |= shares_bank
+            if pointer in readers:
+                continue
+            previous, owner = subscriptions.get(pointer, (None, None))
+            unchanged = operations.node_stores.get(pointer) is previous and (
+                previous is None or previous.get("source") is owner and previous["node"] == node)
+            if bank_policy.protect_native(admitted, unchanged, shares_bank,
+                                          previous is not None, same_source):
+                try:
+                    installation_errors.extend(operations.dispatch(
+                        node, node_policy.Event("installation_result", error=str(error)),
+                        recovery=recovery))
+                    if previous is None:
+                        previous = operations.node_stores.get(pointer)
+                    additional[pointer] = node, previous
+                except Exception as failure:
+                    installation_errors.append(failure)
         if installation_errors:
-            resource.trees = (transaction.kernels if transaction.kernels is not None
-                              else transaction.previous_trees)
             raise ExceptionGroup("Could not establish the Grade error output",
                                  installation_errors)
-        resource.trees = {}
-        return {"closed": True}
+        return {
+            "complete": not remaining and live == readers.keys() and complete(),
+            "verified": (current()
+                         and all(operations.error_output_installed(record["node"])
+                                 for record in readers.values())
+                         and all(operations.node_stores.get(pointer) is record
+                                 and operations.error_output_installed(node)
+                                 for pointer, (node, record) in additional.items())),
+        }
+
+    def guarded(operation):
+        def run(bank, errors):
+            with resources.gate.graph_commit():
+                if not current():
+                    return {}
+                return operation(bank, errors)
+        return run
 
     actions = {
         "stage": stage,
-        "repair": lambda bank, errors: stage(bank, errors, repair=True),
+        "repair": guarded(lambda bank, errors: stage(bank, errors, repair=True)),
         "select": select,
         "deliver": deliver,
-        "restore_selector": restore_selector,
+        "restore_selector": guarded(restore_selector),
+        # Each node's fallback consumer rechecks the gate itself and retains
+        # a retry when a native reader blocks an ordinary publication.
         "fail_closed": fail_closed,
     }
     if recording is not None:
@@ -433,7 +559,9 @@ def publish_grade_parameters(operations, source, authorized_records, prepared, *
             return lambda bank, errors: timed(name, action, bank, errors)
 
         actions = {name: observe(f"publication_{name}", action) for name, action in actions.items()}
-    publication = run_bank_publication(old_active, actions, admitted=admitted, active_valid=active_valid)
+    publication = run_bank_publication(
+        old_active, actions, admitted=admitted, active_valid=active_valid, current=current,
+    )
     if recording is not None:
         recording.emit("grade_publication_attempt", start_ns=transaction_started,
                        end_ns=perf_counter_ns(), outcome=publication.outcome,
@@ -462,6 +590,7 @@ def publish_grade_parameters(operations, source, authorized_records, prepared, *
         errors.extend(resources.reclaim(resource, operations.remove_parameter_image))
         transaction_errors.extend(errors)
     elif publication.outcome == "failed_closed":
+        resource.trees = {}
         if not transaction_errors:
             transaction_errors.append(RuntimeError(
                 "Grade bank publication ended " + publication.outcome
@@ -471,8 +600,6 @@ def publish_grade_parameters(operations, source, authorized_records, prepared, *
         errors.extend(resources.reclaim(resource, operations.remove_parameter_image))
         transaction_errors.extend(errors)
     else:
-        resource.trees = (transaction.kernels if transaction.kernels is not None
-                          else transaction.previous_trees)
         transaction_errors.append(RuntimeError(
             "Grade bank publication could not establish a reliable output"
         ))

@@ -8,19 +8,23 @@ from contextlib import nullcontext
 from dataclasses import dataclass, replace
 import hashlib
 from itertools import count
+import logging
 import shutil
 import threading
 import time
 
 import numpy as np
 
-from ...kernel.prepare import prepare
+from ...kernel.prepare import _regional, _saturate, prepare, prepare_update
 from ...kernel.settings import D65, Settings, OutputSettings
 from ...kernel.output import inspect_output_rgb, output_rgb
+from ...kernel.warp6 import apply_state as apply_warp, expose
 from ...policy.scheduler import admitted as task_admitted
+from ...runtime.capture_helper import CaptureOwner
 from ...runtime.publication import PublicationDeferred
 from . import analysis, appearance_scope, output_scope, routes, tone_scope, warp_scope
 from .capture import capture_loaded_image
+from .policy import invalidation
 from .policy import scope as policy
 from .white_target import WhiteTarget
 
@@ -28,13 +32,14 @@ from .white_target import WhiteTarget
 MAX_CAPTURE_BYTES = 512 * 512 * 4 * 4
 CACHE_LIMIT = 8
 CACHE_BYTES = 64 * 1024 * 1024
+_LOG = logging.getLogger(__name__)
 
 
 @dataclass(frozen=True)
 class _InputAnalysis:
-    vectorscope: np.ndarray
-    tone_histogram: np.ndarray
-    appearance: appearance_scope.AppearanceScope
+    vectorscope: np.ndarray | None
+    tone_histogram: np.ndarray | None
+    appearance: appearance_scope.AppearanceScope | None
     white_target: WhiteTarget | None = None
     warp: tuple[np.ndarray, ...] | None = None
     output: output_scope.OutputScope | None = None
@@ -54,8 +59,7 @@ class _Payload:
     settings: Settings
     source_epoch: int
     final_pixels: bool
-    include_warp: bool = False
-    include_output: bool = False
+    stage: str
     affected_only: bool = False
     output_settings: OutputSettings = OutputSettings()
 
@@ -63,15 +67,12 @@ class _Payload:
     def space(self):
         return self.settings.space
 
-    def analyze(self, rgba):
-        return self.evaluate(rgba).value
-
-    def evaluate(self, rgba):
+    def evaluate(self, rgba, cache=None, source_identity=None, cancel_event=None):
         return _analyze_pixels(self.settings, rgba, final_pixels=self.final_pixels,
-                               include_warp=self.include_warp,
-                               include_output=self.include_output,
                                affected_only=self.affected_only, output_settings=self.output_settings,
-                               muted=bool(self.route.get("muted")))
+                               muted=bool(self.route.get("muted")), stage=self.stage,
+                               cache=cache, source_identity=source_identity,
+                               cancel_event=cancel_event)
 
 
 @dataclass(frozen=True)
@@ -91,14 +92,17 @@ class _ActiveCapture:
     payload: _Payload
     job: object
     root: object
+    owner: CaptureOwner
 
 
 @dataclass(frozen=True)
 class _ActiveAnalysis:
     ticket: _CaptureTicket
+    source_epoch: int
     samples: np.ndarray
     future: object
     source: str
+    cancel_event: object
     lookup_timing: tuple | None = None
 
 
@@ -111,6 +115,47 @@ class _PlaybackCapture:
     samples: np.ndarray | None
 
 
+class _AnalysisCache:
+    """Bounded immutable CPU intermediates for one editor's latest sources."""
+
+    def __init__(self, byte_limit=48 * 1024 * 1024):
+        self.byte_limit = byte_limit
+        self.arrays = OrderedDict()
+        self.bytes = 0
+        self.prepared = None
+        self.source_identity = None
+
+    def use_source(self, identity):
+        if self.source_identity != identity:
+            self.clear()
+            self.source_identity = identity
+
+    def get(self, key):
+        value = self.arrays.get(key)
+        if value is not None:
+            self.arrays.move_to_end(key)
+        return value
+
+    def put(self, key, value):
+        value = np.asarray(value)
+        if value.nbytes > self.byte_limit:
+            return value
+        value.setflags(write=False)
+        previous = self.arrays.pop(key, None)
+        if previous is not None:
+            self.bytes -= previous.nbytes
+        self.arrays[key] = value
+        self.bytes += value.nbytes
+        while self.bytes > self.byte_limit:
+            _old_key, removed = self.arrays.popitem(last=False)
+            self.bytes -= removed.nbytes
+        return value
+
+    def clear(self):
+        self.arrays.clear()
+        self.bytes = 0
+
+
 def _capture_domain(route, space, affected_only=False):
     view = route.get("view", {})
     return (route.get("source_signature"), route.get("scene_key"), route.get("object_key"),
@@ -118,66 +163,141 @@ def _capture_domain(route, space, affected_only=False):
             bool(affected_only) if route.get("stack") else False)
 
 
-def _analyze_pixels(settings, rgba, *, final_pixels=False, include_warp=False,
-                    include_output=False, affected_only=False, muted=False, output_settings=OutputSettings()):
-    """Apply the complete prepared Grade before deriving scope plots."""
+def _check_cancelled(cancel_event):
+    if cancel_event is not None and cancel_event.is_set():
+        raise CancelledError()
+
+
+def _prepared_grade_rgb(settings, pixels, cache=None, source_identity=None, grade=None,
+                        cancel_event=None):
+    """Evaluate canonical Grade stages while reusing exact unchanged prefixes."""
+    if grade is None:
+        grade = (prepare_update(settings, cache.prepared)
+                 if cache is not None and cache.prepared is not None
+                 else prepare(settings))
+    if cache is not None and cache.prepared is None:
+        cache.prepared = grade
+    if cache is None or source_identity is None or grade.identity_grade:
+        return grade.forward_rgb(pixels), grade
+
+    linear_key = ("linear", source_identity, settings.space, settings.linear)
+    encoded = cache.get(linear_key)
+    if encoded is None:
+        _check_cancelled(cancel_event)
+        encoded = cache.put(linear_key, grade._encode(pixels[..., :3]))
+
+    warp_key = ("warp", linear_key, settings.warp)
+    warped = cache.get(warp_key)
+    if warped is None:
+        _check_cancelled(cancel_event)
+        warped = cache.put(warp_key, apply_warp(encoded, grade.warp))
+
+    tone_key = ("tone", warp_key, settings.tone)
+    toned = cache.get(tone_key)
+    if toned is None:
+        _check_cancelled(cancel_event)
+        toned = cache.put(tone_key, grade.tone.apply(warped))
+
+    # Regional saturation is applied before Black and Toning. Its response
+    # also depends on both global controls, so key the whole suffix together.
+    output_key = ("open_rgb", tone_key, settings.toning, settings.appearance)
+    final_rgb = cache.get(output_key)
+    if final_rgb is None:
+        _check_cancelled(cancel_event)
+        chart = _regional(toned, grade.appearance)
+        chart = grade._black(chart)
+        chart = grade._toning(chart)
+        chart = _saturate(chart, grade.appearance, False)
+        chart = expose(chart, grade.warp)
+        rgb = grade._decode(chart)
+        final_rgb = cache.put(
+            output_key, np.concatenate((rgb, pixels[..., 3:]), axis=-1),
+        )
+    return final_rgb, grade
+
+
+def _analyze_pixels(settings, rgba, *, stage, final_pixels=False, affected_only=False, muted=False,
+                    output_settings=OutputSettings(), cache=None,
+                    source_identity=None, cancel_event=None):
+    """Apply the prepared Grade and derive only the requested plot stage."""
+    _check_cancelled(cancel_event)
+    if stage not in {"LINEAR", "TONE", "WARP", "OUTPUT"}:
+        raise ValueError("Unknown vectorscope analysis stage")
     started = time.perf_counter_ns()
-    grade = prepare(settings)
+    grade = (prepare_update(settings, cache.prepared)
+             if cache is not None and cache.prepared is not None else prepare(settings))
+    if cache is not None:
+        cache.prepared = grade
     prepared_finished = time.perf_counter_ns()
     # Nonfinite and fully transparent observations contribute no density.
-    pixels = np.asarray(rgba, dtype=np.float64)
-    visible = np.isfinite(pixels).all(axis=-1) & (pixels[..., 3] > 0.)
-    pixels = np.where(visible[..., None], pixels, 0.)
+    normalized_key = None if source_identity is None else ("pixels", source_identity)
+    pixels = None if cache is None or normalized_key is None else cache.get(normalized_key)
+    if pixels is None:
+        pixels = np.asarray(rgba, dtype=np.float64)
+        visible = np.isfinite(pixels).all(axis=-1) & (pixels[..., 3] > 0.)
+        pixels = np.where(visible[..., None], pixels, 0.)
+        if cache is not None and normalized_key is not None:
+            pixels = cache.put(normalized_key, pixels)
+    _check_cancelled(cancel_event)
     affected = None
     if final_pixels:
         # A Stack capture already carries its own inspection selector.
         # Unaffected black pixels have undefined xy and drop out naturally.
         final_rgb = pixels
-        final_appearance = grade.appearance_from_rgb(pixels)
         if affected_only and muted:
-            affected = np.zeros(visible.shape, dtype=bool)
-    elif include_output and affected_only:
-        opened, limited, affected = inspect_output_rgb(grade.forward_rgb(pixels), output_settings)
-        final_rgb = limited if output_settings.limit_to_gamut else opened
-        final_appearance = grade.appearance_from_rgb(final_rgb)
+            affected = np.zeros(pixels.shape[:2], dtype=bool)
     else:
-        final_rgb = output_rgb(grade.forward_rgb(pixels), output_settings)
+        opened, _ = _prepared_grade_rgb(
+            settings, pixels, cache, source_identity, grade, cancel_event,
+        )
+        _check_cancelled(cancel_event)
+        if stage == "OUTPUT" and affected_only:
+            _, final_rgb, affected = inspect_output_rgb(opened, output_settings, settings.space)
+        else:
+            final_rgb = output_rgb(opened, output_settings, settings.space)
+    _check_cancelled(cancel_event)
+    if stage in {"TONE", "WARP"}:
         final_appearance = grade.appearance_from_rgb(final_rgb)
     transform_finished = time.perf_counter_ns()
-    if final_pixels:
-        trace = analysis.analyze(final_rgb, np.eye(3), settings.space)
-        white_target = None
-    else:
-        trace, white_target = analysis.analyze_with_white_target(
-            final_rgb, np.eye(3), settings.space, sources=pixels,
-        )
-    vectorscope_finished = time.perf_counter_ns()
-    histogram = tone_scope.histogram(final_appearance, settings.tone)
-    histogram_finished = time.perf_counter_ns()
-    distribution = appearance_scope.analyze(
-        final_appearance, tone_scope.peak_j(settings.tone),
-    )
-    distribution_finished = time.perf_counter_ns()
-    timings = [
-        ("grade_prepare", started, prepared_finished),
-        ("grade_transform", prepared_finished, transform_finished),
-        ("result_vectorscope", transform_finished, vectorscope_finished),
-        ("tone_histogram", vectorscope_finished, histogram_finished),
-        ("appearance_distribution", histogram_finished, distribution_finished),
-    ]
+    _check_cancelled(cancel_event)
+    trace = None
+    white_target = None
+    histogram = None
+    distribution = None
     warp = None
-    finished = distribution_finished
-    if include_warp:
+    output = None
+    timings = [("grade_prepare", started, prepared_finished),
+               ("grade_transform", prepared_finished, transform_finished)]
+    reduction_started = transform_finished
+    if stage == "LINEAR":
+        reduction = "result_vectorscope"
+        if final_pixels:
+            trace = analysis.analyze(final_rgb, np.eye(3), settings.space)
+        else:
+            trace, white_target = analysis.analyze_with_white_target(
+                final_rgb, np.eye(3), settings.space, sources=pixels,
+            )
+    elif stage == "TONE":
+        shared_features = appearance_scope.features(final_appearance)
+        histogram = tone_scope.histogram(
+            final_appearance, settings.tone, shared=shared_features,
+        )
+        reduction_started = time.perf_counter_ns()
+        timings.append(("tone_histogram", transform_finished, reduction_started))
+        _check_cancelled(cancel_event)
+        reduction = "appearance_distribution"
+        distribution = appearance_scope.analyze(
+            final_appearance, tone_scope.peak_j(settings.tone), shared=shared_features,
+        )
+    elif stage == "WARP":
+        reduction = "warp_density"
         warp = warp_scope.analyze(final_rgb[..., :3], final_appearance,
                                   settings.space)
-        finished = time.perf_counter_ns()
-        timings.append(("warp_density", distribution_finished, finished))
-    output = None
-    if include_output:
+    else:
+        reduction = "output_chromaticity"
         output = output_scope.analyze(final_rgb, settings.space, affected)
-        output_finished = time.perf_counter_ns()
-        timings.append(("output_chromaticity", finished, output_finished))
-        finished = output_finished
+    finished = time.perf_counter_ns()
+    timings.append((reduction, reduction_started, finished))
     return _PixelAnalysis(
         _InputAnalysis(trace, histogram, distribution, white_target, warp, output),
         tuple(timings),
@@ -199,6 +319,8 @@ class _Editor:
     binding: tuple
     frame: tuple
     stage: str
+    dragging: bool = False
+    capture_context: object = None
 
 
 @dataclass(frozen=True)
@@ -242,16 +364,15 @@ class _ScopeWatch:
     has_render_layers: bool
     target_grade_pointer: int | None = None
     target_kernel_pointer: int | None = None
-    superseded_output_pointers: frozenset = frozenset()
+    input_identities: frozenset = frozenset()
 
     @property
     def output_only_pointers(self):
-        current = frozenset(
+        return frozenset(
             pointer for pointer in (self.target_grade_pointer,
                                     self.target_kernel_pointer)
             if pointer is not None
         )
-        return current | self.superseded_output_pointers
 
 
 class ScopeRuntime:
@@ -288,10 +409,12 @@ class ScopeRuntime:
         self._input_analyses = {}
         self.displays = {}
         self.playing_scenes = set()
+        self._playback_offer = None
         self.playback_inputs = {}
         self.last_captures = {}
         self.samples = OrderedDict()
         self.sample_bytes = 0
+        self.analysis_caches = {}
         self.active = None
         self.analysis_active = None
         self.analysis_executor = (ThreadPoolExecutor(
@@ -373,39 +496,37 @@ class ScopeRuntime:
             scope = transition.state.scope
             if scope.desired_generation is None:
                 self.demands.pop(key, None)
-        if (event.kind == "request" and self.coordinator is not None
-                and previous.waiting and not transition.state.scope.waiting):
-            self.coordinator.wake(self._task_key(key))
         if timings:
             ticket = self.demands[key]
             now = self._clock()
             self._record_timing("request", now, now, ticket)
             for stage, started, finished in timings:
                 self._record_timing(stage, started, finished, ticket)
+        queued_before = self.queued.get(key)
         self._apply(key, effects, event, samples=samples, trace=trace, capture=capture)
+        queued_after = self.queued.get(key)
+        replaced_capture = (
+            effects.enqueue and queued_before is not None and queued_after is not None
+            and queued_before[1].capture_signature != queued_after[1].capture_signature
+        )
+        self._sync_coordinator(
+            key, wake=effects.enqueue or previous.waiting and not transition.state.scope.waiting,
+            renew=replaced_capture,
+        )
         if self.on_display is not None and (
                 effects.publish or effects.clear or previous.failure_error
                 != transition.state.scope.failure_error):
             self.on_display((_editor_key(key),))
-        active_analysis = self.analysis_active
-        task_key = self._task_key(key)
-        if (self.coordinator is not None and active_analysis is not None
-                and active_analysis.ticket.key == key
-                and not self.coordinator.has(task_key)):
-            self._register_task(key)
         return effects
 
     def _apply(self, key, effects, event, *, samples=None, trace=None, capture=None):
+        if effects.release_playback:
+            self._release_playback_demand(key, error=self._scope_state(key).failure_error)
         if effects.clear:
             self.displays.pop(key, None)
             self._input_analyses.pop(key, None)
         if effects.remove_queue:
-            self._remove_queued(key, event.ticket_generation,
-                                 keep_task=event.kind == "started")
-        if effects.enqueue:
-            ticket = self.demands.get(key)
-            if ticket is not None:
-                self._enqueue(ticket, keep_priority=event.kind == "deferred")
+            self._remove_queued(key, event.ticket_generation)
         if effects.retain_samples and capture is not None:
             self._remember_samples(capture.capture_signature, samples)
             frozen = self.playback_inputs.get(key)
@@ -420,14 +541,24 @@ class ScopeRuntime:
                         capture.capture_signature,
                         _capture_domain(payload.route, payload.space, payload.affected_only),
                     )
+        if effects.enqueue:
+            ticket = self.demands.get(key)
+            if ticket is not None:
+                self._enqueue(ticket)
         if effects.publish:
             started = self._clock()
             if isinstance(trace, _InputAnalysis):
-                self._input_analyses[key] = (capture.analysis_signature, trace)
+                receipt = capture or self.demands.get(key)
+                if receipt is None:
+                    raise RuntimeError("Input analysis publication has no capture receipt")
+                self._input_analyses[key] = (receipt, trace)
                 trace = trace.vectorscope
             else:
                 self._input_analyses.pop(key, None)
-            self.displays[key] = trace
+            if trace is None:
+                self.displays.pop(key, None)
+            else:
+                self.displays[key] = trace
             if started is not None:
                 demand = capture or self.demands.get(key)
                 readout = policy.status(self._scope_state(key), self._revision(key), True)
@@ -443,38 +574,26 @@ class ScopeRuntime:
             if queued is not None and queued[1].generation == event.ticket_generation:
                 self._start(queued[1])
         if effects.cancel and self.active is not None:
-            ticket, job = self.active.ticket, self.active.job
+            ticket = self.active.ticket
             if ticket.key == key and ticket.generation == self._scope_state(key).active_generation:
                 if self.coordinator is None:
-                    job.cancel()
+                    self.active.owner.pause()
                 else:
                     self._pause_scheduled(key)
-        if (effects.cancel and self.analysis_active is not None
-                and self.analysis_active.ticket.key == key):
-            self.analysis_active.future.cancel()
+        analysis = self.analysis_active
+        if (effects.cancel and analysis is not None and analysis.ticket.key == key
+                and analysis.ticket.generation == self._scope_state(key).active_generation):
+            analysis.cancel_event.set()
+            analysis.future.cancel()
 
-    def _enqueue(self, ticket, *, keep_priority=False):
+    def _enqueue(self, ticket):
         queued = self.queued.get(ticket.key)
-        previous_ticket = None if queued is None else queued[1]
         if queued is None:
             token = next(self.queue_tokens)
             self.queue.append((ticket.key, token))
         else:
             token, _previous = queued
         self.queued[ticket.key] = (token, ticket)
-        if self.coordinator is None:
-            return
-        task_key = self._task_key(ticket.key)
-        same_cached_source = (
-            previous_ticket is not None
-            and previous_ticket.capture_signature == ticket.capture_signature
-            and self._cached_samples(ticket.capture_signature) is not None
-            and self.coordinator.has(task_key)
-        )
-        if same_cached_source or (keep_priority and self.coordinator.has(task_key)):
-            self.coordinator.wake(task_key)
-            return
-        self._register_task(ticket.key)
 
     @staticmethod
     def _task_key(key):
@@ -484,22 +603,75 @@ class ScopeRuntime:
         if self.coordinator is not None:
             self.coordinator.focus(key)
 
-    def _register_task(self, key):
+    def _sync_coordinator(self, key, *, wake=False, renew=False, playback_active=None,
+                          playback_capture=False):
+        if self.coordinator is None:
+            return policy.SchedulerDecision()
+        key = self._key(key)
+        task_key = self._task_key(key)
+        task_present = self.coordinator.has(task_key)
+        needs_gpu = self._capture_needs_gpu(key)
+        prerequisites = self._plot_prerequisites.get(key, ()) if needs_gpu else ()
+        configured = (
+            task_present
+            and tuple(self.coordinator.resources(task_key)) == (("gpu",) if needs_gpu else ())
+            and tuple(self.coordinator.prerequisites(task_key)) == tuple(prerequisites)
+        )
+        scope = self._scope_state(key)
+        worker = self.active if self.active is not None else self.analysis_active
+        worker_key = None if worker is None else worker.ticket.key
+        worker_generation = None if worker is None else worker.ticket.generation
+        editor = self.editors.get(key)
+        ticket = self.demands.get(key)
+        cached = ticket is not None and self._cached_samples(ticket.capture_signature) is not None
+        decision = policy.scheduler_decision(scope, policy.SchedulerEvent(
+            "playback_capture" if playback_capture else "reconcile",
+            task_present=task_present,
+            task_configured=configured,
+            renew=renew,
+            wake=wake,
+            phase_admitted=task_admitted("plot", self.coordinator.phase),
+            cached_samples=cached,
+            dragging=editor is not None and editor.dragging,
+            gpu_required=needs_gpu,
+            gpu_reserved="gpu" in self.coordinator.resources(task_key),
+            worker_generation=worker_generation,
+            ticket_generation=None if ticket is None else ticket.generation,
+            worker_matches=worker_key == key,
+            playback_active=playback_active,
+            playback_requested=playback_capture,
+        ))
+        if decision.withdraw_task:
+            self.coordinator.withdraw(task_key)
+        if decision.register_task:
+            self._submit_scheduler_task(key)
+        if decision.wake_task:
+            self.coordinator.wake(task_key)
+        if decision.prioritize_plot is not None:
+            self.coordinator.prioritize_plot(task_key, decision.prioritize_plot)
+        if decision.set_playback_scope is not None and self.coordinator.has(task_key):
+            self.coordinator.mark_playback_scope(task_key, decision.set_playback_scope)
+        if decision.dispatch_playback_capture:
+            # Only this synchronously dispatched ticket may open a capture
+            # after the scene entered playback. The scheduler checks readiness.
+            self._playback_offer = ticket
+            try:
+                self.coordinator.dispatch_playback_capture(task_key)
+            finally:
+                self._playback_offer = None
+        return decision
+
+    def _submit_scheduler_task(self, key):
         if self.coordinator is None:
             return
         task_key = self._task_key(key)
         editor_key = _editor_key(key)
-        ticket = self.demands.get(key)
-        cached = (ticket is not None
-                  and self._cached_samples(ticket.capture_signature) is not None)
-        prerequisites = () if cached else self._plot_prerequisites.get(key, ())
         needs_gpu = self._capture_needs_gpu(key)
+        prerequisites = self._plot_prerequisites.get(key, ()) if needs_gpu else ()
         self.coordinator.submit(
             task_key,
             "plot",
-            lambda key=key, needs_gpu=needs_gpu: self._advance_scheduled_with_resource(
-                key, needs_gpu,
-            ),
+            lambda: self._advance_scheduled_with_resource(key),
             on_pause=lambda key=key: self._pause_scheduled(key),
             on_error=lambda error, key=key: self._scheduled_error(key, error),
             pause_group="capture",
@@ -507,7 +679,7 @@ class ScopeRuntime:
             editor=editor_key,
             prerequisites=prerequisites,
             resources=("gpu",) if needs_gpu else (),
-            playback_capture=not cached,
+            playback_capture=needs_gpu,
             playback_scope=key in self.playback_inputs,
             playback_scope_active=lambda: (key in self.playback_inputs
                                            and self.analysis_active is not None
@@ -515,6 +687,10 @@ class ScopeRuntime:
         )
 
     def _capture_needs_gpu(self, key):
+        # Withdrawal removes desired pixels before the helper stops. Preserve
+        # the active plot's reservation until retirement or analysis handoff.
+        if self.active is not None and self.active.ticket.key == key:
+            return True
         analysis_active = self.analysis_active
         if analysis_active is not None and analysis_active.ticket.key == key:
             return False
@@ -522,78 +698,125 @@ class ScopeRuntime:
         return (ticket is not None
                 and self._cached_samples(ticket.capture_signature) is None)
 
-    def _advance_scheduled_with_resource(self, key, needs_gpu):
+    def _advance_scheduled_with_resource(self, key):
         if (self.analysis_active is not None
                 and self.analysis_active.ticket.key == key):
             return self._advance_scheduled(key)
+        needs_gpu = self.active is not None or self._capture_needs_gpu(key)
+        # A new source can replace queued work during CPU analysis, and
+        # cached samples may be evicted before the scheduler gives us a turn.
+        if needs_gpu and "gpu" not in self.coordinator.resources(self._task_key(key)):
+            self._sync_coordinator(key, renew=True)
+            return 1 / 60
         if (needs_gpu and self.resource_ready is not None
                 and not self.resource_ready()):
             return 1 / 60
         return self._advance_scheduled(key)
 
     def _task_ready(self, key):
-        if self._paused_capture is not None:
+        if self._retirement_blocks_plot(key):
             return False
-        if self.active is not None and self.active.ticket.key == key:
-            return True
-        if (self.analysis_active is not None
-                and self.analysis_active.ticket.key == key):
-            return True
-        if key not in self.queued or self._scope_state(key).waiting:
-            return False
+        task_key = self._task_key(key)
+        worker = self.active if self.active is not None else self.analysis_active
+        worker_generation = None if worker is None else worker.ticket.generation
+        worker_matches = worker is not None and worker.ticket.key == key
+        needs_gpu = self._capture_needs_gpu(key)
         ticket = self.demands.get(key)
-        if (ticket is not None
-                and self._cached_samples(ticket.capture_signature) is not None):
-            return True
-        editor = self.editors.get(key)
-        if editor is not None and editor.frame[0] in self.playing_scenes:
-            return False
-        return (self.upstream_ready is None
-                or self.upstream_ready(self._plot_grades.get(key, ())))
+        capture_ready = (
+            ticket is not None and (
+                worker_matches or not needs_gpu or self.upstream_ready is None
+                or self.upstream_ready(self._plot_grades.get(key, ()))
+            )
+        )
+        return policy.scheduler_decision(self._scope_state(key), policy.SchedulerEvent(
+            "ready",
+            phase_admitted=task_admitted("plot", self.coordinator.phase),
+            gpu_required=needs_gpu,
+            gpu_reserved="gpu" in self.coordinator.resources(task_key),
+            capture_ready=capture_ready,
+            worker_generation=worker_generation,
+            ticket_generation=(worker_generation if worker_matches else
+                               None if ticket is None else ticket.generation),
+            worker_matches=worker_matches,
+            worker_is_analysis=self.analysis_active is not None,
+        )).ready
 
     def _pause_scheduled(self, key):
         active = self.active
         if (active is not None and active.ticket.key == key
                 and self._paused_capture is None):
-            self._paused_capture = active.ticket
-            active.job.cancel()
-            if not self._shutting_down and self.coordinator.phase != "closed":
-                self.coordinator.submit(
-                    self._retirement_task_key(), "lifecycle", self._retire_paused_capture,
-                    pause_group="capture", resources=("gpu",),
-                )
+            task_key = self._task_key(key)
+            decision = policy.scheduler_decision(
+                self._scope_state(key), policy.SchedulerEvent(
+                    "pause_capture", ticket_generation=active.ticket.generation,
+                    worker_generation=active.ticket.generation,
+                    worker_matches=True,
+                    gpu_reserved="gpu" in self.coordinator.resources(task_key),
+                ),
+            )
+            if not decision.cancel_capture:
+                return
+            if decision.register_retirement:
+                self._paused_capture = active
+            active.owner.pause()
+            self._ensure_retirement()
 
     def _retirement_task_key(self):
         return ("vectorscope_retirement", id(self))
+
+    def _retirement_blocks_plot(self, key):
+        return self._paused_capture is not None and (
+            self._paused_capture.ticket.key != key
+            or self.coordinator.has(self._retirement_task_key())
+        )
+
+    def _ensure_retirement(self):
+        active = self._paused_capture
+        if (active is None or self._shutting_down or self.coordinator.phase == "closed"
+                or self.coordinator.has(self._retirement_task_key())):
+            return
+        try:
+            self.coordinator.submit(
+                self._retirement_task_key(), "lifecycle",
+                lambda: self._retire_paused_capture(active),
+                pause_group="capture", resources=("gpu",),
+            )
+        except Exception:
+            # The UI timer retries registration even after the editor closes.
+            # An existing plot turn can also retire its own worker meanwhile.
+            _LOG.warning("Could not schedule capture retirement", exc_info=True)
 
     def _scheduled_error(self, key, error):
         if key in self.queued:
             self._unavailable(key, error, self._revision(key))
 
-    def _retire_paused_capture(self):
-        if self.active is None:
-            return None
-        ticket, job, root = (
-            self.active.ticket, self.active.job, self.active.root,
-        )
-        if self._paused_capture != ticket:
-            return None
-        try:
-            if not job.retired():
-                return 1 / 60
-        except Exception as error:
-            self._scheduled_error(ticket.key, error)
-            raise
-        if root is not None:
-            shutil.rmtree(root, ignore_errors=True)
+    def _current_job(self, owner):
+        active = self.active
+        return active.job if active is not None and active.owner is owner else None
+
+    def _poll_capture(self, active, *, shutdown=False):
+        if not active.owner.poll(shutdown=shutdown):
+            return False
         self.active = None
         self._paused_capture = None
-        self._dispatch_ticket(ticket, "deferred", resume=True)
-        return None
+        if active.root is not None:
+            shutil.rmtree(active.root, ignore_errors=True)
+        return True
 
-    def _withdraw_task(self, key):
-        if self.coordinator is not None:
-            self.coordinator.withdraw(self._task_key(key))
+    def _retire_paused_capture(self, active):
+        if self._paused_capture is not active or self.active is not active:
+            return None
+        ticket = active.ticket
+        if not self._worker_poll_authorized(ticket):
+            return 1 / 60
+        if not self._poll_capture(active):
+            return 1 / 60
+        frozen = self.playback_inputs.get(ticket.key)
+        self._dispatch_ticket(
+            ticket, "deferred", resume=True, playback_active=frozen is not None,
+            cache_available=frozen is not None and frozen.samples is not None,
+        )
+        return None
 
     def _advance_scheduled(self, key):
         """Advance one capture phase for the coordinator's task slot."""
@@ -603,9 +826,14 @@ class ScopeRuntime:
         if active is None and analysis_active is None and queued is None:
             return None
         if self._paused_capture is not None:
-            return 1 / 60
+            if self._retirement_blocks_plot(key):
+                return 1 / 60
+            self._retire_paused_capture(self._paused_capture)
+            return 1 / 60 if self.active is not None or key in self.queued else None
         if analysis_active is not None:
             if analysis_active.ticket.key != key:
+                return 1 / 60
+            if not self._worker_poll_authorized(analysis_active.ticket):
                 return 1 / 60
             self._poll_analysis_once()
             return (1 / 60 if self.analysis_active is not None or key in self.queued
@@ -614,13 +842,25 @@ class ScopeRuntime:
             return 1 / 60
         if active is None:
             ticket = queued[1]
-            self._dispatch(key, policy.Event("schedule", ticket_generation=ticket.generation))
-            active = self.active
-            return 1 / 60 if active is not None or key in self.queued else None
-        self._poll_active_once()
-        return 1 / 60 if self.active is not None or key in self.queued else None
+            self._schedule_ticket(ticket)
+        else:
+            if not self._worker_poll_authorized(active.ticket):
+                return 1 / 60
+            self._poll_active_once()
+        return (1 / 60 if self.active is not None or self.analysis_active is not None
+                or key in self.queued else None)
 
-    def _remove_queued(self, key, generation=None, *, keep_task=False):
+    def _worker_poll_authorized(self, ticket):
+        worker = self.active if self.active is not None else self.analysis_active
+        worker_matches = worker is not None and worker.ticket.key == ticket.key
+        worker_generation = None if worker is None else worker.ticket.generation
+        decision = policy.scheduler_decision(self._scope_state(ticket.key), policy.SchedulerEvent(
+            "poll", ticket_generation=ticket.generation,
+            worker_generation=worker_generation, worker_matches=worker_matches,
+        ))
+        return decision.poll_worker
+
+    def _remove_queued(self, key, generation=None):
         queued = self.queued.get(key)
         if queued is None:
             return
@@ -629,16 +869,13 @@ class ScopeRuntime:
             return
         del self.queued[key]
         self.queue.remove((key, token))
-        active = self.active
-        analysis_active = self.analysis_active
-        task_is_in_flight = (
-            active is not None and active.ticket.key == key
-            or analysis_active is not None and analysis_active.ticket.key == key
-        )
-        if self.coordinator is not None and not keep_task and not task_is_in_flight:
-            self.coordinator.withdraw(self._task_key(key))
+        return queued
 
     def _dispatch_ticket(self, ticket, kind, *, samples=None, trace=None, **values):
+        if kind == "capture_result":
+            frozen = self.playback_inputs.get(ticket.key)
+            values["playback_active"] = frozen is not None
+            values["cache_available"] = frozen is not None and frozen.samples is not None
         return self._dispatch(
             ticket.key,
             policy.Event(kind, ticket_generation=ticket.generation, **values),
@@ -646,6 +883,18 @@ class ScopeRuntime:
             trace=trace,
             capture=ticket,
         )
+
+    def _schedule_ticket(self, ticket):
+        editor = self.editors.get(ticket.key)
+        frozen = self.playback_inputs.get(ticket.key)
+        offer = self._playback_offer
+        return self._dispatch(ticket.key, policy.Event(
+            "schedule", ticket_generation=ticket.generation,
+            playback_active=editor is not None and editor.frame[0] in self.playing_scenes,
+            offered_generation=offer.generation if offer is not None and offer.key == ticket.key else None,
+            capture_signature=None if frozen is None else frozen.signature,
+            cache_available=frozen is not None and frozen.samples is not None,
+        ))
 
     def _schedule_next(self):
         if self.coordinator is not None:
@@ -657,10 +906,7 @@ class ScopeRuntime:
             if queued is None or queued[0] != token:
                 continue
             ticket = queued[1]
-            effects = self._dispatch(
-                key,
-                policy.Event("schedule", ticket_generation=ticket.generation),
-            )
+            effects = self._schedule_ticket(ticket)
             if effects.start:
                 return
 
@@ -672,8 +918,14 @@ class ScopeRuntime:
         self.samples[signature] = rgba
         self.sample_bytes += rgba.nbytes
         while (len(self.samples) > CACHE_LIMIT or self.sample_bytes > CACHE_BYTES):
-            _key, removed = self.samples.popitem(last=False)
+            evicted, removed = self.samples.popitem(last=False)
             self.sample_bytes -= removed.nbytes
+            # A cached task has neither capture prerequisites nor a GPU
+            # reservation. It cannot reach its advance callback to repair them.
+            if self.coordinator is not None:
+                for key, (_token, ticket) in tuple(self.queued.items()):
+                    if ticket.capture_signature == evicted:
+                        self._sync_coordinator(key)
 
     def _cached_samples(self, signature):
         samples = self.samples.get(signature)
@@ -703,72 +955,98 @@ class ScopeRuntime:
         except (AttributeError, ReferenceError, RuntimeError, TypeError, ValueError):
             return None
 
-    def playback_begin(self, scene_pointer):
-        if scene_pointer in self.playing_scenes or self._shutting_down:
+    def _admit_playback(self, key, *, can_offer):
+        editor = self.editors.get(key)
+        if editor is None or editor.frame[0] not in self.playing_scenes:
+            return
+        ticket = self.demands.get(key)
+        payload = self.payloads.get(key)
+        domain = (None if payload is None else
+                  _capture_domain(payload.route, payload.space, payload.affected_only))
+        previous = self.last_captures.get(key)
+        worker = self.analysis_active if self.active is None else self.active
+        owner = (worker is not None and worker.ticket.key == key
+                 and worker is not self._paused_capture)
+        samples = None if ticket is None else self._cached_samples(ticket.capture_signature)
+        previous_samples = None if previous is None else self._cached_samples(previous[0])
+        decision = policy.playback_admission(
+            self._scope_state(key),
+            cached=samples is not None,
+            worker_generation=worker.ticket.generation if owner else None,
+            previous_signature=previous[0] if previous_samples is not None else None,
+            domain_matches=previous is not None and previous[1] == domain,
+            can_offer=(can_offer and self.coordinator is not None and worker is None
+                       and threading.current_thread() is self._main_thread),
+        )
+        if decision.offer_capture:
+            self._sync_coordinator(key, playback_capture=True)
+            # The synchronous turn may have produced pixels, started a
+            # helper, failed readiness or left the task queued.
+            return self._admit_playback(key, can_offer=False)
+        if decision.release:
+            self._release_playback_demand(key, error=decision.error)
+        if decision.pin_signature is not None:
+            if decision.pin_signature != ticket.capture_signature:
+                samples = previous_samples
+            elif samples is None and worker is self.analysis_active and owner:
+                samples = worker.samples
+            self.playback_inputs[key] = _PlaybackCapture(decision.pin_signature, domain, samples)
+            self._sync_coordinator(key, playback_active=True)
+
+    def _release_playback_demand(self, key, *, stopped=False, error=None):
+        self.playback_inputs.pop(key, None)
+        event = policy.Event("playback_end" if stopped else "release")
+        appearance = _AppearanceKey(key)
+        try:
+            if error is None:
+                self._dispatch(key, event)
+            else:
+                self._unavailable(key, error)
+        finally:
+            if error is None:
+                self._dispatch(appearance, event)
+            else:
+                self._unavailable(appearance, error)
+        self._sync_coordinator(key, playback_active=False)
+
+    def _playback_boundary(self, scene_pointer, begin):
+        active = policy.playback_boundary(
+            scene_pointer in self.playing_scenes, begin, self._shutting_down,
+        )
+        if active is None:
             return ()
+        if active:
+            self.playing_scenes.add(scene_pointer)
+        else:
+            self.playing_scenes.remove(scene_pointer)
         keys = tuple(key for key, editor in self.editors.items()
                      if editor.frame[0] == scene_pointer)
         for key in keys:
-            ticket = self.demands.get(key)
-            payload = self.payloads.get(key)
-            if ticket is None or payload is None:
-                continue
-            domain = _capture_domain(payload.route, payload.space, payload.affected_only)
-            active = self.active
-            analysis = self.analysis_active
-            signature = ticket.capture_signature
-            samples = self._cached_samples(signature)
-            previous = self.last_captures.get(key)
-            if samples is None and previous is not None and previous[1] == domain:
-                samples = self._cached_samples(previous[0])
-                if samples is not None:
-                    signature = previous[0]
-            if (samples is None and active is None and analysis is None
-                    and key in self.queued and self.coordinator is not None
-                    and threading.current_thread() is self._main_thread):
-                self.coordinator.dispatch_playback_capture(self._task_key(key))
-                samples = self._cached_samples(signature)
-            active = self.active
-            analysis = self.analysis_active
-            has_capture = (active is not None and self._paused_capture is None
-                           and active.ticket.key == key
-                           and active.ticket.capture_signature == ticket.capture_signature)
-            if has_capture:
-                signature = ticket.capture_signature
-                samples = self._cached_samples(signature)
-            if (analysis is not None and analysis.ticket.key == key
-                    and analysis.ticket.capture_signature == ticket.capture_signature):
-                samples = analysis.samples
-                signature = ticket.capture_signature
-            if samples is not None or has_capture:
-                self.playback_inputs[key] = _PlaybackCapture(signature, domain, samples)
-                if self.coordinator is not None:
-                    self.coordinator.mark_playback_scope(self._task_key(key), True)
-            elif self._scope_state(key).desired_generation is not None:
-                self._release_playback_demand(key)
-        self.playing_scenes.add(scene_pointer)
+            try:
+                if active:
+                    self._admit_playback(key, can_offer=True)
+                else:
+                    self.last_captures.pop(key, None)
+                    batch, _ = invalidation.step(invalidation.new(), invalidation.Event("playback_end"))
+                    with self._observations:
+                        self._apply_invalidation(key, batch)
+                    self._release_playback_demand(key, stopped=True)
+            except Exception as error:
+                # A host callback for one editor cannot abandon the scene
+                # transition or leave another editor with an expired pin.
+                decision = policy.playback_admission(self._scope_state(key), error=str(error))
+                if decision.release:
+                    try:
+                        self._release_playback_demand(key, error=decision.error)
+                    except Exception:
+                        _LOG.exception("Could not report Gizmo playback failure")
         return keys
 
-    def _release_playback_demand(self, key, *, stopped=False):
-        self.playback_inputs.pop(key, None)
-        if self.coordinator is not None:
-            self.coordinator.mark_playback_scope(self._task_key(key), False)
-        event = policy.Event("playback_end" if stopped else "release")
-        self._dispatch(key, event)
-        self._dispatch(_AppearanceKey(key), event)
+    def playback_begin(self, scene_pointer):
+        return self._playback_boundary(scene_pointer, True)
 
     def playback_end(self, scene_pointer):
-        if scene_pointer not in self.playing_scenes:
-            return ()
-        self.playing_scenes.remove(scene_pointer)
-        keys = tuple(key for key, editor in self.editors.items()
-                     if editor.frame[0] == scene_pointer)
-        for key in keys:
-            self._release_playback_demand(key, stopped=True)
-            self.last_captures.pop(key, None)
-            self.source_epochs[key] = next(self.epoch)
-            self._mark_source_changed(key)
-        return keys
+        return self._playback_boundary(scene_pointer, False)
 
     def has_editor(self, key):
         """Return whether the host still owns an observed editor binding."""
@@ -777,13 +1055,17 @@ class ScopeRuntime:
             return key in self.editors
 
     def observe_editor(self, key, context, node, viewport=None, *, frame, stage,
-                       dragging, viewport_for=None, affected_only=False):
+                       dragging, viewport_for=None, affected_only=False, capture_context=None):
         """Reconcile one editor's input and appearance demands on the host timer."""
         if self._shutting_down or (self.coordinator is not None
                                   and not task_admitted("plot", self.coordinator.phase)):
             return None
         key = self._key(key)
-        editor = _Editor(self._target(node), frame, stage)
+        if capture_context is None:
+            def capture_context():
+                live_view = viewport if viewport_for is None else viewport_for()
+                return nullcontext((context, node, live_view, affected_only))
+        editor = _Editor(self._target(node), frame, stage, bool(dragging), capture_context)
         with self._observations:
             previous = self.editors.get(key)
         if previous is not None and (previous.binding != editor.binding
@@ -811,103 +1093,129 @@ class ScopeRuntime:
                 self._release(appearance)
         elif source is not None:
             try:
-                self._observe_appearance(key, node)
+                self._observe_appearance(key)
             except Exception as error:
                 self._unavailable(appearance, error, appearance_revision)
         else:
             input_state = self._scope_state(key)
             if input_state.failure_error is not None:
                 self._unavailable(appearance, input_state.failure_error, appearance_revision)
+        self._sync_coordinator(key)
         return self.display_state(key, node, frame=frame, stage=stage)
 
-    def _observe_appearance(self, editor, node):
+    def _observe_appearance(self, editor):
         key = _AppearanceKey(editor)
         input_demand = self.demands.get(editor)
         if input_demand is None:
             return
         revision = self._revision(key)
-        samples = self._appearance_inputs(editor, node)
+        # Both Tone plots come from one analysis. Its completed distribution
+        # remains usable even after the raw input pixels have been evicted.
+        cached = self._cached_input_analysis(input_demand)
         effects = self._dispatch(key, policy.Event(
             "derived_request", capture_signature=input_demand.capture_signature,
             source_signature=input_demand.capture_signature,
             analysis_signature=input_demand.analysis_signature,
             source_generation=input_demand.source_generation,
             analysis_generation=input_demand.generation,
-            ready=samples is not None, revision=revision,
+            ready=cached is not None, revision=revision,
         ))
-        if effects.evaluate_derived and samples is not None:
-            cached = self._input_analyses.get(editor)
-            if cached is not None and cached[0] == input_demand.analysis_signature:
-                analysis_result = cached[1]
-                self._publish_appearance(input_demand, analysis_result)
-            elif not self._tone_task_pending(editor):
-                self._queue_cached_analysis(editor, input_demand)
-                if self.coordinator is None:
-                    self._schedule_next()
+        if effects.evaluate_derived and cached is not None:
+            self._publish_appearance(input_demand, cached)
 
-    def _tone_task_pending(self, editor):
-        if (editor in self.queued
-                or self.active is not None and self.active.ticket.key == editor
-                or self.analysis_active is not None
-                and self.analysis_active.ticket.key == editor):
-            return True
-        return (self.coordinator is not None
-                and self.coordinator.has(self._task_key(editor)))
-
-    def _queue_cached_analysis(self, editor, current):
-        revision = self._revision(editor) + 1
-        with self._observations:
-            self.revisions[editor] = revision
-        self._dispatch(editor, policy.Event(
-            "request", capture_signature=current.capture_signature,
-            source_signature=current.source_signature,
-            analysis_signature=current.analysis_signature,
-            ready=True, revision=revision,
-        ))
+    def _cached_input_analysis(self, ticket):
+        """Return a complete input result only for its exact source receipt."""
+        cached = self._input_analyses.get(ticket.key)
+        if cached is None:
+            return None
+        receipt, result = cached
+        if not invalidation.reusable(
+                receipt.capture_signature == ticket.capture_signature,
+                receipt.source_signature == ticket.source_signature,
+                receipt.source_generation == ticket.source_generation,
+                receipt.analysis_signature == ticket.analysis_signature):
+            return None
+        return result
 
     def _publish_appearance(self, input_ticket, analysis_result):
         editor = input_ticket.key
-        current = self.demands.get(editor)
         key = _AppearanceKey(editor)
         appearance_ticket = self.demands.get(key)
-        if (current is None
-                or current.capture_signature != input_ticket.capture_signature
-                or current.source_signature != input_ticket.source_signature
-                or current.source_generation != input_ticket.source_generation
-                or current.generation < input_ticket.generation
-                or appearance_ticket is None
-                or appearance_ticket.capture_signature != input_ticket.capture_signature
-                or appearance_ticket.source_generation != input_ticket.source_generation):
+        if analysis_result.appearance is None or appearance_ticket is None:
             return
-        effects = self._dispatch(key, policy.Event(
+        generation = policy.appearance_generation(
+            self._scope_state(editor), input_ticket.generation, input_ticket.capture_signature,
+            input_ticket.source_signature, input_ticket.source_generation,
+            input_ticket.analysis_signature,
+        )
+        if generation is None:
+            return
+        self._dispatch(key, policy.Event(
             "derived_result", ticket_generation=appearance_ticket.generation,
-            capture_signature=appearance_ticket.capture_signature,
-            source_signature=appearance_ticket.source_signature,
+            capture_signature=input_ticket.capture_signature,
+            source_signature=input_ticket.capture_signature,
             analysis_signature=input_ticket.analysis_signature,
             source_generation=input_ticket.source_generation,
-            analysis_generation=input_ticket.generation,
+            analysis_generation=generation,
             revision=appearance_ticket.revision, success=True,
         ), trace=analysis_result.appearance)
-    def _analyze_payload(self, payload, rgba):
-        analyzed = payload.evaluate(rgba)
-        return analyzed.value, analyzed.timings
 
-    def _appearance_inputs(self, editor, node):
-        payload = self.payloads.get(editor)
-        state = self._scope_state(editor)
-        if (not isinstance(payload, _Payload)
-                or state.desired_generation is None
-                or state.published_source_generation != state.source_generation):
-            return None
+    def _observe_inputs(self, key, route, dependencies, watch):
+        """Install one coherent set of live inputs and mesh baselines."""
+        # Notifications use pointers. A new ID may reuse a pointer or the
+        # stable name used in a capture route.
+        pointers = set()
+        identities = set()
+        images = set()
+        meshes = {}
+        needs_meshes = (route["owner_kind"] in {"material", "world"}
+                        or route["owner_kind"] == "compositor"
+                        and route.get("has_render_layers", False))
+        for item in dependencies:
+            pointer = int(item.as_pointer())
+            if not pointer:
+                raise ValueError("Vectorscope input is unavailable")
+            pointers.add(pointer)
+            identities.add(routes.identity(item))
+            kind = str(getattr(getattr(item, "bl_rna", None), "identifier", type(item).__name__))
+            if kind == "Image":
+                images.add(pointer)
+            elif needs_meshes and kind == "Mesh":
+                meshes[pointer] = item
+
+        grade = watch.get("target_grade_pointer")
+        kernel = watch.get("target_kernel_pointer")
         with self._observations:
-            observed = self.editors.get(editor)
-            if (observed is None or observed.binding != self._target(node)
-                    or self.source_epochs.get(editor) != payload.source_epoch):
-                return None
-        demand = self.demands.get(editor)
-        if demand is None:
-            return None
-        return self._cached_samples(demand.capture_signature)
+            previous = self.watches.get(key)
+            replace_inputs = invalidation.replace_inputs(
+                None if previous is None else previous.input_identities == identities
+            )
+            previous_meshes = ({} if previous is None or replace_inputs
+                               else previous.mesh_witnesses)
+            witnesses = {
+                pointer: (previous_meshes[pointer] if pointer in previous_meshes
+                          else self._mesh_witness(mesh))
+                for pointer, mesh in meshes.items()
+            }
+            scope_watch = _ScopeWatch(
+                frozenset(images), witnesses, frozenset(watch.get("input_tree_pointers", ())),
+                watch.get("owner_pointer"), watch.get("owner_tree_pointer"),
+                bool(watch.get("input_graph_covered", False)),
+                bool(watch.get("coverage_invariant", False)),
+                route["owner_kind"], bool(route.get("has_render_layers", False)),
+                invalidation.output_only(grade, grade in pointers),
+                invalidation.output_only(kernel, kernel in pointers),
+                frozenset(identities),
+            )
+            self.dependencies[key] = frozenset(pointers) | scope_watch.output_only_pointers
+            self.watches[key] = scope_watch
+            if key not in self.source_epochs or replace_inputs:
+                self.source_epochs[key] = next(self.epoch)
+            return self.source_epochs[key], replace_inputs
+
+    def _capture_signature(self, route, selection, epoch, affected_only):
+        return self._digest((route["capture_signature"], route["source_signature"],
+                             selection, epoch, bool(affected_only) if route.get("stack") else False))
 
     def _observe(self, key, context, node, viewport, affected_only):
         if threading.current_thread() is not self._main_thread:
@@ -931,6 +1239,7 @@ class ScopeRuntime:
                                     and affected_only),
                 **route_options,
             )
+            route_finished = self._clock()
             settings = self.grade_settings(
                 node, frame=frame, context=context,
                 inspect_output=bool(self.editors[key].stage == "OUTPUT"
@@ -939,77 +1248,30 @@ class ScopeRuntime:
             )
             if not isinstance(settings, Settings):
                 raise TypeError("Vectorscope Grade callback must return complete Settings")
+            output_settings = self.output_settings(node)
+            settings_finished = self._clock()
             space = settings.space
             selection = self._selection(node), self._target(node)
-            if frozen is not None and _capture_domain(route, space, affected_only) != frozen.domain:
+            if frozen is not None and policy.playback_domain(
+                    _capture_domain(route, space, affected_only) == frozen.domain).release:
                 self._release_playback_demand(key)
                 return None
-            pointers = frozenset(
-                int(item.as_pointer()) for item in dependencies
-                if getattr(item, "as_pointer", None) is not None
-            )
-            with self._observations:
-                self.dependencies[key] = pointers
-                previous_watch = self.watches.get(key)
-                epoch = self.source_epochs.get(key)
-                if epoch is None:
-                    epoch = next(self.epoch)
-                    self.source_epochs[key] = epoch
-            mesh_witnesses = {}
-            needs_mesh_witnesses = (route["owner_kind"] in {"material", "world"}
-                                    or route["owner_kind"] == "compositor"
-                                    and route.get("has_render_layers", False))
-            if needs_mesh_witnesses:
-                previous_meshes = ({} if previous_watch is None
-                                   else previous_watch.mesh_witnesses)
-                for dependency in dependencies:
-                    kind = str(getattr(getattr(dependency, "bl_rna", None),
-                                       "identifier", type(dependency).__name__))
-                    if kind != "Mesh":
-                        continue
-                    pointer = int(dependency.as_pointer())
-                    if pointer in previous_meshes:
-                        mesh_witnesses[pointer] = previous_meshes[pointer]
-                    else:
-                        mesh_witnesses[pointer] = self._mesh_witness(dependency)
-            input_dependencies = frozenset(watch.get("input_dependency_pointers", ()))
-            superseded_outputs = frozenset() if previous_watch is None else frozenset(
-                pointer for pointer in previous_watch.output_only_pointers
-                if pointer in pointers and pointer not in input_dependencies
-            )
-            scope_watch = _ScopeWatch(
-                frozenset(pointer for pointer, kind in (
-                    (int(item.as_pointer()), str(getattr(
-                        getattr(item, "bl_rna", None), "identifier", type(item).__name__)))
-                    for item in dependencies
-                    if getattr(item, "as_pointer", None) is not None
-                ) if kind == "Image"),
-                mesh_witnesses,
-                frozenset(watch.get("input_tree_pointers", ())),
-                watch.get("owner_pointer"), watch.get("owner_tree_pointer"),
-                bool(watch.get("input_graph_covered", False)),
-                bool(watch.get("coverage_invariant", False)),
-                route["owner_kind"], bool(route.get("has_render_layers", False)),
-                watch.get("target_grade_pointer"),
-                watch.get("target_kernel_pointer"),
-                superseded_outputs,
-            )
-            with self._observations:
-                self.watches[key] = scope_watch
+            epoch, replace_inputs = self._observe_inputs(key, route, dependencies, watch)
+            if replace_inputs:
+                self.last_captures.pop(key, None)
+                self._release_playback_demand(key)
+                if playing:
+                    return None
             source_signature = self._digest((selection, route["source_signature"]))
-            capture_identity = (route["capture_signature"], selection, epoch,
-                                bool(affected_only) if route.get("stack") else False)
             capture_signature = (frozen.signature if frozen is not None
-                                 else self._digest(capture_identity))
+                                 else self._capture_signature(route, selection, epoch, affected_only))
             final_pixels = bool(getattr(node, "mute", False) or route.get("capture_output"))
-            include_warp = self.editors[key].stage == "WARP"
-            include_output = self.editors[key].stage == "OUTPUT"
-            output_settings = self.output_settings(node)
+            stage = self.editors[key].stage
             analysis_signature = self._analysis_signature(
-                capture_signature, settings, final_pixels, include_warp,
-                include_output, affected_only, output_settings,
+                capture_signature, settings, stage=stage, final_pixels=final_pixels,
+                affected_only=affected_only, output_settings=output_settings,
             )
-            route_finished = self._clock()
+            signature_finished = self._clock()
             previous = self.demands.get(key)
             changed = (previous is None or previous.capture_signature != capture_signature
                        or previous.analysis_signature != analysis_signature
@@ -1017,20 +1279,28 @@ class ScopeRuntime:
                        or previous.revision != revision)
             grades = tuple(upstream)
             samples = self._cached_samples(capture_signature)
-            ready = (self.coordinator is not None or samples is not None
+            cached_analysis = None
+            if previous is not None and previous.source_signature == source_signature:
+                # A drag may return to the published settings while a newer
+                # request is still queued or running.
+                wanted = (replace(previous, capture_signature=capture_signature,
+                                  analysis_signature=analysis_signature)
+                          if changed else previous)
+                cached_analysis = self._cached_input_analysis(wanted)
+            lookup_finished = self._clock()
+            ready = (self.coordinator is not None or cached_analysis is not None
+                     or samples is not None
                      or self.upstream_ready is None or self.upstream_ready(grades))
             if changed:
-                capture_started = self._clock()
-                payload = _Payload(route, settings, epoch, final_pixels, include_warp,
-                                   include_output, affected_only, output_settings)
-                capture_finished = self._clock()
-                lookup_finished = self._clock()
+                payload = _Payload(route, settings, epoch, final_pixels, stage,
+                                   affected_only, output_settings)
                 timings = ()
                 if route_started is not None:
                     timings = (
                         ("route_signature", route_started, route_finished),
-                        ("grade_settings", capture_started, capture_finished),
-                        ("cache_lookup", capture_finished, lookup_finished),
+                        ("grade_settings", route_finished, settings_finished),
+                        ("analysis_signature", settings_finished, signature_finished),
+                        ("cache_lookup", signature_finished, lookup_finished),
                     )
                 self.payloads[key] = payload
                 self._plot_grades[key] = grades
@@ -1039,9 +1309,10 @@ class ScopeRuntime:
                 self._dispatch(key, policy.Event(
                     "request", capture_signature=capture_signature,
                     source_signature=source_signature, analysis_signature=analysis_signature,
+                    cache_available=cached_analysis is not None,
                     ready=ready, revision=revision,
-                ), timings=timings)
-                if self.coordinator is None and samples is not None:
+                ), trace=cached_analysis, timings=timings)
+                if self.coordinator is None and samples is not None and cached_analysis is None:
                     self._schedule_next()
             elif ready == self._scope_state(key).waiting:
                 self._dispatch(key, policy.Event(
@@ -1053,11 +1324,10 @@ class ScopeRuntime:
         except Exception as error:
             self._unavailable(key, error, revision)
 
-    def _analysis_signature(self, capture_signature, settings, final_pixels=False,
-                            include_warp=False, include_output=False, affected_only=False,
-                            output_settings=OutputSettings()):
-        return self._digest((capture_signature, settings, final_pixels, include_warp,
-                             include_output, affected_only, output_settings))
+    def _analysis_signature(self, capture_signature, settings, *, stage, output_settings,
+                            final_pixels=False, affected_only=False):
+        return self._digest((capture_signature, settings, stage, output_settings,
+                             final_pixels, affected_only))
 
     def _white_drag_receipt(self, key, node, frame):
         demand = self.demands.get(key)
@@ -1091,16 +1361,14 @@ class ScopeRuntime:
         settings = self.grade_settings(node, frame=frame)
         if (demand is None
                 or demand.analysis_signature != self._analysis_signature(
-                    demand.capture_signature, settings, output_settings=self.output_settings(node),
+                    demand.capture_signature, settings, stage="LINEAR",
+                    output_settings=self.output_settings(node),
                 )):
             return None
-        cached = self._input_analyses.get(key)
-        if cached is None or cached[0] != demand.analysis_signature:
+        cached = self._cached_input_analysis(demand)
+        if cached is None or cached.white_target is None:
             return None
-        target = cached[1].white_target
-        if target is None:
-            return None
-        return receipt, target, settings
+        return receipt, cached.white_target, settings
 
     def white_drag_current(self, receipt, node, *, frame, stage):
         return (stage == "LINEAR"
@@ -1115,13 +1383,25 @@ class ScopeRuntime:
             revision = self.revisions.get(key, 0)
             appearance_revision = self.revisions.get(appearance, 0)
             source_epoch = self.source_epochs.get(key)
-        plot = self.displays.get(key)
         payload = self.payloads.get(key)
         space_matches = (not isinstance(payload, _Payload)
                          or payload.space == self.working_space())
         epoch_matches = not isinstance(payload, _Payload) or payload.source_epoch == source_epoch
         tone = stage == "TONE"
         cached_analysis = self._input_analyses.get(key)
+        # During a tab change the last complete result can belong to another
+        # panel. Never pass its histogram or chromaticity plot to Linear.
+        value = None if cached_analysis is None else cached_analysis[1]
+        if stage == "LINEAR":
+            plot = self.displays.get(key)
+        elif value is None:
+            plot = None
+        elif tone:
+            plot = value.tone_histogram
+        elif stage == "WARP":
+            plot = value.warp
+        else:
+            plot = value.output
         readout = policy.project(
             self._scope_state(key), self._scope_state(appearance),
             editor is not None and editor.binding == self._target(node)
@@ -1136,25 +1416,15 @@ class ScopeRuntime:
             return None
         plot = plot if readout.input_show_plot else None
         if stage == "WARP":
-            warp = (cached_analysis[1].warp
-                    if plot is not None and cached_analysis is not None else None)
-            return DisplayState(
-                None, readout.input_status, readout.input_error, warp=warp,
-            )
+            return DisplayState(None, readout.input_status, readout.input_error, warp=plot)
         if stage == "OUTPUT":
-            output = (cached_analysis[1].output
-                      if plot is not None and cached_analysis is not None else None)
-            return DisplayState(
-                None, readout.input_status, readout.input_error, output=output,
-            )
+            return DisplayState(None, readout.input_status, readout.input_error, output=plot)
         if readout.appearance_status == "none":
             return DisplayState(plot, readout.input_status, readout.input_error)
         trace = None
         if readout.appearance_show_plot:
             trace = self.displays.get(appearance)
-        histogram = (cached_analysis[1].tone_histogram
-                     if tone and cached_analysis is not None and readout.input_show_plot else None)
-        return DisplayState(None, readout.input_status, readout.input_error, histogram, trace,
+        return DisplayState(None, readout.input_status, readout.input_error, plot, trace,
                             readout.appearance_status, readout.appearance_error)
 
     def record_draw(self, key, trace):
@@ -1168,71 +1438,122 @@ class ScopeRuntime:
             now = self._clock()
             self._record_timing("draw", now, now, ticket)
 
+    def _capture_observation(self, ticket, payload):
+        """Observe the native occurrence without rewriting the queued input baseline."""
+        editor = self.editors.get(ticket.key)
+        if editor is None:
+            raise PublicationDeferred("Gizmo binding was withdrawn")
+        dependencies = []
+        upstream = []
+        with editor.capture_context() as (context, node, viewport, affected_only):
+            selection = self._selection(node), self._target(node)
+            # Another editor can inspect this same baked reader. Resolve the
+            # native branch now, then compare it with the request's route.
+            socket = getattr(node, "inputs", {}).get("Affected Only")
+            if socket is not None:
+                affected_only = socket.default_value == 1.
+            route = routes.describe_vectorscope(
+                node, context, viewport, inspect_output=affected_only,
+                dependencies=dependencies, upstream_grades=upstream, watch={},
+            )
+            identities = frozenset(routes.identity(item) for item in dependencies)
+            signature = self._capture_signature(route, selection, payload.source_epoch, affected_only)
+            ready = self.upstream_ready is None or self.upstream_ready(tuple(upstream))
+        with self._observations:
+            watch = self.watches.get(ticket.key)
+            epoch = self.source_epochs.get(ticket.key)
+        observed = policy.CaptureObservation(
+            signature, epoch, watch is not None and watch.input_identities == identities, ready,
+        )
+        return observed, route, identities
+
+    def _admit_read(self, ticket, payload):
+        observed, route, identities = self._capture_observation(ticket, payload)
+        if not policy.acquire(self._scope_state(ticket.key), ticket.generation,
+                              payload.source_epoch, observed):
+            raise PublicationDeferred("Gizmo source changed before acquisition")
+        return observed, route, identities
+
+    def _accept_pixels(self, ticket, epoch):
+        with self._observations:
+            live_epoch = self.source_epochs.get(ticket.key)
+        frozen = self.playback_inputs.get(ticket.key)
+        return policy.accept_pixels(
+            self._scope_state(ticket.key), ticket.generation, epoch, live_epoch,
+            None if frozen is None else frozen.signature, self.coordinator is None,
+        )
+
     def _start(self, ticket):
         payload = self.payloads[ticket.key]
         root = None
         try:
-            editor = self.editors.get(ticket.key)
-            playing = editor is not None and editor.frame[0] in self.playing_scenes
-            frozen = self.playback_inputs.get(ticket.key)
-            if playing and (frozen is None or ticket.capture_signature != frozen.signature):
-                self._dispatch_ticket(ticket, "deferred")
-                return
             lookup_started = self._clock()
             samples = self._cached_samples(ticket.capture_signature)
             if samples is not None:
+                if not self._accept_pixels(ticket, payload.source_epoch):
+                    raise PublicationDeferred("Gizmo samples have been invalidated")
                 lookup_finished = self._clock()
                 self._begin_analysis(
                     ticket, payload, samples, "cached",
                     lookup_timing=(lookup_started, lookup_finished),
                 )
                 return
-            if playing:
-                self._dispatch_ticket(ticket, "deferred")
-                return
             gate = None if self.gate is None else self.gate()
             with nullcontext() if gate is None else gate.commit():
+                before, route, identities = self._admit_read(ticket, payload)
                 direct_started = self._clock()
-                rgba = capture_loaded_image(payload.route)
+                rgba = capture_loaded_image(route, input_identities=identities)
                 direct_finished = self._clock()
                 if rgba is None:
+                    # Resolving an unloaded Image can reenter Blender. Capture
+                    # the snapshot only after a fresh observation in that case.
+                    if route["owner_kind"] == "compositor":
+                        before, route, _ = self._admit_read(ticket, payload)
                     snapshot_started = self._clock()
-                    root, snapshot, images = self.snapshot_scope(payload.route)
+                    root, snapshot, images = self.snapshot_scope(route)
                     snapshot_finished = self._clock()
-            self._record_timing("direct_readback", direct_started, direct_finished, ticket)
+                after, _, _ = self._capture_observation(ticket, payload)
+                if not policy.handoff(self._scope_state(ticket.key), ticket.generation,
+                                      payload.source_epoch, before, after):
+                    raise PublicationDeferred("Gizmo source changed during acquisition")
+            if not self._accept_pixels(ticket, payload.source_epoch):
+                raise PublicationDeferred("Gizmo capture was superseded")
             if rgba is None:
-                self._record_timing("snapshot", snapshot_started, snapshot_finished, ticket)
                 inputs = {"snapshot_path": str(snapshot), "images": images,
-                          "route": payload.route}
+                          "route": route}
                 profile = {} if self.timing is None else {"profile": True}
                 job = self.create_job(inputs, operation="vectorscope_capture", **profile)
-                self.active = _ActiveCapture(ticket, payload, job, root)
-                self._dispatch_ticket(ticket, "started")
-                return
-            rgba = self._validated_samples(rgba)
-            self._begin_analysis(ticket, payload, rgba, "direct")
+                self.active = _ActiveCapture(ticket, payload, job, root,
+                                             CaptureOwner(self._current_job))
+            else:
+                rgba = self._validated_samples(rgba)
+                self._begin_analysis(ticket, payload, rgba, "direct")
         except PublicationDeferred:
             if root is not None:
                 shutil.rmtree(root, ignore_errors=True)
-            self._dispatch_ticket(ticket, "deferred")
+            self._dispatch_ticket(ticket, "deferred", resume=True)
         except Exception as error:
             if root is not None:
                 shutil.rmtree(root, ignore_errors=True)
-            self.active = None
             self._dispatch_ticket(
                 ticket, "capture_result", error=str(error),
                 revision=self._revision(ticket.key),
             )
+        else:
+            if rgba is None:
+                self._dispatch_ticket(ticket, "started")
+                self._record_timing("snapshot", snapshot_started, snapshot_finished, ticket)
+            self._record_timing("direct_readback", direct_started, direct_finished, ticket)
 
     def poll(self):
         """Advance at most one helper response without waiting for its render."""
         if threading.current_thread() is not self._main_thread:
             raise RuntimeError("Vectorscope helper polling must run on Blender's main thread")
         if self.coordinator is not None:
-            analysis_active = self.analysis_active
-            if (analysis_active is not None
-                    and not self.coordinator.has(self._task_key(analysis_active.ticket.key))):
-                self._register_task(analysis_active.ticket.key)
+            self._ensure_retirement()
+            worker = self.active if self.active is not None else self.analysis_active
+            if worker is not None:
+                self._sync_coordinator(worker.ticket.key)
             return bool(self.active is not None or self.analysis_active is not None
                         or self.queued)
         if self.active is None:
@@ -1245,20 +1566,25 @@ class ScopeRuntime:
 
     def _poll_active_once(self):
         active = self.active
-        ticket, payload, job, root = (
-            active.ticket, active.payload, active.job, active.root,
-        )
+        if not self._worker_poll_authorized(active.ticket):
+            return True
+        ticket, payload, job = active.ticket, active.payload, active.job
+        poll_started = self._clock()
+        released = self._poll_capture(active)
+        self._record_timing("helper_poll", poll_started, self._clock(), ticket)
+        if not released:
+            return True
+        if not self._accept_pixels(ticket, payload.source_epoch):
+            self._dispatch_ticket(ticket, "deferred", resume=True)
+            return bool(self.queue)
+        worker_result = active.owner.result
         rgba = None
         try:
-            poll_started = self._clock()
-            worker_result = job.advance()
-            self._record_timing("helper_poll", poll_started, self._clock(), ticket)
+            if isinstance(worker_result, Exception):
+                raise worker_result
             if worker_result is None:
-                return True
-            scope = self._scope_state(ticket.key)
-            if (policy.result_current(scope, ticket.generation)
-                    and (self.coordinator is None or scope.capture_signature == ticket.capture_signature)):
-                rgba = self._validated_samples(worker_result["rgba"])
+                raise CancelledError("Capture was withdrawn")
+            rgba = self._validated_samples(worker_result["rgba"])
             if rgba is not None and self.timing is not None and job.timings:
                 metadata = {"helper_reused": job.helper_reused,
                             "capture_width": rgba.shape[1], "capture_height": rgba.shape[0]}
@@ -1269,10 +1595,10 @@ class ScopeRuntime:
             failure = str(error)
         else:
             failure = None
-        if root is not None:
-            shutil.rmtree(root, ignore_errors=True)
-        self.active = None
         if failure is None and rgba is not None:
+            if not self._accept_pixels(ticket, payload.source_epoch):
+                self._dispatch_ticket(ticket, "deferred", resume=True)
+                return bool(self.queue)
             try:
                 self._begin_analysis(ticket, payload, rgba, "helper")
             except Exception as error:
@@ -1294,14 +1620,28 @@ class ScopeRuntime:
         if self.analysis_active is not None:
             raise RuntimeError("Vectorscope analysis worker already has active demand")
         samples.setflags(write=False)
-        future = self.analysis_executor.submit(payload.evaluate, samples)
+        cancel_event = threading.Event()
+        # The main thread owns the editor map. A delayed worker must not
+        # recreate a cache after the editor was released or reset.
+        cache = self.analysis_caches.setdefault(ticket.key, _AnalysisCache())
+        identity = (ticket.capture_signature, ticket.source_generation, payload.source_epoch)
+        cache.use_source(identity)
+        future = self.analysis_executor.submit(
+            payload.evaluate, samples, cache, identity, cancel_event,
+        )
         self.analysis_active = _ActiveAnalysis(
-            ticket, samples, future, source, lookup_timing,
+            ticket, payload.source_epoch, samples, future, source, cancel_event, lookup_timing,
         )
         if self.coordinator is not None:
-            self.coordinator.release_resources(
-                self._task_key(ticket.key), ("gpu",),
-            )
+            task_key = self._task_key(ticket.key)
+            decision = policy.scheduler_decision(self._scope_state(ticket.key),
+                                                 policy.SchedulerEvent(
+                "analysis_started", ticket_generation=ticket.generation,
+                worker_generation=ticket.generation, worker_matches=True,
+                gpu_reserved="gpu" in self.coordinator.resources(task_key),
+            ))
+            if decision.release_gpu:
+                self.coordinator.release_resources(task_key, ("gpu",))
         if future.done():
             self._poll_analysis_once()
 
@@ -1309,6 +1649,8 @@ class ScopeRuntime:
         if threading.current_thread() is not self._main_thread:
             raise RuntimeError("Vectorscope analysis publication must run on Blender's main thread")
         active = self.analysis_active
+        if active is not None and not self._worker_poll_authorized(active.ticket):
+            return True
         if active is None or not active.future.done():
             return active is not None
         self.analysis_active = None
@@ -1328,11 +1670,7 @@ class ScopeRuntime:
                 self._record_timing(stage, started, finished, ticket,
                                     {"capture_width": active.samples.shape[1],
                                      "capture_height": active.samples.shape[0]})
-            scope = self._scope_state(ticket.key)
-            current = (policy.result_current(scope, ticket.generation)
-                       and (self.coordinator is None
-                            or scope.capture_signature == ticket.capture_signature))
-            result = analyzed.value if current else None
+            result = analyzed.value
             failure = None
         except CancelledError:
             result = None
@@ -1341,27 +1679,23 @@ class ScopeRuntime:
             result = None
             failure = str(error)
 
-        self._dispatch_ticket(
-            ticket, "capture_result", success=failure is None,
+        if not self._accept_pixels(ticket, active.source_epoch):
+            self._dispatch_ticket(ticket, "deferred", resume=True)
+            return bool(self.queued)
+        effects = self._dispatch_ticket(
+            ticket, "capture_result", success=result is not None,
             error=failure, revision=self._revision(ticket.key),
             analysis_signature=ticket.analysis_signature,
             allow_lagging=result is not None,
-            samples=active.samples if result is not None else None,
+            samples=active.samples,
             trace=result,
         )
-        if result is not None:
+        if effects.publish and result is not None:
             self._publish_appearance(ticket, result)
-            current = self.demands.get(ticket.key)
-            if (current is not None
-                    and current.capture_signature == ticket.capture_signature
-                    and current.source_signature == ticket.source_signature
-                    and current.source_generation == ticket.source_generation
-                    and current.analysis_signature != ticket.analysis_signature):
-                self._queue_cached_analysis(ticket.key, current)
         return bool(self.analysis_active is not None or self.queued)
 
-    def invalidate(self, _scene=None, changed_ids=()):
-        """Advance only source revisions whose captured dependencies changed."""
+    def invalidate(self, _scene=None, changed_ids=(), *, complete=True, geometry_pointers=()):
+        """Apply one dependency batch to each observed source and its Tone plots."""
         identifiers = {}
         for value in changed_ids:
             try:
@@ -1369,119 +1703,87 @@ class ScopeRuntime:
                 kind = str(getattr(getattr(value, "bl_rna", None),
                                    "identifier", type(value).__name__))
             except (AttributeError, ReferenceError, RuntimeError, TypeError, ValueError):
+                complete = False
                 continue
             if pointer:
                 identifiers[pointer] = (kind, value)
-        if not identifiers:
+            else:
+                complete = False
+        if complete and not identifiers:
             return ()
         affected = []
         with self._observations:
             for key, dependencies in self.dependencies.items():
-                watch = self.watches.get(key)
-                if watch is None:
-                    if dependencies & identifiers.keys():
-                        self.source_epochs[key] = next(self.epoch)
-                        self._mark_source_changed(key)
-                        affected.append(key)
+                matching = dependencies & identifiers.keys()
+                if complete and not matching:
                     continue
-
-                matching = {pointer: identifiers[pointer]
-                            for pointer in dependencies & identifiers.keys()}
-                output_pointers = watch.output_only_pointers
-                matching = {pointer: value for pointer, value in matching.items()
-                            if pointer not in output_pointers}
-                changed = False
-                pixels_changed = False
-                current_meshes = dict(watch.mesh_witnesses)
-                for pointer, (kind, value) in matching.items():
-                    if kind == "Image":
-                        if pointer in watch.images:
-                            changed = True
-                            pixels_changed = True
-                        continue
-                    if kind == "Mesh":
-                        relevant = (watch.owner_kind in {"material", "world"}
-                                    or watch.owner_kind == "compositor"
-                                    and watch.has_render_layers)
-                        if not relevant:
-                            continue
-                        previous = current_meshes.get(pointer)
-                        if pointer not in current_meshes:
-                            changed = True
-                            pixels_changed = True
-                            continue
-                        current = self._mesh_witness(value)
-                        if previous is None or current is None or current != previous:
-                            changed = True
-                            pixels_changed = True
-                            current_meshes[pointer] = current
-                        continue
-                    if kind in {"Curve", "Curves", "PointCloud", "Volume"}:
-                        if (watch.owner_kind in {"material", "world"}
-                                or watch.owner_kind == "compositor"
-                                and watch.has_render_layers):
-                            changed = True
-                            pixels_changed = True
-                        continue
-                    if watch.owner_kind in {"material", "world"}:
-                        if not self._covered_shader_dependency(pointer, watch):
-                            changed = True
-                    elif (watch.owner_kind == "compositor" and watch.has_render_layers
-                          and not (watch.input_graph_covered
-                                   and pointer in watch.input_tree_pointers)):
-                        changed = True
-
-                if changed:
-                    # Recheck semantic dependencies against the next frozen route.
-                    # Pixel payload changes that lack a complete route signature
-                    # also advance the capture epoch immediately.
-                    if pixels_changed:
-                        self.source_epochs[key] = next(self.epoch)
-                    self._mark_source_changed(key)
+                watch = self.watches.get(key)
+                batch = invalidation.new()
+                if not complete or watch is None:
+                    batch, _ = invalidation.step(batch, invalidation.Event("incomplete"))
+                if watch is not None:
+                    meshes = dict(watch.mesh_witnesses)
+                    output_pointers = watch.output_only_pointers
+                    for pointer in matching:
+                        kind, value = identifiers[pointer]
+                        matches = False
+                        if pointer in geometry_pointers or kind in {
+                                "Curve", "Curves", "PointCloud", "Volume"}:
+                            update = "geometry"
+                        elif kind == "Mesh":
+                            update = "mesh"
+                            if pointer in meshes:
+                                witness = self._mesh_witness(value)
+                                matches = witness is not None and meshes[pointer] == witness
+                                meshes[pointer] = witness
+                        elif kind == "Image" or pointer in watch.images:
+                            update = "image"
+                        else:
+                            update = "semantic"
+                        batch, _ = invalidation.step(batch, invalidation.Event(
+                            update, output_only=pointer in output_pointers,
+                            shader=watch.owner_kind in {"material", "world"},
+                            render_layers=watch.has_render_layers, mesh_matches=matches,
+                            input_tree=pointer in watch.input_tree_pointers,
+                            owner=pointer in (watch.owner_pointer, watch.owner_tree_pointer),
+                            coverage_invariant=watch.coverage_invariant,
+                            input_graph_covered=watch.input_graph_covered,
+                        ))
+                    if meshes != watch.mesh_witnesses:
+                        self.watches[key] = replace(watch, mesh_witnesses=meshes)
+                if self._apply_invalidation(key, batch):
                     affected.append(key)
-                if current_meshes != watch.mesh_witnesses:
-                    self.watches[key] = _ScopeWatch(
-                        watch.images, current_meshes, watch.input_tree_pointers,
-                        watch.owner_pointer, watch.owner_tree_pointer,
-                        watch.input_graph_covered, watch.coverage_invariant,
-                        watch.owner_kind,
-                        watch.has_render_layers,
-                        watch.target_grade_pointer,
-                        watch.target_kernel_pointer,
-                        watch.superseded_output_pointers,
-                    )
         return tuple(dict.fromkeys(_editor_key(key) for key in affected))
 
-    def _mark_source_changed(self, key):
-        """Dirty the source receipt and its paired appearance receipt."""
-        self.revisions[key] = self.revisions.get(key, 0) + 1
-        if isinstance(key, _AppearanceKey):
-            return
-        appearance = _AppearanceKey(key)
+    def _apply_invalidation(self, key, batch):
+        """Consume one policy decision under the observation lock."""
         editor = self.editors.get(key)
-        if editor is not None and editor.stage == "TONE":
+        _, effects = invalidation.step(batch, invalidation.Event(
+            "apply", tone=editor is not None and editor.stage == "TONE",
+        ))
+        if effects.invalidate is None:
+            return False
+        if effects.invalidate == "pixels":
+            self.source_epochs[key] = next(self.epoch)
+        self.revisions[key] = self.revisions.get(key, 0) + 1
+        if effects.appearance:
+            appearance = _AppearanceKey(key)
             self.revisions[appearance] = self.revisions.get(appearance, 0) + 1
+        return True
 
     def frame_changed(self, scene_pointer):
         """Invalidate all demands belonging to a scene before frame evaluation."""
         affected = []
         with self._observations:
+            batch, _ = invalidation.step(invalidation.new(), invalidation.Event(
+                "frame", playing=scene_pointer in self.playing_scenes,
+            ))
             for key, editor in self.editors.items():
                 if editor.frame[0] != scene_pointer:
                     continue
-                if scene_pointer not in self.playing_scenes:
-                    self.source_epochs[key] = next(self.epoch)
-                    self._mark_source_changed(key)
+                self._apply_invalidation(key, batch)
                 affected.append(_editor_key(key))
         return tuple(dict.fromkeys(affected))
-
-    @staticmethod
-    def _covered_shader_dependency(pointer, watch):
-        return (watch.coverage_invariant and (
-            pointer in watch.input_tree_pointers
-            or pointer == watch.owner_pointer
-            or pointer == watch.owner_tree_pointer
-        ))
 
     def linear_changed(self, owner):
         return self._affected_editors(owner)
@@ -1499,20 +1801,20 @@ class ScopeRuntime:
             return ()
         with self._observations:
             keys = []
+            batch, _ = invalidation.step(invalidation.new(), invalidation.Event("settings"))
             for key, editor in self.editors.items():
                 if pointer not in editor.binding:
                     continue
-                appearance = _AppearanceKey(key)
-                self.revisions[key] = self.revisions.get(key, 0) + 1
-                if editor.stage == "TONE":
-                    self.revisions[appearance] = self.revisions.get(appearance, 0) + 1
-                keys.append(key)
+                if self._apply_invalidation(key, batch):
+                    keys.append(key)
             return tuple(keys)
 
     def _forget_observation(self, key, *, release_binding=False):
         self.playback_inputs.pop(key, None)
         self.last_captures.pop(key, None)
         self.payloads.pop(key, None)
+        if not isinstance(key, _AppearanceKey):
+            self.analysis_caches.pop(key, None)
         self._plot_prerequisites.pop(key, None)
         self._plot_grades.pop(key, None)
         with self._observations:
@@ -1531,6 +1833,12 @@ class ScopeRuntime:
         self._dispatch(key, policy.Event("unavailable", error=str(error),
                                          revision=current_revision))
 
+    def observation_failed(self, key, error):
+        """Withdraw just the unreadable binding while keeping its editor open for retry."""
+        key = self._key(key)
+        if self.has_editor(key):
+            self._release_playback_demand(key, error=str(error))
+
     def release(self, node_editor_key):
         key = self._key(node_editor_key)
         self.release_appearance(key)
@@ -1542,18 +1850,13 @@ class ScopeRuntime:
 
     def _release(self, key):
         self._forget_observation(key, release_binding=True)
-        if not (self.analysis_active is not None
-                and self.analysis_active.ticket.key == key):
-            self._withdraw_task(key)
         self._dispatch(key, policy.Event("release"))
 
     def reset(self):
         for key in tuple(self.scope_states):
             self._dispatch(key, policy.Event("reset"))
-            if not (self.analysis_active is not None
-                    and self.analysis_active.ticket.key == key):
-                self._withdraw_task(key)
         self.payloads.clear()
+        self.analysis_caches.clear()
         self._plot_prerequisites.clear()
         self._plot_grades.clear()
         self.samples.clear()
@@ -1570,30 +1873,25 @@ class ScopeRuntime:
 
     def begin_shutdown(self):
         """Withdraw all demand before the borrowed job owner is stopped."""
-        if self._shutting_down:
-            return
         self._shutting_down = True
         self.reset()
 
     def finish_shutdown(self):
         """Forget borrowed capture state after its owner has retired jobs."""
         if self.active is not None:
-            ticket, job, root = (
-                self.active.ticket, self.active.job, self.active.root,
-            )
-            retired = getattr(job, "retired", None)
-            if not callable(retired) or not retired():
+            active = self.active
+            if not self._poll_capture(active, shutdown=True):
                 raise RuntimeError("Cannot finish scope shutdown before capture retirement")
-            if root is not None:
-                shutil.rmtree(root, ignore_errors=True)
-            self.active = None
-            self._paused_capture = None
             self._dispatch_ticket(
-                ticket, "capture_result",
+                active.ticket, "capture_result",
                 allow_lagging=False,
             )
         self.analysis_executor.shutdown(wait=True, cancel_futures=True)
-        self.analysis_active = None
+        if self.analysis_active is not None:
+            ticket = self.analysis_active.ticket
+            self.analysis_active = None
+            self._dispatch_ticket(ticket, "deferred")
+        self.analysis_caches.clear()
         self.scope_states.clear()
         self.payloads.clear()
         self.displays.clear()

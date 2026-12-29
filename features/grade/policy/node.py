@@ -107,6 +107,39 @@ def output_mode(state: State) -> Literal["current", "preview", "pending", "error
     return "preview"
 
 
+def inspection_action(current: bool, admitted: bool, requested: bool, live: bool) -> Optional[str]:
+    """Only an admitted request for the current reader may change its graph."""
+    if not current:
+        return None
+    if not admitted:
+        return "defer"
+    return "inspect" if requested and live else "restore"
+
+
+def effective_bake(requested: bool, inspecting: bool, failed: bool) -> bool:
+    """Inspection temporarily selects the live branch without changing Use Bake."""
+    return requested and not inspecting and not failed
+
+
+def branch_verified(baked: bool, image_matches: bool, color_baked: Optional[bool],
+                    alpha_baked: Optional[bool], shader: bool) -> bool:
+    return (image_matches and color_baked == baked
+            and (not shader or alpha_baked == baked))
+
+
+def selection_verified(
+    baked: bool, inspecting: bool, observed_inspection: Optional[bool],
+    require_normal: bool, wrapped: bool, image_matches: bool,
+    color_baked: Optional[bool], alpha_baked: Optional[bool], shader: bool,
+) -> bool:
+    """Read back the effective output, including independent Shader selectors."""
+    if observed_inspection != inspecting or (require_normal and inspecting):
+        return False
+    if not wrapped:
+        return not baked
+    return branch_verified(baked, image_matches, color_baked, alpha_baked, shader)
+
+
 def _effects(
     state: State,
     prepare: Optional[str] = None,

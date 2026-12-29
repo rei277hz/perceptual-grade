@@ -218,12 +218,25 @@ def describe_vectorscope(node, context=None, viewport=None, *, dependencies=None
                     view_layer=str(layer.name), engine=str(scene.render.engine),
                     width=width, height=height)
 
+    sampled_grades = {}
+
+    def inspection_for(reader):
+        # A baked reader still needs a verified Image and native selectors,
+        # even though the walker stops at its baked pixels.
+        sampled_grades.setdefault(identity(reader), reader)
+        # A different editor can be inspecting an upstream Grade. The capture
+        # samples the live native output even when Use Bake remains selected.
+        if same(reader, node):
+            return inspect_output
+        socket = reader.inputs.get("Affected Only")
+        return socket is not None and socket.default_value == 1.
+
     collected_dependencies = []
     walker = Walker(
         bpy, scene, owner_kind=kind, owner=owner, full=False,
         compositor=compositor, compositor_locator=locator,
         dependencies=collected_dependencies, allow_dynamic_images=True,
-        inspection_node=node if inspect_output and not node.mute else None,
+        inspection_for=inspection_for,
     )
     stack = node_type in STACK_TYPES
     # A Stack must be sampled after its LUT. Individual Grades can be
@@ -239,6 +252,7 @@ def describe_vectorscope(node, context=None, viewport=None, *, dependencies=None
         walker.input(color, parents)
         if not compositor:
             walker.input(node.inputs["Alpha"], parents)
+    walker.add_dependency(scene)
     walker.add_dependency(node.id_data)
     tree_pointer = getattr(node.id_data, "as_pointer", None)
     if tree_pointer is not None:
@@ -254,7 +268,6 @@ def describe_vectorscope(node, context=None, viewport=None, *, dependencies=None
         owner_tree = getattr(owner, "node_tree", None)
         walker.add_dependency(owner)
         walker.add_dependency(owner_tree)
-        walker.add_dependency(scene)
         inventory = shader_scene_inventory(scene, view_layers=(layer,))
         visible_names = view.get("visible_objects")
         visible_names = None if visible_names is None else set(visible_names)
@@ -317,7 +330,7 @@ def describe_vectorscope(node, context=None, viewport=None, *, dependencies=None
                 dependencies.append(item)
     if upstream_grades is not None:
         existing = {identity(item) for item in upstream_grades}
-        upstream_grades.extend(grade for key, grade in walker.upstream_grades.items()
+        upstream_grades.extend(grade for key, grade in sampled_grades.items()
                                if key not in existing)
     input_graph_covered = bool(
         input_graph and input_graph[0][0] == "input"
@@ -338,15 +351,10 @@ def describe_vectorscope(node, context=None, viewport=None, *, dependencies=None
                                 else int(grade_data_pointer()))
         target_kernel_pointer = (None if kernel_pointer is None
                                  else int(kernel_pointer()))
-        if target_grade_pointer in walker.dependency_pointers:
-            target_grade_pointer = None
-        if target_kernel_pointer in walker.dependency_pointers:
-            target_kernel_pointer = None
         watch.update(
             input_graph_covered=input_graph_covered,
             coverage_invariant=coverage_invariant,
             input_tree_pointers=tuple(sorted(walker.input_tree_pointers)),
-            input_dependency_pointers=tuple(sorted(walker.dependency_pointers)),
             owner_pointer=None if owner_pointer is None else int(owner_pointer()),
             owner_tree_pointer=(None if owner_tree_pointer is None
                                 else int(owner_tree_pointer())),

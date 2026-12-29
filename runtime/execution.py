@@ -365,7 +365,8 @@ class HelperRuntime:
 
     def _dispatch(self, identity):
         job = self._jobs.get(identity)
-        if job is None or job.state != "queued":
+        if not helper_policy.dispatch_allowed(
+                self.state, identity, job is not None and job.state == "queued"):
             return
         try:
             prefix = f"{self.role}-{identity}"
@@ -400,11 +401,12 @@ class HelperRuntime:
             ))
 
     def _next_queued(self):
-        active_id = self.state.active_id
-        return next((identity for identity in self._queue
-                     if identity != active_id
-                     and (job := self._jobs.get(identity)) is not None
-                     and job.state == "queued"), None)
+        selected = None
+        for identity in self._queue:
+            job = self._jobs.get(identity)
+            selected = helper_policy.successor(
+                self.state.active_id, selected, identity, job is not None and job.state == "queued")
+        return selected
 
     def _transport(self):
         if self._channel is not None:

@@ -15,6 +15,7 @@ from pathlib import Path
 from typing import Mapping, Optional
 
 from .grade_ui import OUTPUT_INPUTS
+from .output import capacity_pixels
 from .grade_bindings import (
     PARAMETER_ACTIVE_BANK, PARAMETER_BANK_BINDINGS, PARAMETER_GENERATION,
     PARAMETER_IMAGE, PARAMETER_READER, PARAMETER_READER_BANK,
@@ -33,7 +34,7 @@ from .grade_parameters import (
 )
 
 
-SCHEMA = 20
+SCHEMA = 21
 MANIFEST_NAME = "node_templates.json"
 BLEND_NAME = "node_templates.blend"
 STACK_SHADER_NAME = "grade_stack.glsl"
@@ -56,6 +57,8 @@ SLOT_PARAMETER_1 = "parameter:1"
 SLOT_LUT = "lut"
 SLOT_BASIS = "basis"
 SLOT_CONFIG = "config"
+SLOT_CAPACITY = "capacity"
+CAPACITY_SPACE = "_perceptual_grade_capacity_space"
 SLOT_LIVE = "live"
 SLOT_BAKE = "bake"
 
@@ -192,10 +195,38 @@ def _image_content_sha256(image):
     return _digest(pixels)
 
 
+def _capacity_valid(tree, record, *, deep):
+    readers = [tree.nodes[name] for name in record.slots.get(SLOT_CAPACITY, ())]
+    image = readers[0].image if readers else None
+    space = tree.get(KERNEL_WORKING_SPACE)
+    if (image is None or any(node.image != image for node in readers)
+            or image.library is not None or image.packed_file is None
+            or image.is_dirty or not image.is_float or image.channels != 4
+            or image.colorspace_settings.name != "Non-Color"
+            or image.alpha_mode != "CHANNEL_PACKED" or image.use_half_precision
+            or not space or image.get(CAPACITY_SPACE) != space):
+        return False
+    pixels = capacity_pixels(space)
+    return (tuple(image.size) == pixels.shape[1::-1]
+            and (not deep or _image_content_sha256(image) == _digest(pixels)))
+
+
+def _add_capacity(images, space, retire):
+    image = _make_image(
+        f"Perceptual Grade Output {space}", capacity_pixels(space),
+        marker={CAPACITY_SPACE: space, "_perceptual_grade_image": True}, retire=retire,
+    )
+    images.append(image)
+    return image
+
+
 def grade_parameter_bindings_valid(tree, active_bank, role_bundles):
-    """Validate mutable Grade bank readers and selector against fixed identities."""
+    """Check the live bank selector, its readers and the scene's Output bindings."""
     try:
         if type(active_bank) is not int or active_bank not in (0, 1):
+            return False
+        record = _STORE.record(TemplateVariant("grade", tree.bl_idname))
+        if not _capacity_valid(tree, record, deep=False):
             return False
         selector = None
         observed = set()
@@ -245,7 +276,7 @@ def validate_grade_template(tree, *, store=None):
         store = _STORE if store is None else store
         record = store.record(TemplateVariant("grade", tree.bl_idname))
         _validate_tree(tree, record)
-        return True
+        return _capacity_valid(tree, record, deep=True)
     except (AttributeError, KeyError, ReferenceError, RuntimeError, TypeError, ValueError):
         return False
 
@@ -802,7 +833,8 @@ def instantiate_grade(prepared, tree_type, parameter_images=None, active_bank=0,
         images.extend(image for primary in banks
                       for image in parameter_bank_images(primary).values())
         borrowed.extend(borrowed_banks)
-        bindings = {}
+        tree[KERNEL_WORKING_SPACE] = prepared.space
+        bindings = {SLOT_CAPACITY: _add_capacity(images, prepared.space, retire)}
         for bank, primary in enumerate(banks):
             for role, image in parameter_bank_images(primary).items():
                 bindings[f"{role}:{bank}"] = image
@@ -828,6 +860,8 @@ def instantiate_grade(prepared, tree_type, parameter_images=None, active_bank=0,
             selector.inputs[0].default_value = float(active_bank)
             selector.inputs[1].default_value = 0.0
         _validate_tree(tree, record)
+        if not _capacity_valid(tree, record, deep=True):
+            raise TemplateAssetError("Output capacity image failed verification")
         appended.images = tuple(images)
         appended.borrowed_images = tuple(borrowed)
         return appended
@@ -893,6 +927,7 @@ def instantiate_stack(prepared, tree_type, quality=None, *,
         images.append(config_image)
         _bind(tree, record, {
             SLOT_LUT: image, SLOT_BASIS: basis_image, SLOT_CONFIG: config_image,
+            SLOT_CAPACITY: _add_capacity(images, space, retire),
         })
         tree[STACK_KERNEL] = True
         tree[KERNEL_TREE_TYPE] = tree_type
@@ -900,6 +935,8 @@ def instantiate_stack(prepared, tree_type, quality=None, *,
         tree[STACK_LUT_SIGNATURE] = cube.signature
         tree[KERNEL_QUALITY] = expected_quality
         _validate_tree(tree, record)
+        if not _capacity_valid(tree, record, deep=True):
+            raise TemplateAssetError("Output capacity image failed verification")
         appended.images = tuple(images)
         return appended
     except BaseException:
@@ -1012,7 +1049,7 @@ def validate_stack_instance(tree, *, deep=True, store=None):
         if deep:
             _validate_tree(tree, record)
         space = tree.get(KERNEL_WORKING_SPACE)
-        if not isinstance(space, str):
+        if not isinstance(space, str) or not _capacity_valid(tree, record, deep=deep):
             return False
         readers = tuple(tree.nodes[name] for name in record.slots.get(SLOT_LUT, ()))
         if not readers:
@@ -1070,7 +1107,8 @@ def validate_stack_instance(tree, *, deep=True, store=None):
             if (not np.array_equal(actual_basis, expected_basis)
                     or not np.array_equal(actual_config, expected_config)
                     or any(getattr(node, "image", None)
-                           not in (None, image, basis_image, config_image)
+                           not in (None, image, basis_image, config_image,
+                                   tree.nodes[record.slots[SLOT_CAPACITY][0]].image)
                            for node in tree.nodes)):
                 return False
         return True

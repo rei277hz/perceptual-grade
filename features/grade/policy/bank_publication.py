@@ -16,13 +16,15 @@ class State:
 
 @dataclass(frozen=True)
 class Event:
-    kind: Literal["begin", "staged", "selected", "delivered", "restored", "closed"]
+    kind: Literal["begin", "staged", "selected", "delivered", "restored", "closed", "superseded"]
     active_bank: Optional[int] = None
     selected_bank: Optional[int] = None
     clean: bool = False
     failed: bool = False
     admitted: bool = False
     active_valid: bool = False
+    complete: bool = False
+    verified: bool = False
 
 
 @dataclass(frozen=True)
@@ -34,6 +36,21 @@ class Effects:
 
 def _inactive_bank(active_bank: Optional[int]) -> Optional[int]:
     return None if active_bank is None else 1 - active_bank
+
+
+def reader_allowed(admitted: bool, same_record: bool, same_source: bool) -> bool:
+    return admitted and same_record and same_source
+
+
+def protect_native(admitted: bool, unchanged: bool, shares_bank: bool,
+                   registered: bool, same_source: bool) -> bool:
+    """An extra native reader may receive only protection, never the staged build."""
+    return admitted and unchanged and (shares_bank or (not registered and same_source))
+
+
+def acknowledged(event: Event) -> bool:
+    """A successful call alone gives no evidence of the installed output."""
+    return not event.failed and event.complete and event.verified
 
 
 def request_save_packing(generated: bool, dirty: bool) -> bool:
@@ -54,6 +71,9 @@ def new() -> State:
 
 def step(state: State, event: Event) -> tuple[State, Effects]:
     """Authorize staging, activation, and delivery in that order."""
+    if event.kind == "superseded" and state.phase != "terminal":
+        # Neither rollback nor another closure may write into a replacement lifecycle.
+        return State("terminal"), Effects(outcome="indeterminate")
     if state.phase == "idle":
         if event.kind != "begin":
             return state, Effects()
@@ -68,7 +88,7 @@ def step(state: State, event: Event) -> tuple[State, Effects]:
     if state.phase in ("repair_gate", "fail"):
         if event.kind != "closed":
             return state, Effects()
-        if event.failed:
+        if not acknowledged(event):
             if state.close_retried:
                 return State("terminal"), Effects(outcome="indeterminate")
             return (State(state.phase, state.active_bank, close_retried=True),
@@ -97,7 +117,7 @@ def step(state: State, event: Event) -> tuple[State, Effects]:
         return State("deliver", state.active_bank), Effects("deliver", candidate_bank)
 
     if state.phase == "deliver":
-        if event.kind == "delivered" and event.failed:
+        if event.kind == "delivered" and not acknowledged(event):
             return (State("restore_selector", state.active_bank),
                     Effects("restore_selector", state.active_bank))
         if event.kind == "delivered":

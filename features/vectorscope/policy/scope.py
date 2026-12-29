@@ -89,6 +89,257 @@ class State:
     scheduler: SchedulerState
 
 
+def playback_boundary(playing: bool, begin: bool, shutting_down: bool) -> Optional[bool]:
+    """Change the scene once, independently of individual editor admission."""
+    if playing == begin or begin and shutting_down:
+        return None
+    return begin
+
+
+@dataclass(frozen=True)
+class PlaybackDecision:
+    offer_capture: bool = False
+    pin_signature: Optional[str] = None
+    release: bool = False
+    error: Optional[str] = None
+
+
+def _capture_owner(scope: ScopeState, worker_generation: Optional[int]) -> bool:
+    return (
+        worker_generation is not None and worker_generation == scope.active_generation
+        and scope.desired_generation is not None and scope.source_generation is not None
+        and scope.active_source_generation == scope.source_generation
+        and scope.capture_signature is not None
+        and scope.active_capture_signature == scope.capture_signature
+    )
+
+
+def playback_admission(scope: ScopeState, cached: bool = False,
+                       worker_generation: Optional[int] = None,
+                       previous_signature: Optional[str] = None,
+                       domain_matches: bool = False, can_offer: bool = False,
+                       error: Optional[str] = None) -> PlaybackDecision:
+    """Select frozen pixels or the exact helper still producing them."""
+    failure = error if error is not None else scope.failure_error
+    if failure is not None:
+        return PlaybackDecision(release=True, error=failure)
+    if scope.desired_generation is None or scope.capture_signature is None:
+        return PlaybackDecision(release=True)
+    if cached or _capture_owner(scope, worker_generation):
+        return PlaybackDecision(pin_signature=scope.capture_signature)
+    if previous_signature is not None and domain_matches:
+        # A queued request for the newer frame must not run against this pin
+        # before the first observation of the frozen input.
+        return PlaybackDecision(release=True, pin_signature=previous_signature)
+    if can_offer and scope.queued_generation == scope.desired_generation and not scope.waiting:
+        return PlaybackDecision(offer_capture=True)
+    return PlaybackDecision(release=True)
+
+
+def playback_domain(domain_matches: bool) -> PlaybackDecision:
+    return PlaybackDecision(release=not domain_matches)
+
+
+@dataclass(frozen=True)
+class CaptureObservation:
+    """Fresh observations from the actual acquisition, inside the writer."""
+
+    signature: str
+    epoch: Optional[int]
+    same_inputs: bool
+    upstream_ready: bool
+
+
+def acquire(scope: ScopeState, generation: int, epoch: int,
+            observed: CaptureObservation) -> bool:
+    """A queued ticket reserves a turn. Only the matching live source may be read."""
+    return (
+        _capture_owner(scope, generation)
+        and scope.active_capture_signature == observed.signature
+        and observed.epoch == epoch
+        and observed.same_inputs
+        and observed.upstream_ready
+    )
+
+
+def handoff(scope: ScopeState, generation: int, epoch: int,
+            before: CaptureObservation, after: CaptureObservation) -> bool:
+    """Both the read and its receipt must belong to the same current source."""
+    return acquire(scope, generation, epoch, before) and acquire(scope, generation, epoch, after)
+
+
+def accept_pixels(scope: ScopeState, generation: int, epoch: int, live_epoch: Optional[int],
+                  pinned: Optional[str], allow_lagging: bool) -> bool:
+    """An immutable playback pin survives frame changes, never a reopened binding."""
+    if not result_current(scope, generation):
+        return False
+    if pinned is not None:
+        return _capture_owner(scope, generation) and pinned == scope.active_capture_signature
+    return epoch == live_epoch and (
+        allow_lagging or scope.active_capture_signature == scope.capture_signature
+    )
+
+
+def appearance_generation(scope: ScopeState, generation: int, capture: str, source: str,
+                          source_generation: int, analysis: str) -> Optional[int]:
+    """Correlate the two Tone plots, including coalesced edits of identical settings."""
+    if (scope.desired_generation is None or scope.desired_generation < generation
+            or scope.capture_signature != capture or scope.source_signature != source
+            or scope.source_generation != source_generation):
+        return None
+    if scope.analysis_signature == analysis:
+        return scope.desired_generation
+    return generation
+
+
+def drag_binding(same_target: bool, same_stage: bool, same_frame: bool,
+                 white_current: bool, output_space: Optional[str],
+                 current_space: Optional[str]) -> bool:
+    """Output drags also require the original working space."""
+    if not (same_target and same_stage and same_frame and white_current):
+        return False
+    return output_space is None or current_space == output_space
+
+
+def drag_action(kind: Literal["edit", "began", "release", "cancel"], owner: bool,
+                token: Optional[int], changed: bool = False,
+                original: bool = False) -> Optional[str]:
+    """Reentrant callbacks can displace the press before its token arrives."""
+    if not owner:
+        return "retire" if kind == "began" and token is not None else None
+    if kind == "cancel":
+        return "cancel"
+    if kind == "release":
+        return "button" if token is None else "confirm"
+    if token is not None:
+        return "edit"
+    if kind == "began":
+        return "cancel"
+    if not changed:
+        return None
+    return "begin" if original else "cancel"
+
+
+@dataclass(frozen=True)
+class SchedulerEvent:
+    kind: Literal[
+        "reconcile", "ready", "poll", "analysis_started", "pause_capture",
+        "playback_capture",
+    ]
+    task_present: bool = False
+    task_configured: bool = False
+    renew: bool = False
+    wake: bool = False
+    phase_admitted: bool = False
+    cached_samples: bool = False
+    dragging: bool = False
+    gpu_required: bool = False
+    gpu_reserved: bool = False
+    capture_ready: bool = False
+    worker_generation: Optional[int] = None
+    ticket_generation: Optional[int] = None
+    worker_matches: bool = False
+    worker_is_analysis: bool = False
+    playback_active: Optional[bool] = None
+    playback_requested: bool = False
+
+
+@dataclass(frozen=True)
+class SchedulerDecision:
+    register_task: bool = False
+    wake_task: bool = False
+    withdraw_task: bool = False
+    prioritize_plot: Optional[bool] = None
+    ready: bool = False
+    poll_worker: bool = False
+    release_gpu: bool = False
+    cancel_capture: bool = False
+    register_retirement: bool = False
+    dispatch_playback_capture: bool = False
+    set_playback_scope: Optional[bool] = None
+
+
+def scheduler_decision(scope: ScopeState, event: SchedulerEvent) -> SchedulerDecision:
+    """Authorize one coordinator operation from the current scope receipts."""
+    if event.kind == "reconcile":
+        active = scope.active_generation is not None
+        queued = (
+            scope.desired_generation is not None
+            and scope.queued_generation == scope.desired_generation
+        )
+        needed = active or queued and event.phase_admitted
+        register = needed and (
+            not event.task_present or not event.task_configured or event.renew
+        )
+        withdraw = not needed and event.task_present
+        wake = (
+            needed and event.task_present and event.task_configured
+            and not event.renew and event.wake
+        )
+        priority = None
+        if needed and (event.task_present or register):
+            priority = queued and event.dragging and event.cached_samples
+        playback = None
+        if event.playback_active is not None and (event.task_present or register):
+            playback = event.playback_active
+        return SchedulerDecision(
+            register_task=register,
+            wake_task=wake,
+            withdraw_task=withdraw,
+            prioritize_plot=priority,
+            set_playback_scope=playback,
+        )
+
+    owner = (
+        event.worker_matches
+        and
+        event.worker_generation is not None
+        and event.ticket_generation == event.worker_generation
+        and scope.active_generation == event.worker_generation
+    )
+    if event.kind == "ready":
+        if owner:
+            return SchedulerDecision(ready=True)
+        # Capture workers can be paused by the shared scheduler. CPU analysis
+        # workers cannot be handed off, so another scope must wait for its
+        # owner to poll and retire it.
+        if (event.worker_matches and not owner) or event.worker_is_analysis:
+            return SchedulerDecision()
+        queued = (
+            scope.desired_generation is not None
+            and scope.queued_generation == scope.desired_generation
+            and not scope.waiting
+        )
+        return SchedulerDecision(ready=(
+            queued and event.phase_admitted
+            and (not event.gpu_required or event.gpu_reserved)
+            and event.capture_ready
+        ))
+    if event.kind == "poll":
+        return SchedulerDecision(poll_worker=owner)
+    if event.kind == "analysis_started":
+        return SchedulerDecision(release_gpu=owner and event.gpu_reserved)
+    if event.kind == "pause_capture":
+        return SchedulerDecision(
+            cancel_capture=owner,
+            register_retirement=owner,
+        )
+    if event.kind == "playback_capture":
+        queued = (
+            event.playback_requested
+            and event.phase_admitted
+            and event.task_present and event.task_configured
+            and scope.desired_generation is not None
+            and scope.queued_generation == scope.desired_generation
+            and not scope.waiting
+            and event.worker_generation is None
+            # An offer still goes through the scheduler's fallible ready check.
+            and event.gpu_required and event.gpu_reserved
+        )
+        return SchedulerDecision(dispatch_playback_capture=queued)
+    raise ValueError("Unknown Vectorscope scheduler event")
+
+
 @dataclass(frozen=True)
 class Event:
     kind: Literal[
@@ -109,6 +360,8 @@ class Event:
     revision: int = 0
     allow_lagging: bool = True
     resume: bool = False
+    playback_active: bool = False
+    offered_generation: Optional[int] = None
 
 
 @dataclass(frozen=True)
@@ -121,6 +374,7 @@ class Effects:
     clear: bool = False
     cancel: bool = False
     evaluate_derived: bool = False
+    release_playback: bool = False
 
 
 @dataclass(frozen=True)
@@ -217,7 +471,7 @@ def step(state: State, event: Event) -> Transition:
             published_source_generation = source_generation
             publish = True
         elif active_same_capture:
-            enqueue = False
+            queued_generation = None
         else:
             queued_generation = generation
             enqueue = True
@@ -387,6 +641,12 @@ def step(state: State, event: Event) -> Transition:
                 and event.ticket_generation != scope.queued_generation
             )
             return Transition(state, Effects(remove_queue=remove_queue))
+        if event.playback_active:
+            opening = event.offered_generation == event.ticket_generation
+            frozen = (event.cache_available and event.capture_signature is not None
+                      and event.capture_signature == scope.capture_signature)
+            if not opening and not frozen:
+                return Transition(state, Effects(release_playback=True))
         scope = replace(
             scope,
             active_generation=event.ticket_generation,
@@ -402,12 +662,21 @@ def step(state: State, event: Event) -> Transition:
         remove_queue = scope.queued_generation == event.ticket_generation
         if remove_queue:
             scope = replace(scope, queued_generation=None)
-        return Transition(State(scope, scheduler), Effects(remove_queue=remove_queue))
+        # The host can release the editor inside helper creation. At that
+        # point no job existed for the original cancellation effect to reach.
+        return Transition(State(scope, scheduler), Effects(
+            remove_queue=remove_queue,
+            cancel=not _capture_owner(scope, event.ticket_generation),
+        ))
 
     if event.kind == "deferred":
         if event.ticket_generation is None or scope.active_generation != event.ticket_generation:
             return Transition(state, Effects())
-        resume = (event.resume and scope.desired_generation is not None
+        # Playback can finish a capture it already owns, but cannot replace
+        # that capture once it retires without frozen pixels.
+        release = (event.playback_active and not event.cache_available
+                   and scope.desired_generation is not None)
+        resume = (event.resume and not release and scope.desired_generation is not None
                   and scope.queued_generation is None
                   and scope.published_current_generation != scope.desired_generation)
         scope = replace(
@@ -418,7 +687,8 @@ def step(state: State, event: Event) -> Transition:
             queued_generation=scope.desired_generation if resume else scope.queued_generation,
         )
         scheduler = replace(scheduler, busy=False)
-        return Transition(State(scope, scheduler), Effects(enqueue=resume))
+        return Transition(State(scope, scheduler),
+                          Effects(enqueue=resume, release_playback=release))
 
     if event.kind == "capture_result":
         if event.ticket_generation is None or scope.active_generation != event.ticket_generation:
@@ -457,12 +727,32 @@ def step(state: State, event: Event) -> Transition:
             failure_revision = event.revision
             failure_error = event.error if event.error is not None else "Vectorscope capture failed"
         remove_queue = scope.queued_generation == event.ticket_generation
+        # Requests for another analysis of the same pixels coalesce while the
+        # worker runs. Its samples are valid even if the old reducer failed.
+        resume = (
+            scope.desired_generation is not None
+            and scope.desired_generation != event.ticket_generation
+            and scope.published_current_generation != scope.desired_generation
+            and scope.queued_generation is None
+            and scope.source_generation == scope.active_source_generation
+            and scope.capture_signature == scope.active_capture_signature
+            and event.analysis_signature is not None
+            and event.analysis_signature != scope.analysis_signature
+        )
+        queued_generation = None if remove_queue else scope.queued_generation
+        retain_samples = resume or (event.success and same_source)
+        # A failed helper cannot be replaced during playback. Revoke an
+        # empty pin even when a newer revision suppresses its error.
+        release_playback = (
+            event.playback_active and _capture_owner(scope, event.ticket_generation)
+            and not (event.cache_available or retain_samples)
+        )
         scope = replace(
             scope,
             active_generation=None,
             active_capture_signature=None,
             active_source_generation=None,
-            queued_generation=None if remove_queue else scope.queued_generation,
+            queued_generation=scope.desired_generation if resume else queued_generation,
             published_capture_generation=published_capture_generation,
             published_current_generation=published_current_generation,
             published_source_generation=published_source_generation,
@@ -474,8 +764,10 @@ def step(state: State, event: Event) -> Transition:
             State(scope, scheduler),
             Effects(
                 remove_queue=remove_queue,
+                enqueue=resume,
                 publish=decision.publish,
-                retain_samples=event.success and same_source,
+                retain_samples=retain_samples,
+                release_playback=release_playback,
             ),
         )
 

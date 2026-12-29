@@ -12,6 +12,8 @@ from .policy import gesture as policy
 class Target:
     node_id: int
     signature: Optional[str]
+    # None records ambiguous authorship. An empty tuple means no net edit.
+    authored: Optional[tuple[tuple[str, float], ...]] = ()
 
 
 @dataclass(frozen=True)
@@ -32,6 +34,8 @@ class Gesture:
     targets: tuple[Target, ...]
     keyframe_frame: Optional[float] = None
     color_pair: bool = False
+    cancellation: Optional[Literal["deferred", "restoring", "retry"]] = None
+    handoff_observer: Optional[int] = None
 
 
 @dataclass(frozen=True)
@@ -45,7 +49,7 @@ class State:
 class Action:
     kind: Literal[
         "invoke_observer", "schedule_handoff", "schedule_finish", "node_begin",
-        "node_release", "refresh", "keyframe", "forget_node", "clear_registry",
+        "node_release", "refresh", "keyframe", "report_keyframe_error", "forget_node", "clear_registry",
         "report_install_failure", "write_color_pair", "restore_color_pair", "restore_native_warp",
     ]
     window_id: Optional[int] = None
@@ -56,6 +60,7 @@ class Action:
     color_values: Optional[tuple[float, ...]] = None
     warp_point: Optional[tuple[float, float]] = None
     rebase: bool = False
+    authored: tuple[tuple[str, float], ...] = ()
 
 
 @dataclass(frozen=True)
@@ -69,9 +74,9 @@ class Effects:
 class Event:
     kind: Literal[
         "window_seen", "window_gone", "observer_install_result", "observer_lost",
-        "press", "move", "activate", "finish", "finish_requested", "finish_observed",
+        "press", "move", "activate", "finish", "finish_requested", "finish_observed", "authored",
         "handoff_due", "node_disposed", "edit_color_pair", "cancel_color_pair",
-        "discard_color_pair", "cancel_native_warp", "reset",
+        "discard_color_pair", "cancel_native_warp", "restore_result", "retry_restore", "reset",
     ]
     window_id: Optional[int] = None
     token: Optional[int] = None
@@ -84,11 +89,17 @@ class Event:
     observed: tuple[Target, ...] = ()
     success: bool = False
     latest: Literal["none", "move", "finish"] = "none"
+    cancelled: bool = False
+    owner_gone: bool = False
+    same_frame: bool = True
     frame: Optional[float] = None
     color_values: Optional[tuple[float, ...]] = None
     color_pair: bool = False
     warp_point: Optional[tuple[float, float]] = None
     rebase: bool = False
+    edits: tuple[tuple[str, Optional[float]], ...] = ()
+    evaluating: bool = False
+    ambiguous: bool = False
 
 
 def new() -> State:
@@ -168,6 +179,11 @@ def editing_color(state: State, window_id: int) -> bool:
     return index is not None and state.gestures[index].color_pair
 
 
+def cancellation(state: State, window_id: int) -> Optional[str]:
+    index = gesture_index(state.gestures, window_id)
+    return None if index is None else state.gestures[index].cancellation
+
+
 def replace_gesture(gestures: tuple[Gesture, ...], index: int, gesture: Gesture) -> tuple[Gesture, ...]:
     if index < 0 or index >= len(gestures):
         return gestures
@@ -222,8 +238,39 @@ def put_observer(state: State, observer: Observer) -> State:
                    + (observer,))
 
 
+def pending_callbacks(state: State) -> tuple[Action, ...]:
+    callbacks = []
+    for gesture in state.gestures:
+        kind = policy.pending_callback(gesture.phase, gesture.cancellation, gesture.handoff_observer)
+        if kind == "finish":
+            callbacks.append(Action("schedule_finish", gesture.window_id, gesture_token=gesture.token))
+        elif kind == "handoff":
+            callbacks.append(Action("schedule_handoff", gesture.window_id,
+                                    gesture.handoff_observer, gesture.token))
+    return tuple(callbacks)
+
+
+def _schedule_handoff(state: State, window: int, observer: int,
+                      effects: Effects) -> tuple[State, Effects]:
+    index = gesture_index(state.gestures, window)
+    gesture = replace(state.gestures[index], handoff_observer=observer)
+    action = Action("schedule_handoff", window, observer, gesture.token)
+    gestures = replace_gesture(state.gestures, index, gesture)
+    return replace(state, gestures=gestures), replace(effects, actions=effects.actions + (action,))
+
+
 def _observer_event(state: State, event: Event) -> tuple[State, Effects]:
     window = event.window_id
+    if event.kind == "handoff_due":
+        index = gesture_index(state.gestures, window)
+        if index is None:
+            return state, Effects()
+        gesture = state.gestures[index]
+        if not policy.consume_handoff(gesture.token, event.gesture_token, gesture.phase,
+                                      gesture.cancellation, gesture.handoff_observer, event.token):
+            return state, Effects()
+        state = replace(state, gestures=replace_gesture(
+            state.gestures, index, replace(gesture, handoff_observer=None)))
     kind = {"window_seen": "window_seen", "handoff_due": "handoff",
             "observer_install_result": "installed", "observer_lost": "lost"}[event.kind]
     before = policy.State(state.serial, current_observer(state, window),
@@ -247,12 +294,11 @@ def _observer_event(state: State, event: Event) -> tuple[State, Effects]:
         replay = policy.after_install(native_gesture, event.gesture_token,
                                       native_phase, event.latest)
         if replay == "finish":
-            return request_finish(updated, window, event.gesture_token)
+            return request_finish(updated, window, event.gesture_token, event.cancelled)
         if replay == "move":
             return move(updated, window, event.gesture_token, event.x, event.y)
         if replay == "handoff":
-            actions += (Action("schedule_handoff", window, event.token,
-                               current_gesture(updated, window)),)
+            return _schedule_handoff(updated, window, event.token, Effects(actions))
     return updated, Effects(actions)
 
 
@@ -261,7 +307,8 @@ def activate(state: State, window_id: int, token: Optional[int]) -> tuple[State,
     if index is None:
         return state, Effects()
     gesture = state.gestures[index]
-    if not policy.activation_allowed(gesture.token, token, gesture.phase):
+    if gesture.cancellation is not None or not policy.activation_allowed(
+            gesture.token, token, gesture.phase):
         return state, Effects()
     gestures = replace_gesture(state.gestures, index, replace(gesture, phase="active"))
     return replace(state, gestures=gestures), Effects(activation_actions(state, gesture))
@@ -285,15 +332,23 @@ def move(state: State, window_id: int, token: Optional[int], x: int, y: int) -> 
     return state, Effects()
 
 
-def request_finish(state: State, window_id: int, token: Optional[int]) -> tuple[State, Effects]:
+def request_finish(state: State, window_id: int, token: Optional[int],
+                   cancelled: bool = False) -> tuple[State, Effects]:
     index = gesture_index(state.gestures, window_id)
     if index is None:
         return state, Effects()
     gesture = state.gestures[index]
+    if cancelled:
+        decision = policy.resolve(gesture.token, token, gesture.cancellation, "defer_cancel")
+        if decision.cancellation != gesture.cancellation:
+            gesture = replace(gesture, cancellation=decision.cancellation)
+            state = replace(state, gestures=replace_gesture(state.gestures, index, gesture))
+    if gesture.cancellation in ("restoring", "retry"):
+        return state, Effects()
     phase = policy.deferred_phase(gesture.token, token, gesture.phase)
     if phase is None:
         return state, Effects()
-    gestures = replace_gesture(state.gestures, index, replace(gesture, phase=phase))
+    gestures = replace_gesture(state.gestures, index, replace(gesture, phase=phase, handoff_observer=None))
     return replace(state, gestures=gestures), Effects((
         Action("schedule_finish", window_id, gesture_token=gesture.token),))
 
@@ -303,45 +358,80 @@ def finish_actions(after: State, gesture: Gesture,
     actions: tuple[Action, ...] = ()
     changed = False
     for target in gesture.targets:
+        live = has_target(observed, target.node_id)
         target_changed = target.signature != signature_for(observed, target.node_id)
-        action = policy.participant_finish(gesture.phase, has_target(observed, target.node_id),
+        action = policy.participant_finish(gesture.phase, live,
                                            target_changed, active_for(after, target.node_id))
-        if confirmed and target_changed and gesture.keyframe_frame is not None:
+        authorization = policy.keyframe_effect(
+            confirmed, live, gesture.keyframe_frame is not None,
+            bool(target.authored), target.authored is None)
+        if authorization == "keyframe":
             actions += (Action("keyframe", gesture_token=gesture.token,
-                               node_id=target.node_id, frame=gesture.keyframe_frame),)
+                               node_id=target.node_id, frame=gesture.keyframe_frame,
+                               authored=target.authored),)
+        elif authorization == "report_keyframe_error":
+            actions += (Action(authorization, node_id=target.node_id),)
         if action is not None:
             actions += (Action(action, node_id=target.node_id),)
             changed = changed or target_changed
-    undo = confirmed and policy.manual_undo(gesture.undo_owner, changed)
+    undo = policy.manual_undo(gesture.undo_owner, changed, confirmed)
     return Effects(actions, gesture.window_id if undo else None)
 
 
 def finish(state: State, window_id: int, token: Optional[int],
-           observed: tuple[Target, ...], *, confirmed: bool = True) -> tuple[State, Effects]:
+           observed: tuple[Target, ...], *, kind: str = "finish",
+           verified: bool = False, owner_gone: bool = False,
+           same_frame: bool = True) -> tuple[State, Effects]:
     index = gesture_index(state.gestures, window_id)
     if index is None:
         return state, Effects()
     gesture = state.gestures[index]
-    if not policy.finish_allowed(gesture.token, token):
+    resolution = policy.resolve(gesture.token, token, gesture.cancellation, kind,
+                                verified, owner_gone, same_frame, gesture.color_pair)
+    if resolution.cancellation != gesture.cancellation:
+        gesture = replace(gesture, cancellation=resolution.cancellation)
+        state = replace(state, gestures=replace_gesture(state.gestures, index, gesture))
+    if resolution.action is None:
         return state, Effects()
+    if resolution.action == "restore":
+        action = "restore_color_pair" if gesture.color_pair else "restore_native_warp"
+        return state, Effects((Action(action, window_id, gesture_token=gesture.token),))
     updated = replace(state, gestures=without_gesture(state.gestures, window_id))
-    return updated, finish_actions(updated, gesture, observed, confirmed=confirmed)
-
-
-def cancel_color(state: State, window_id: int, token: int,
-                 observed: tuple[Target, ...], *, restore_pair: bool = True) -> tuple[State, Effects]:
-    updated, effects = finish(state, window_id, token, observed, confirmed=False)
-    restore = (Action("restore_color_pair", gesture_token=token),) if restore_pair else ()
-    return updated, Effects((*restore, *effects.actions))
+    return updated, finish_actions(updated, gesture, observed, confirmed=resolution.action == "confirm")
 
 
 def dispose_target(state: State, node_id: int) -> tuple[State, Effects]:
     gestures: tuple[Gesture, ...] = ()
     for gesture in state.gestures:
         targets = without_target(gesture.targets, node_id)
-        if len(targets) != 0:
+        if targets or gesture.cancellation is not None:
             gestures = gestures + (replace(gesture, targets=targets),)
     return replace(state, gestures=gestures), Effects((Action("forget_node", node_id=node_id),))
+
+
+def _record_channels(state: State, event: Event) -> tuple[State, Effects]:
+    index = gesture_index(state.gestures, event.window_id)
+    if index is None:
+        return state, Effects()
+    gesture = state.gestures[index]
+    decision = policy.author_channels(gesture.token, event.gesture_token,
+                                      gesture.keyframe_frame is not None, gesture.cancellation,
+                                      event.same_frame, event.evaluating, event.ambiguous)
+    if decision is None:
+        return state, Effects()
+    targets = list(gesture.targets)
+    for position, target in enumerate(targets):
+        if target.node_id != event.node_id or target.authored is None:
+            continue
+        edits = dict(target.authored)
+        for name, value in event.edits:
+            if value is None:
+                edits.pop(name, None)
+            else:
+                edits[name] = value
+        targets[position] = replace(target, authored=None if decision == "reject" else tuple(edits.items()))
+    updated = replace(gesture, targets=tuple(targets))
+    return replace(state, gestures=replace_gesture(state.gestures, index, updated)), Effects()
 
 
 def step(state: State, event: Event) -> tuple[State, Effects]:
@@ -356,21 +446,25 @@ def step(state: State, event: Event) -> tuple[State, Effects]:
     if event.window_id is None:
         return state, Effects()
     window = event.window_id
-    if event.kind in ("window_seen", "observer_install_result", "observer_lost"):
+    if event.kind == "authored":
+        return _record_channels(state, event)
+    if event.kind in ("window_seen", "observer_install_result", "observer_lost", "handoff_due"):
         return _observer_event(state, event)
     if event.kind == "window_gone":
         token = current_gesture(state, window)
-        if editing_color(state, window):
-            updated, effects = cancel_color(state, window, token, event.observed)
-        else:
-            updated, effects = finish(state, window, token, event.observed)
+        updated, effects = finish(state, window, token, event.observed, kind="cancel",
+                                  same_frame=event.same_frame)
         return replace(updated, observers=without_observer(updated.observers, window)), effects
+    if event.kind in ("restore_result", "retry_restore"):
+        return finish(state, window, event.gesture_token, event.observed,
+                      kind="restored" if event.kind == "restore_result" else "retry",
+                      verified=event.success, owner_gone=event.owner_gone, same_frame=event.same_frame)
     if event.kind == "finish_observed":
         if not policy.observation_allowed(gesture_phase(state, window)):
             return state, Effects()
-        return finish(state, window, event.gesture_token, event.observed)
+        return finish(state, window, event.gesture_token, event.observed, same_frame=event.same_frame)
     if event.kind == "finish":
-        return finish(state, window, event.gesture_token, event.observed)
+        return finish(state, window, event.gesture_token, event.observed, same_frame=event.same_frame)
     if event.kind == "cancel_native_warp":
         index = gesture_index(state.gestures, window)
         if index is None:
@@ -379,9 +473,8 @@ def step(state: State, event: Event) -> tuple[State, Effects]:
         if (gesture.undo_owner != "native"
                 or not policy.finish_allowed(gesture.token, event.gesture_token)):
             return state, Effects()
-        updated, effects = finish(state, window, gesture.token, event.observed, confirmed=False)
-        restore = Action("restore_native_warp", gesture_token=gesture.token)
-        return updated, Effects((restore, *effects.actions))
+        return finish(state, window, gesture.token, event.observed, kind="cancel",
+                      same_frame=event.same_frame)
     if event.kind in ("edit_color_pair", "cancel_color_pair", "discard_color_pair"):
         index = gesture_index(state.gestures, window)
         if index is None:
@@ -390,39 +483,38 @@ def step(state: State, event: Event) -> tuple[State, Effects]:
         if not gesture.color_pair or not policy.finish_allowed(gesture.token, event.gesture_token):
             return state, Effects()
         if event.kind == "edit_color_pair":
-            if not policy.active_participant(gesture.phase) or event.color_values is None:
+            if (gesture.cancellation is not None or not policy.active_participant(gesture.phase)
+                    or event.color_values is None):
                 return state, Effects()
             return state, Effects((Action(
                 "write_color_pair", gesture_token=gesture.token, color_values=event.color_values,
                 warp_point=event.warp_point,
                 rebase=event.rebase,
             ),))
-        return cancel_color(
+        return finish(
             state, window, gesture.token, event.observed,
-            restore_pair=event.kind == "cancel_color_pair",
+            kind="cancel" if event.kind == "cancel_color_pair" else "discard",
+            same_frame=event.same_frame,
         )
     if event.kind == "activate":
         return activate(state, window, event.gesture_token)
-    if event.kind in ("press", "move", "finish_requested", "handoff_due"):
+    if event.kind in ("press", "move", "finish_requested"):
         if (editing_color(state, window)
                 or not policy.input_allowed(current_observer(state, window), event.token)):
             return state, Effects()
         if event.kind == "press":
             updated, effects = finish(state, window, current_gesture(state, window),
-                                      event.observed)
-            if len(event.targets) == 0:
+                                      event.observed, same_frame=event.same_frame)
+            if current_gesture(updated, window) is not None or len(event.targets) == 0:
                 return updated, effects
             token = policy.allocate(updated.serial)
             gesture = Gesture(window, token, "armed", event.x, event.y,
                               event.undo_owner, event.targets, event.frame, event.color_pair)
             updated = replace(updated, serial=token, gestures=updated.gestures + (gesture,))
-            actions = effects.actions
             if policy.press_handoff(event.token):
-                actions = actions + (Action("schedule_handoff", window, event.token, token),)
-            return updated, replace(effects, actions=actions)
+                return _schedule_handoff(updated, window, event.token, effects)
+            return updated, effects
         if event.kind == "move":
             return move(state, window, event.gesture_token, event.x, event.y)
-        if event.kind == "finish_requested":
-            return request_finish(state, window, event.gesture_token)
-        return _observer_event(state, event)
+        return request_finish(state, window, event.gesture_token, event.cancelled)
     return state, Effects()

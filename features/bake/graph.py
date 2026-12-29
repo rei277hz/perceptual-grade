@@ -55,6 +55,20 @@ def build(node, kernel, *, retire=None):
     return instantiate_wrapper(node.id_data.bl_idname, kernel, retire=retire)
 
 
+def selection(node):
+    """Read both selectors only after verifying their native branch links."""
+    tree = node.node_tree
+    if not structure_valid(tree):
+        return False, None, None
+    reader = marked(tree, READER)
+    shader = tree.bl_idname == "ShaderNodeTree"
+    switches = {
+        selector.get(SELECTOR): bool(selector.inputs[0 if shader else "Switch"].default_value)
+        for selector in tree.nodes if selector.get(SELECTOR)
+    }
+    return reader.image == node.pg_bake_image, switches.get("Color"), switches.get("Alpha")
+
+
 def synchronize(node, *, use_bake):
     """Reconcile a reader and keep only the selected output branch connected."""
     tree = node.node_tree
@@ -69,9 +83,9 @@ def synchronize(node, *, use_bake):
     if reader is None or live is None or live.node_tree is None or len(selectors) != (2 if shader else 1):
         raise RuntimeError("Bake wrapper is incomplete")
     image = node.pg_bake_image
-    if reader.image != image:
+    selection_changed = reader.image != image
+    if selection_changed:
         reader.image = image
-    selection_changed = False
 
     def select_branch(selector, live_socket, reader_socket, switch_socket):
         nonlocal selection_changed
@@ -141,6 +155,8 @@ def replace_live(node, kernel):
                   for link in tree.links if link.from_node == live or link.to_node == live)
     def install(value):
         live.node_tree = value
+        if live.node_tree != value:
+            raise RuntimeError("Bake wrapper rejected the requested live kernel")
         for origin, output, target, input_name in links:
             tree.links.new(origin.outputs[output], target.inputs[input_name])
     try:

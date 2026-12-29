@@ -1,13 +1,11 @@
 """Chunked CPU Stack baking in the canonical ACEScg LUT basis."""
 
-import math
-
 import numpy as np
 
 from ....kernel import lut
 from ....kernel.prepare import prepare_linear
 from ....kernel.settings import stack_directions
-from .lut_gpu import PreparedStack, _signature
+from .lut_gpu import PreparedStack, _inverse_matrix, _signature
 
 
 DISPATCH_SAMPLES = 4096
@@ -57,36 +55,16 @@ class StackLUTBaker:
         self._inverse_approximate = np.zeros(0, dtype=bool)
         self.readback_seconds = {"preview": 0.0, "full": 0.0}
         self.texture_allocation_seconds = {"preview": 0.0, "full": 0.0}
-        self._inverse_matrices = self._prepare_inverse_matrices()
+        self._inverse_matrices = tuple(
+            _inverse_matrix(grade, from_lut, index) if direction == "INVERSE" else None
+            for index, (grade, direction) in enumerate(zip(prepared, directions))
+        )
         self._target_cones = prepare_linear(space="ACEScg").to_cones
         self._begin_phase()
 
     @property
     def sample_count(self):
         return self.size ** 3
-
-    def _prepare_inverse_matrices(self):
-        matrices = []
-        _, from_lut = lut.basis(self.space)
-        for index, (grade, direction) in enumerate(zip(self.prepared, self.directions)):
-            if direction != "INVERSE":
-                matrices.append(None)
-                continue
-            matrix = grade.linear_to_cones @ from_lut
-            packed = np.asarray((
-                matrix[:, 0],
-                tuple(math.fsum(float(value) for value in row) for row in matrix),
-                matrix[:, 2],
-            ), dtype=np.float32).astype(np.float64)
-            red, neutral, blue = packed
-            recovered = np.column_stack((red, neutral - red - blue, blue))
-            if np.linalg.matrix_rank(matrix) != 3 or np.linalg.matrix_rank(recovered) != 3:
-                raise ValueError(f"Inverse Grade {index + 1} has a singular Linear transform")
-            inverse = np.linalg.inv(recovered)
-            if not np.isfinite(inverse).all():
-                raise ValueError(f"Inverse Grade {index + 1} has a singular Linear transform")
-            matrices.append(inverse)
-        return tuple(matrices)
 
     def _begin_phase(self):
         coordinates = lut.axis(lut.SIZE)
@@ -129,12 +107,7 @@ class StackLUTBaker:
         inverse_linear = self._inverse_matrices[grade_index]
         target_cones = targets @ self._target_cones.T
         chart = grade._encode_open_cones(target_cones)
-        chart = grade.inverse_chart(chart, strict=False)
-        valid = np.isfinite(chart).all(axis=1)
-        # Only unreachable shoulder targets admit the forward-checked Linear prior.
-        cones = target_cones.copy()
-        if np.any(valid):
-            cones[valid] = grade._decode_cones(chart[valid])
+        cones = grade._decode_cones(grade.inverse_chart(chart))
         result = cones @ inverse_linear.T
         error = np.max(np.abs(self._forward(result, grade) - targets), axis=1)
         tolerance = np.maximum(3e-5, 1e-4 * np.max(np.abs(targets), axis=1))

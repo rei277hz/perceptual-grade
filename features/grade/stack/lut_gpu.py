@@ -11,6 +11,7 @@ from typing import Optional
 import numpy as np
 
 from ....kernel import lut
+from ....kernel.prepare import inverse_linear
 from ....kernel.settings import stack_directions
 from ....kernel.grade_parameters import (
     MATRIX_BLUE_SLOT, MATRIX_NEUTRAL_SLOT, MATRIX_RED_SLOT,
@@ -34,7 +35,7 @@ class PreparedStack:
 
 
 def _signature(settings, space, directions):
-    payload = ("a02-1000-stack", lut.STACK_COMPOSITION_SCHEMA, space,
+    payload = ("pg-0.1-stack", lut.STACK_COMPOSITION_SCHEMA, space,
                tuple(asdict(item) for item in settings))
     if "INVERSE" in directions:
         payload += (lut.STACK_INVERSE_SCHEMA, directions)
@@ -72,19 +73,20 @@ def _neutral_columns(matrix):
     return packed
 
 
+def _inverse_matrix(grade, from_lut, index):
+    """Invert the same packed neutral-axis coefficients in both Stack backends."""
+    red, neutral, blue = _neutral_columns(grade.linear_to_cones @ from_lut).astype(np.float64)
+    matrix = np.column_stack((red, neutral - red - blue, blue))
+    return inverse_linear(grade.linear, matrix, f"Inverse Grade {index + 1}")
+
+
 def _inverse_transforms(prepared, directions, from_lut):
     """Store Linear inverses in the coefficient form used by stack_value."""
-    linear = tuple(grade.linear_to_cones @ from_lut for grade in prepared)
-    pixels = np.zeros((len(linear), 3, 4), dtype=np.float32)
+    pixels = np.zeros((len(prepared), 3, 4), dtype=np.float32)
     for index, direction in enumerate(directions):
-        if direction != "INVERSE":
-            continue
-        red, neutral, blue = _neutral_columns(linear[index]).astype(np.float64)
-        matrix = np.column_stack((red, neutral - red - blue, blue))
-        if (np.linalg.matrix_rank(linear[index]) != 3
-                or np.linalg.matrix_rank(matrix) != 3):
-            raise ValueError(f"Inverse Grade {index + 1} has a singular Linear transform")
-        pixels[index, :, :3] = _neutral_columns(np.linalg.inv(matrix))
+        if direction == "INVERSE":
+            inverse = _inverse_matrix(prepared[index], from_lut, index)
+            pixels[index, :, :3] = _neutral_columns(inverse)
     return pixels
 
 

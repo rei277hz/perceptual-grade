@@ -146,56 +146,48 @@ class GradeResources:
         else:
             trees = tuple(resource.trees.values())
 
-        selected_banks = None
-        selected_active = None
-        selected_generation = None
-        selected_trees = {}
-        invalid_cached_tree = False
+        selected = GradeResource(resource.banks, resource.active_bank, resource.generation)
         for tree in trees:
             observed = self._owned_banks(
-                tree, owner, owner_node, space,
+                tree, owner, owner_node, space, selected,
                 deep=not cached,
             )
             if observed is None:
-                invalid_cached_tree |= cached
                 continue
-            banks, active, generation = observed
-            if (selected_banks is not None
-                    and (not self._same_banks(selected_banks, banks)
-                         or selected_active != active
-                         or selected_generation != generation)):
-                raise RuntimeError(
-                    "Grade parameter banks, selectors, or generations disagree "
-                    "across kernels"
-                )
-            selected_banks = banks
-            selected_active = active
-            selected_generation = generation
-            selected_trees[tree.bl_idname] = tree
+            selected.banks, selected.active_bank, selected.generation = observed
+            selected.trees[tree.bl_idname] = tree
 
-        if selected_banks is None and invalid_cached_tree:
+        if not selected.trees and resource.trees:
             resource.banks = None
             resource.active_bank = None
             resource.generation = None
-        if selected_banks is not None:
-            if resource.banks is not None and not self._same_banks(resource.banks, selected_banks):
-                raise RuntimeError("Grade parameter bank identities changed unexpectedly")
-            if (resource.active_bank is not None
-                    and resource.active_bank != selected_active):
-                raise RuntimeError("Grade parameter selectors disagree across kernels")
-            if (resource.generation is not None
-                    and resource.generation != selected_generation):
-                raise RuntimeError("Grade parameter generations disagree across kernels")
-            resource.banks = selected_banks
-            resource.active_bank = selected_active
-            resource.generation = selected_generation
-            self._serial = max(self._serial, selected_generation)
-        resource.trees = selected_trees
+        if selected.trees:
+            resource.banks = selected.banks
+            resource.active_bank = selected.active_bank
+            resource.generation = selected.generation
+            self._serial = max(self._serial, selected.generation)
+        resource.trees = selected.trees
         self._resources[key] = resource
         return resource
 
     @classmethod
-    def _owned_banks(cls, tree, owner, owner_node, space, *, deep=False):
+    def _observation(cls, tree, owner, owner_node, space, selected,
+                     banks, active, generation, *, image_valid):
+        return resource_policy.Adoption(
+            owner_matches=tree.get(OWNER) == owner,
+            node_matches=tree.get(OWNER_NODE) == owner_node,
+            space_matches=tree.get("_perceptual_grade_working_space") == space,
+            complete=tree.get("_perceptual_grade_complete") is True,
+            image_valid=image_valid,
+            active=active,
+            generation=generation,
+            image_agrees=None if selected.banks is None else cls._same_banks(selected.banks, banks),
+            expected_active=selected.active_bank,
+            expected_generation=selected.generation,
+        )
+
+    @classmethod
+    def _owned_banks(cls, tree, owner, owner_node, space, selected, *, deep=False):
         try:
             if (tree.get(OWNER) != owner
                     or tree.get(OWNER_NODE) != owner_node
@@ -205,24 +197,39 @@ class GradeResources:
             banks = tuple(tree.get(key) for key in PARAMETER_BANK_BINDINGS)
             active = tree.get(PARAMETER_ACTIVE_BANK)
             generation = tree.get(PARAMETER_GENERATION)
+            if type(active) is not int or type(generation) is not int or generation < 0:
+                return None
             valid_banks = parameter_bank_pair_images(banks)
-            observation = resource_policy.Adoption(
-                owner_matches=True,
-                node_matches=True,
-                space_matches=True,
-                complete=True,
+            observation = cls._observation(
+                tree, owner, owner_node, space, selected, banks, active, generation,
                 image_valid=(valid_banks is not None and cls._valid_bank_index(active)
-                             and type(generation) is int and generation >= 0
                              and grade_parameter_bindings_valid(tree, active, valid_banks)
                              and (not deep or validate_grade_template(tree))),
-                image_agrees=True,
             )
-            if resource_policy.may_adopt(observation):
-                return banks, active, generation
         except (AttributeError, ReferenceError, RuntimeError, TypeError, ValueError):
             # A deleted ID may leave a stale wrapper in the Python cache.
-            pass
-        return None
+            return None
+        if not observation.image_valid:
+            return None
+        if not resource_policy.may_adopt(observation):
+            raise RuntimeError("Grade parameter banks, selectors, or generations disagree across kernels")
+        return banks, active, generation
+
+    def accepts_kernel(self, node, tree, space):
+        """Check the selected generation without rescanning graphs on slider updates."""
+        active = tree.get(PARAMETER_ACTIVE_BANK)
+        generation = tree.get(PARAMETER_GENERATION)
+        if type(active) is not int or type(generation) is not int:
+            return False
+        owner, owner_node = self.owner(node)
+        resource = self._resources.get((owner.as_pointer(), owner_node, space))
+        if resource is None:
+            resource = self.resource(node, space)
+        return resource_policy.may_adopt(self._observation(
+            tree, owner, owner_node, space, resource,
+            tuple(tree.get(key) for key in PARAMETER_BANK_BINDINGS), active, generation,
+            image_valid=resource.banks is not None and resource.trees.get(tree.bl_idname) == tree,
+        ))
 
     def belongs_to(self, node, tree):
         try:

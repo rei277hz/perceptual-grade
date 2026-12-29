@@ -10,15 +10,14 @@ from typing import Optional
 
 import numpy as np
 
-from ..color_core import chroma_slope
-from . import a02_spec as spec
+from . import pg01_spec as spec
 from .prepare import PreparedGrade, raw_opponents
 from .warp6 import sectors
 from .grade_bindings import PARAMETER_IMAGE, PARAMETER_ROLE
 from .tables import TEXTURE_WIDTH, readonly
 
 
-PARAMETER_SCHEMA = 26
+PARAMETER_SCHEMA = 28
 PARAMETER_SHAPE = (1, TEXTURE_WIDTH, 4)
 PARAMETER_CONTENT_SIGNATURE = "_perceptual_grade_parameter_content_signature"
 PARAMETER_BUNDLE_SIGNATURE = "_perceptual_grade_parameter_bundle_signature"
@@ -96,16 +95,14 @@ class PreparedParameters:
                 or np.any(density[:, 0] <= 0.) or np.any(density[:, 0] + density[:, 1] <= 0.)
                 or np.any(data[0, WARP_DENSITY_SLOTS[0]:LAST_PARAMETER_SLOT + 1, 2:] != (0., 1.))):
             raise ValueError("Invalid Grade Warp coefficients")
-        protection, knee, slope, reserved = data[0, WARP_APPEARANCE_SLOT]
-        contrast, gain, pivot, strength = data[0, APPEARANCE_SCALARS_SLOT]
-        max_knee = chroma_slope.raw_saturation(spec.LIMITS["saturation_knee"][1])
-        # The two factors of the slope constraint round independently in RGBA32F.
-        if (not np.float32(.05) <= protection <= 1. or reserved != 1.
+        protection, shadow, highlight, reserved = data[0, WARP_APPEARANCE_SLOT]
+        contrast, gain, pivot, padding = data[0, APPEARANCE_SCALARS_SLOT]
+        if (not np.float32(spec.LIMITS["warp_neutral_protection"][0]) <= protection
+                <= np.float32(spec.LIMITS["warp_neutral_protection"][1])
+                or reserved != 1. or padding != 1.
                 or contrast <= 0. or gain <= 0. or pivot <= 0.
-                or not 0. <= strength <= np.float32(spec.MAX_STRENGTH)
-                or not 0. <= knee <= np.float32(max_knee)
-                or abs(slope) > 1.
-                or abs(float(slope) * float(knee)) > spec.MAX_SLOPE_KNEE + np.finfo(np.float32).eps):
+                or abs(shadow) > np.float32(spec.LIMITS["shadow_saturation"][1])
+                or abs(highlight) > np.float32(spec.LIMITS["highlight_saturation"][1])):
             raise ValueError("Grade Appearance parameters are outside their valid domain")
         output_rows = data[0, OUTPUT_MATRIX_ROW_SLOTS, :3].astype(np.float64)
         neutral_gain = data[0, OUTPUT_MATRIX_ROW_SLOTS, 3].astype(np.float64)
@@ -254,8 +251,8 @@ def prepare_parameters(prepared: PreparedGrade) -> PreparedParameters:
             )
             tone = prepared.tone
             pixels[0, TONE_SCALARS_SLOT] = (
-                tone.settings.merged_black_level, tone.settings.color_follows_contrast,
-                tone.settings.tone_tangent_stops, tone.settings.shadow_contrast,
+                tone.settings.merged_black_level, tone.settings.shadow_contrast,
+                tone.settings.midtone_contrast, tone.settings.white_contrast,
             )
             pixels[0, TONE_DOMAIN_SLOT] = tone.source[1:] * 100.
             for i, slot in enumerate(TONE_SEGMENT_SLOTS):
@@ -284,11 +281,10 @@ def prepare_parameters(prepared: PreparedGrade) -> PreparedParameters:
             appearance = prepared.appearance
             pixels[0, APPEARANCE_SCALARS_SLOT] = (
                 appearance.saturation_contrast, 2.**appearance.saturation_stops,
-                chroma_slope.raw_saturation(spec.PIVOT), appearance.sqrt_chroma_compression_strength,
+                spec.SATURATION_PIVOT, 1.,
             )
             pixels[0, WARP_APPEARANCE_SLOT] = (
-                prepared.warp.neutral_protection, chroma_slope.raw_saturation(appearance.saturation_knee),
-                appearance.compression_slope, 1.,
+                prepared.warp.neutral_protection, appearance.shadow_saturation, appearance.highlight_saturation, 1.,
             )
             wheel = sectors(prepared.warp)
             pixels[0, WARP_ANCHOR_SLOTS] = wheel.reshape(-1, 4)

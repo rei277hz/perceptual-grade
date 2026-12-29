@@ -126,8 +126,138 @@ def observation_allowed(phase: Optional[str]) -> bool:
     return phase in ("finishing_armed", "finishing_active")
 
 
+def pending_callback(phase: Optional[str], cancellation: Optional[str],
+                     observer: Optional[int]) -> Optional[str]:
+    """The press owns work until its observation, even if no timer could be armed."""
+    if cancellation in ("restoring", "retry"):
+        return None
+    if observation_allowed(phase):
+        return "finish"
+    if observer is not None and phase in ("armed", "active"):
+        return "handoff"
+    return None
+
+
+def window_event(captured: Optional[int], current: Optional[int],
+                 visible: bool, complete: bool) -> Optional[str]:
+    """A failed window scan cannot cancel a press or revoke its observer."""
+    if current != captured:
+        return None
+    if visible:
+        return "window_seen"
+    if complete:
+        return "window_gone"
+    return None
+
+
+def consume_handoff(current: int, captured: Optional[int], phase: str,
+                    cancellation: Optional[str], queued: Optional[int],
+                    observer: Optional[int]) -> bool:
+    return (pending_callback(phase, cancellation, queued) == "handoff"
+            and current == captured and queued == observer)
+
+
 def finish_allowed(current_token: int, token: Optional[int]) -> bool:
     return token is not None and token == current_token
+
+
+@dataclass(frozen=True)
+class Resolution:
+    cancellation: Optional[str] = None
+    action: Optional[str] = None
+
+
+def resolve(current: int, token: Optional[int],
+            cancellation: Optional[str],
+            kind: Literal["defer_cancel", "finish", "cancel", "discard", "retry", "restored"],
+            verified: bool = False, owner_gone: bool = False, same_frame: bool = True,
+            color_pair: bool = False) -> Resolution:
+    """Keep the press and its participants until cancellation has settled."""
+    if not finish_allowed(current, token):
+        return Resolution(cancellation)
+    if cancellation == "restoring":
+        if kind != "restored":
+            return Resolution(cancellation)
+        if verified or owner_gone:
+            return Resolution(action="release")
+        return Resolution("retry")
+    if kind == "discard" or (kind == "finish" and color_pair and not same_frame):
+        # A frame change already replaced the edit. Never restore over it.
+        return Resolution(action="release")
+    if cancellation == "retry":
+        if kind == "retry":
+            if not same_frame:
+                return Resolution(action="release")
+            return Resolution("restoring", "restore")
+        return Resolution(cancellation)
+    if kind == "defer_cancel":
+        return Resolution("deferred")
+    if kind == "cancel" or (kind == "finish" and cancellation == "deferred"):
+        if not same_frame:
+            return Resolution(action="release")
+        return Resolution("restoring", "restore")
+    if kind == "finish":
+        return Resolution(action="confirm")
+    return Resolution(cancellation)
+
+
+def frame_matches(epoch: int, current_epoch: int, same_position: bool,
+                  before_evaluation: bool) -> bool:
+    return epoch == current_epoch and (same_position or before_evaluation)
+
+
+def author_candidate(current: int, source: Optional[int], color_pair: bool,
+                     owner: Literal["native", "adapter"], same_window: bool) -> bool:
+    if source is not None:
+        return color_pair and current == source
+    return not color_pair and (owner == "adapter" or same_window)
+
+
+def author_channels(current: int, token: Optional[int], auto_key: bool,
+                    cancellation: Optional[str], same_frame: bool,
+                    evaluating: bool, ambiguous: bool) -> Optional[str]:
+    if (not finish_allowed(current, token) or not auto_key
+            or cancellation is not None or not same_frame or evaluating):
+        return None
+    if ambiguous:
+        return "reject"
+    return "record"
+
+
+def insert_channel(same_binding: bool, live_value_matches: bool, curve_count: int,
+                   locked: bool = False, driven: bool = False, has_nla: bool = False,
+                   tweaking: bool = False) -> Literal["native", "recorded", "error"]:
+    """Never insert the destination frame's evaluated value at the press frame."""
+    if not same_binding or curve_count not in (0, 1):
+        return "error"
+    if live_value_matches:
+        return "native"
+    if curve_count == 1 and not locked and not driven and not has_nla and not tweaking:
+        return "recorded"
+    return "error"
+
+
+def keyframe_allowed(confirmed: bool, live: bool, changed: bool, auto_key: bool) -> bool:
+    return confirmed and live and changed and auto_key
+
+
+def keyframe_effect(confirmed: bool, live: bool, auto_key: bool,
+                    changed: bool, ambiguous: bool) -> Optional[str]:
+    if not keyframe_allowed(confirmed, live, changed or ambiguous, auto_key):
+        return None
+    if ambiguous:
+        return "report_keyframe_error"
+    return "keyframe"
+
+
+def keyframe_result(owned: bool, failed: bool, error_visible: bool) -> Optional[str]:
+    if not owned:
+        return None
+    if failed:
+        return "report_keyframe_error"
+    if error_visible:
+        return "clear_keyframe_error"
+    return None
 
 
 def participant_begin(shared: bool) -> Literal["refresh", "node_begin"]:
@@ -151,5 +281,6 @@ def participant_finish(phase: str, live: bool, changed: bool, shared: bool) -> O
     return None
 
 
-def manual_undo(owner: Literal["native", "adapter"], changed: bool) -> bool:
-    return owner == "adapter" and changed
+def manual_undo(owner: Literal["native", "adapter"], changed: bool,
+                confirmed: bool = True) -> bool:
+    return owner == "adapter" and changed and confirmed

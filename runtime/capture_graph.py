@@ -545,7 +545,7 @@ def instance_observations(inventory):
 class Walker:
     def __init__(self, host, scene, *, owner_kind, owner, full, compositor,
                  compositor_locator, dependencies=None, allow_dynamic_images=False,
-                 validate_geometry=None, inspection_node=None):
+                 validate_geometry=None, inspection_for=None):
         self.host, self.scene, self.full = host, scene, full
         self.owner = (owner_kind, datablock_key(host, owner))
         self.compositor = compositor
@@ -555,7 +555,7 @@ class Walker:
         self.images = {}
         self.image_pointers = set()
         self.image_states = {}
-        self.dependency_pointers = set()
+        self.dependency_identities = set()
         self.upstream_grades = {}
         self.reasons = set()
         self.visiting = set()
@@ -568,7 +568,7 @@ class Walker:
         self.unknown_compositor_extent = False
         self.allow_dynamic_images = allow_dynamic_images
         self.validate_geometry = validate_geometry
-        self.inspection_node = inspection_node
+        self.inspection_for = inspection_for
 
     def input(self, socket, parents, *, links=None):
         if links is None:
@@ -592,7 +592,7 @@ class Walker:
         exclude = (_IMAGE_LAYER_VIEW if self.allow_dynamic_images
                    and node.bl_idname == "CompositorNodeImage" else ())
         state = (rna_state(node, dependencies=self.dependencies,
-                            dependency_seen=self.dependency_pointers, exclude=exclude)
+                            dependency_seen=self.dependency_identities, exclude=exclude)
                  if semantic is None else semantic)
         self.graph.append((tuple(semantic_identity(item) for item in parents), semantic_identity(node),
                            node.bl_idname, _socket_name(output), state,
@@ -690,9 +690,9 @@ class Walker:
             if kind == "ShaderNodeShaderToRGB":
                 raise RouteBlocked("shader_to_rgb", "Bake does not support Shader to RGB")
             if kind in GRADE_TYPES | STACK_TYPES | PER_NODE_TYPES:
+                inspecting = self.inspection_for is not None and self.inspection_for(node)
                 if (output.name in {"Baked Color", "Baked Alpha"}
-                        or (bool(getattr(node, "pg_use_bake", False))
-                            and not same(node, self.inspection_node))):
+                        or (bool(getattr(node, "pg_use_bake", False)) and not inspecting)):
                     self.graph.append((semantic_identity(node), _socket_name(output), "baked"))
                     self._image(node, getattr(node, "pg_bake_image", None), output, parents, baked=True)
                     return
@@ -702,7 +702,8 @@ class Walker:
                         self.graph.append((semantic_identity(node), "Alpha", "alpha"))
                         self.input(alpha, parents)
                     return
-                self._observe(node, output, parents, grade_settings(node))
+                settings = grade_settings(node)
+                self._observe(node, output, parents, ("affected_only", settings) if inspecting else settings)
                 self.upstream_grades.setdefault(node_key, node)
                 for socket in node.inputs:
                     if socket.name in {"Color", "Alpha"}:
@@ -797,7 +798,7 @@ class Walker:
                    semantic_identity(camera), _dependency_state(camera),
                    rna_state(getattr(scene, "world", None),
                               dependencies=self.dependencies,
-                              dependency_seen=self.dependency_pointers))
+                              dependency_seen=self.dependency_identities))
         self.render_observations.append((*summary, tuple(
             (geometry_observation(obj),
              rna_state(getattr(obj, "data", None)) if getattr(obj, "type", None) in {"LIGHT", "CAMERA"} else None)
@@ -812,7 +813,7 @@ class Walker:
             self.add_dependency(owner)
         owner_settings = tuple((semantic_identity(owner), rna_state(
             owner, dependencies=self.dependencies,
-            dependency_seen=self.dependency_pointers,
+            dependency_seen=self.dependency_identities,
         ))
                                for _kind, owner in owners)
         self.render_observations.append(("owner_settings", owner_settings))
@@ -832,4 +833,4 @@ class Walker:
             self.owner = previous_owner
 
     def add_dependency(self, value):
-        _collect_dependency(value, self.dependencies, self.dependency_pointers)
+        _collect_dependency(value, self.dependencies, self.dependency_identities)

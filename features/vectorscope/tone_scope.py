@@ -2,8 +2,8 @@
 
 import numpy as np
 
-from ...color_core.modcam16 import signed_hk
-from ...kernel.a02_spec import TONE_J
+from . import appearance_scope
+from ...kernel.pg01_spec import TONE_J
 
 
 _HISTOGRAM_BINS = 128
@@ -14,15 +14,14 @@ def peak_j(tone):
     return TONE_J[-1] / 100.
 
 
-def histogram(appearance, tone):
+def histogram(appearance, tone, *, shared=None):
     """Bin alpha-weighted lightness from final Grade appearance pixels."""
     maximum = peak_j(tone)
-    pixels = np.asarray(appearance, dtype=np.float64)
-    valid = np.isfinite(pixels).all(axis=-1) & (pixels[..., 3] > 0.)
-    samples = pixels[valid]
-    weights = np.minimum(samples[:, 3], 1.)
-    chroma = np.hypot(samples[:, 1], samples[:, 2])
-    after = signed_hk(samples[:, 0], chroma) / 100.
+    shared = appearance_scope.features(appearance) if shared is None else shared
+    if not isinstance(shared, appearance_scope.AppearanceFeatures):
+        raise TypeError("Tone histogram features must be shared AppearanceFeatures")
+    weights = np.minimum(shared.alpha, 1.)
+    after = shared.lightness / 100.
     visible = after <= maximum
     histogram = np.histogram(after[visible], bins=_HISTOGRAM_BINS,
                              range=(0., maximum), weights=weights[visible])[0]

@@ -4,15 +4,15 @@ from typing import Optional, TYPE_CHECKING
 import math
 import numpy as np
 
-from ..color_core import chroma_slope, linear as color_linear
-from . import a02_spec as spec
-from .settings import D65, SATURATION_AXIS_SCALE, SPACES
+from ..color_core import linear as color_linear
+from . import pg01_spec as spec
+from .settings import D65, SPACES
 from .settings import (LinearSettings, ToneSettings, Settings,
                        ToningSettings, AppearanceSettings,
                        Warp6Settings)
 from ..color_core.modcam16 import (encode_cones, eccentricity, INVERSE,
                                    signed_power)
-from .warp6 import (apply_state as apply_warp, brightness, expose, harmonic,
+from .warp6 import (apply_state as apply_warp, brightness, expose,
                     inverse_rational, rational, ray)
 from .tables import readonly
 
@@ -22,6 +22,11 @@ if TYPE_CHECKING:
 GAMMA = spec.GAMMA
 CAT16 = np.asarray(color_linear.CAT16, dtype=np.float64)
 WHITE_XYZ = np.asarray(color_linear.xyz(D65), dtype=np.float64)
+# Columns of the fixed unit-Y basis are white, Rec.709 red and Rec.709 blue.
+# Only the two colored columns can change under a directional edit.
+_AXES, _QUARTER_TURNS = readonly(spec.linear_axes(color_linear)).transpose(1, 0, 2)
+_DIRECTIONS = readonly(_AXES - WHITE_XYZ)
+_AXIS_ROWS = readonly(np.linalg.inv(np.column_stack((WHITE_XYZ, _AXES.T)))[1:])
 
 
 def _finite(value, shape, description):
@@ -106,18 +111,12 @@ def linear_matrix(settings=LinearSettings()):
     directional = np.eye(3)
     try:
         if np.any(balance != 0) or np.any(spread != 0) or np.any(heading != 0):
-            anchors = np.asarray(D65)+.3*(np.array(((.64, .33), (.15, .06)))-D65)
-            targets = []
-            for anchor, gain, dilation, angle in zip(anchors, balance, spread, heading):
-                radians = math.radians(float(angle % 360))
-                c, s = math.cos(radians), math.sin(radians)
-                direction = np.array(((c, -s), (s, c))) @ (anchor-D65)
-                point = np.asarray(D65)+(1+dilation/100)*direction
-                point[1] = max(.01, point[1])
-                targets.append(np.asarray(color_linear.xyz(point))*2.**(-float(gain)))
-            basis = np.column_stack((WHITE_XYZ, *(color_linear.xyz(p) for p in anchors)))
-            target = np.column_stack((WHITE_XYZ, *targets))
-            directional += (target-basis) @ np.linalg.inv(basis)
+            # Rotate and scale linear Cb/Cr at fixed Y. Balance then scales the whole ray.
+            angle = np.deg2rad(heading[:, None])
+            direction = np.cos(angle) * _DIRECTIONS + np.sin(angle) * _QUARTER_TURNS
+            targets = WHITE_XYZ + (1. + spread[:, None] / 100.) * direction
+            targets *= np.exp2(-balance[:, None])
+            directional += (targets - _AXES).T @ _AXIS_ROWS
         result = 2.**exposure*(directional @ cat)
     except (OverflowError, FloatingPointError) as exc:
         raise ValueError('Linear controls exceed the practical float32 domain') from exc
@@ -158,6 +157,25 @@ def prepare_linear(settings=LinearSettings(), space='Linear Rec.709'):
                           _native_array(normalized @ matrix @ before, 'Linear cone matrix'))
 
 
+def inverse_linear(linear, matrix, description='Inverse Grade'):
+    """Direct 3×3 inverse, guarding the authored transform and packed coefficients."""
+    error = f'{description} has a singular Linear transform'
+    if linear.settings.matrix is None and -100. in linear.settings.spread:
+        raise ValueError(error)
+
+    def adjugate(rows):
+        a, b, c = rows
+        cofactors = np.stack((np.cross(b, c), np.cross(c, a), np.cross(a, b)))
+        det = a @ cofactors[0]
+        scale = np.prod(np.max(np.abs(rows), axis=1))
+        if not np.isfinite(det) or abs(det) <= 1e-6 * scale:
+            raise ValueError(error)
+        return cofactors.T / det
+
+    adjugate(linear.xyz_matrix)
+    return adjugate(matrix)
+
+
 def viewing(reference=203.):
     la = .1*reference
     k = 1/(5*la+1)
@@ -175,20 +193,6 @@ def nits_to_j(nits, reference=203.):
     return ((p/(27.13+p))/white)**GAMMA
 
 
-def saturation_position(s):
-    """Compress raw C/|J_A| into picker coordinates, including infinity."""
-    saturation = np.clip(np.asarray(s, dtype=np.float64), 0., np.finfo(np.float64).max)
-    return saturation / np.hypot(SATURATION_AXIS_SCALE, saturation)
-
-
-def saturation_value(position):
-    """Expand picker coordinates to raw C/|J_A|, including the unit rim."""
-    position = np.clip(np.asarray(position, dtype=np.float64), 0., 1.)
-    denominator = np.sqrt((1. - position) * (1. + position))
-    return np.divide(SATURATION_AXIS_SCALE * position, denominator,
-                     out=np.full_like(position, np.inf), where=denominator > 0.)
-
-
 def _opponent_gain(ab):
     return (1204. / spec.AW) * eccentricity(np.arctan2(ab[..., 1], ab[..., 0]))
 
@@ -199,7 +203,7 @@ def raw_opponents(ab):
 
 
 def _saturate(points, settings, inverse):
-    """Contrast below and above the fixed compressed saturation pivot."""
+    """Contrast at a fixed raw C/|J_A| pivot, followed by saturation in stops."""
     if settings.saturation_contrast == 1. and settings.saturation_stops == 0.:
         return points
     gain = 2.**settings.saturation_stops
@@ -208,7 +212,7 @@ def _saturate(points, settings, inverse):
     if inverse:
         gain, contrast = 1./gain, 1./contrast
         c = c * gain
-    pivot = np.abs(points[..., 0]) * chroma_slope.raw_saturation(spec.PIVOT)
+    pivot = np.abs(points[..., 0]) * spec.SATURATION_PIVOT
     ratio = np.minimum(c, pivot) / np.where(c > 0., np.maximum(c, pivot), 1.)
     blend = contrast*(1.-ratio) + ratio
     result = points.copy()
@@ -216,46 +220,58 @@ def _saturate(points, settings, inverse):
     return result
 
 
-def _compression(points, settings, *, inverse=False, strict=True):
-    """Walk F(j) - slope*C at constant hue. Mark unreachable inverse rows."""
-    strength = settings.sqrt_chroma_compression_strength
-    if strength == 0.:
+# Smooth lightness coordinate with fixed white at .8 and the regional peak at 1.
+_REGION_OFFSET = .5 * (math.hypot(1., .15) - 1.)
+_REGION_KNEE = .075 - _REGION_OFFSET
+_REGION_PEAK = spec.REGIONAL_PEAK / 100.
+_REGION_LIMIT = .5 * (_REGION_PEAK - 1. + math.hypot(_REGION_PEAK - 1., .15)) - _REGION_OFFSET
+_REGION_SLOPE = (1. - .8 * _REGION_PEAK) / (_REGION_LIMIT - _REGION_PEAK * _REGION_KNEE)
+
+
+def regional_position(h):
+    """Map unsigned H–K brightness to the regional lightness coordinate."""
+    t = np.minimum(h, spec.REGIONAL_PEAK) / 100.
+    shoulder = .5 * (t - 1. + np.hypot(t - 1., .15)) - _REGION_OFFSET
+    return .8 * t + _REGION_SLOPE * (shoulder - t * _REGION_KNEE)
+
+
+def regional_fade(position):
+    """Integrated smoothstep, mirrored about the neutral regional landmark."""
+    v = np.asarray(position, dtype=np.float64)
+    low, left, center, right, high = spec.SATURATION
+    shadow = v < center
+    end = np.where(shadow, low, high)
+    bend = np.where(shadow, left, right)
+    origin = np.where(np.abs(v - center) < np.abs(bend - center), center, end)
+    t = np.clip((v - origin) / (bend - origin), 0., 1.)
+    area = np.abs((bend - origin) / (end - center)) * t**3 * (2. - t)
+    return np.where(origin == center, area, 1. - area)
+
+
+def regional_gain(position, settings, *, inverse=False):
+    """Gain of raw C/|J_A| at the post-Tone H–K lightness coordinate."""
+    position = np.asarray(position)
+    stops = np.where(position < spec.SATURATION[2], settings.shadow_saturation, settings.highlight_saturation)
+    return np.exp2(regional_fade(position) * (-stops if inverse else stops))
+
+
+def _regional(points, settings, *, inverse=False):
+    """Adjust raw saturation on the constant-brightness ray before Black Level."""
+    if settings.shadow_saturation == settings.highlight_saturation == 0.:
         return points
-    knee = chroma_slope.raw_saturation(settings.saturation_knee)
-    j = points[..., 0]
-    h = np.abs(j)
-    c = np.hypot(points[..., 1], points[..., 2])
-    active = c > knee*h
-    slope = settings.compression_slope
-    steer = active & (h > 0.) & (slope != 0.)
-    shadow = spec.TRANSITION
-    level = np.where(steer, h, shadow)
-    axis = np.where(level < shadow, 2.*shadow - shadow**2/level, level)
-    position = axis - slope*c
-    rate = slope*knee
-    low = position < (1.-rate)*shadow
-    b = 2. - np.where(low, position, 0.) / shadow
-    root = (2.*shadow/b) / (1. + np.sqrt(1. - 4.*rate/b/b))
-    join = np.where(low, root, position / (1.-rate))
-    start = knee * np.where(steer, join, h)
-    excess = np.maximum(c-start, 0.)
-    denominator = 1. + (-strength if inverse else strength)*np.sqrt(.01*excess)
-    if strict and np.any(denominator <= 0.):
-        raise ValueError('Chroma lies outside the inverse shoulder')
-    radius = np.where(active, start + excess/np.where(denominator > 0., denominator**2, np.nan), c)
-    shifted = axis + slope*(radius-c)
-    mapped = np.where(shifted < shadow, shadow**2/(shadow + np.maximum(shadow-shifted, 0.)), shifted)
-    result = points.copy()
-    result[..., 0] = np.where(steer & (radius != c), np.copysign(mapped, j), j)
-    result[..., 1:] *= np.divide(radius, c, out=np.ones_like(c), where=c > 0.)[..., None]
-    return result
+    h = brightness(points)
+    gain = regional_gain(regional_position(h), settings, inverse=inverse)
+    active = (points[..., 0] != 0.) & np.any(points[..., 1:] != 0., axis=-1) & (gain != 1.)
+    moved = points.copy()
+    moved[..., 1:] *= gain[..., None]
+    return np.where(active[..., None], ray(moved, h), points)
 
 
 def black_level(j, lift, *, inverse=False):
     """Rational positive branch and tangent-matched cubic for negative values."""
     if lift == 0.:
         return j
-    endpoint = spec.TONE_J[1]
+    endpoint = spec.BLACK_ENDPOINT
     b = lift / endpoint
     k = 2.-b
     t = np.clip(j / endpoint, -1., 1.)
@@ -293,14 +309,15 @@ class PreparedTone:
 
     @property
     def active(self):
-        return any(self.settings.input_ev) or self.settings.shadow_contrast != 0.
+        return (any(self.settings.input_ev) or self.settings.shadow_contrast != 0.
+                or self.settings.midtone_contrast != 0. or self.settings.white_contrast != 0.)
 
     def _curve(self, h, inverse):
         h = np.asarray(h, dtype=np.float64)
         if not np.isfinite(h).all() or np.any(h < 0.):
             raise ValueError('Tone requires finite nonnegative brightness')
         if not self.active:
-            return h, h, np.ones_like(h)
+            return h
         src, dst = self.source*100., self.target*100.
         knots = dst if inverse else src
         i = np.searchsorted(knots[1:-1], h, side='right')
@@ -309,36 +326,20 @@ class PreparedTone:
         tail = h > knots[-1]
         if inverse:
             t = inverse_rational(t, d, l, r)
-            x = np.where(tail, src[-1] + (h-dst[-1])/d, src[i] + t*(src[i+1]-src[i]))
-            y = h
-        else:
-            x = h
-            y = np.where(tail, dst[-1] + (h-src[-1])*d,
-                         dst[i] + rational(t, d, l, r)*(dst[i+1]-dst[i]))
-        u = 1.-t
-        denominator = d*(t*t + u*u) + (l+r)*t*u
-        slope = d*d*(l*u*u + 2.*d*t*u + r*t*t) / denominator**2
-        response = np.where(tail, d, slope)*x / np.where(y > 0., y, 1.)
-        return x, y, np.where(y > 0., response, 1.)
+            return np.where(tail, src[-1] + (h-dst[-1])/d, src[i] + t*(src[i+1]-src[i]))
+        return np.where(tail, dst[-1] + (h-src[-1])*d,
+                        dst[i] + rational(t, d, l, r)*(dst[i+1]-dst[i]))
 
     def remap(self, h):
-        return self._curve(h, False)[1]
+        return self._curve(h, False)
 
     def inverse(self, h):
-        return self._curve(h, True)[0]
+        return self._curve(h, True)
 
     def apply(self, points, *, inverse=False):
         if not self.active:
             return points
-        x, y, response = self._curve(brightness(points), inverse)
-        follow = self.settings.color_follows_contrast
-        moved = points if inverse else ray(points, y)
-        if follow:
-            moved = moved.copy()
-            amount = (response**2-1.)/(response**2+1.)
-            moved[..., 1:] *= np.exp2((-follow if inverse else follow)*amount)[..., None]
-            moved = ray(moved, y)
-        return ray(moved, x) if inverse else moved
+        return ray(points, self._curve(brightness(points), inverse))
 
 
 def prepare_tone(settings=ToneSettings()):
@@ -350,13 +351,13 @@ def prepare_tone(settings=ToneSettings()):
     for index, nits, ev in zip((1, 2, 4), settings.input_nits, settings.input_ev):
         if ev:
             source[index] = spec.neutral(nits)
-    source[2] = max(source[2], source[1]+.1)
-    rates = np.diff(target)/np.diff(source)
-    left, right = rates[:-1], rates[1:]
-    tangents = harmonic(left, right) * np.exp2(
-        settings.tone_tangent_stops*np.abs((left-right)/(left+right)))
-    tangents[0] *= 2.**settings.shadow_contrast
-    slopes = np.r_[rates[0], tangents, rates[-1]]
+    widths = np.diff(source)
+    rates = np.diff(target)/widths
+    a, b = widths[:2], widths[1:3]
+    derivatives = 3.*(a+b) / ((a+2.*b)/rates[:2] + (2.*a+b)/rates[1:3])
+    derivatives *= np.exp2((settings.shadow_contrast, settings.midtone_contrast))
+    white = math.sqrt(rates[2] * rates[3]) * 2.**settings.white_contrast
+    slopes = np.r_[rates[0], derivatives, white, rates[-1]]
     return PreparedTone(settings, readonly(source/100.), readonly(target/100.),
                         readonly(rates), readonly(slopes))
 
@@ -428,13 +429,13 @@ class PreparedGrade:
         scale = self.aw / (1204. * eccentricity(np.arctan2(b, a)))
         return np.stack((achromatic, a * scale, b * scale), axis=-1) @ INVERSE.T
 
-    def _decode_cones(self, q, *, strict=True):
+    def _decode_cones(self, q):
         """Expand opened responses directly, avoiding cancellation against 400."""
         response = self._responses(q)
         r = np.abs(response)
         p = np.where(r <= 200., 27.13*r/(400.-np.minimum(r, 200.)), 27.13*(.01*r-1.))
         cones = np.sign(response) * p**(1./.42) / self.fl
-        if strict and not np.isfinite(cones).all():
+        if not np.isfinite(cones).all():
             raise ValueError('Grade produced nonfinite cones')
         return cones
 
@@ -467,38 +468,31 @@ class PreparedGrade:
     def forward_chart(self, q):
         q = apply_warp(q, self.warp)
         q = self.tone.apply(q)
+        q = _regional(q, self.appearance)
         q = self._black(q)
         q = self._toning(q)
         q = _saturate(q, self.appearance, False)
-        q = _compression(q, self.appearance)
         return expose(q, self.warp)
 
-    def inverse_chart(self, q, *, strict=True):
-        """Undo the open chart. Only Stack may isolate unreachable inverse vertices."""
+    def inverse_chart(self, q):
+        """Undo each open stage exactly once, in reverse order."""
         q = expose(q, self.warp, inverse=True)
-        q = _compression(q, self.appearance, inverse=True, strict=strict)
-        valid = np.isfinite(q).all(axis=-1)
-        if not np.all(valid):
-            if strict:
-                raise ValueError('Grade inverse produced a nonfinite chart')
-            q = np.where(valid[..., None], q, 0.)
         q = _saturate(q, self.appearance, True)
         q = self._toning(q, inverse=True)
         q = self._black(q, inverse=True)
+        q = _regional(q, self.appearance, inverse=True)
         q = self.tone.apply(q, inverse=True)
-        q = apply_warp(q, self.warp, invert=True)
-        return np.where(valid[..., None], q, np.nan)
+        return apply_warp(q, self.warp, invert=True)
 
     def inverse_rgb(self, rgba):
         """Exact open inverse on reachable pixels, without a gamut limiter."""
         pixels = self._validate_rgba(rgba)
         if self.identity_grade:
             return pixels.copy()
-        if np.linalg.matrix_rank(self.linear_to_cones) != 3:
-            raise ValueError('Inverse Grade has a singular Linear transform')
+        inverse = inverse_linear(self.linear, self.linear_to_cones)
         q = self._encode_open_cones(pixels[..., :3] @ self.to_cones.T)
         cones = self._decode_cones(self.inverse_chart(q))
-        return np.concatenate((cones @ np.linalg.inv(self.linear_to_cones).T, pixels[..., 3:]), axis=-1)
+        return np.concatenate((cones @ inverse.T, pixels[..., 3:]), axis=-1)
 
     def appearance_rgb(self, rgba):
         _rgb, appearance = self.analyze_rgb(rgba)

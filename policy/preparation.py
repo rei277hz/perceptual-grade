@@ -14,7 +14,9 @@ class State:
 
 @dataclass(frozen=True)
 class Event:
-    kind: Literal["request", "preparation_preview", "preparation_result"]
+    kind: Literal[
+        "request", "preparation_preview", "preparation_result", "preparation_withdrawn",
+    ]
     signature: Optional[str] = None
     error: Optional[str] = None
 
@@ -29,6 +31,11 @@ class Effects:
 
 def new() -> State:
     return State(None, None)
+
+
+def serial_admission(demanded: bool) -> Literal["prepare", "withdrawn"]:
+    """An obsolete queue entry has no backend outcome, even if demand returns."""
+    return "prepare" if demanded else "withdrawn"
 
 
 def step(state: State, event: Event) -> tuple[State, Effects]:
@@ -62,6 +69,13 @@ def step(state: State, event: Event) -> tuple[State, Effects]:
     if event.signature is None or event.signature != state.running_signature:
         return state, Effects()
 
+    # Demand can return between physical withdrawal and receipt delivery.
+    # No computation failed, so even an equal signature gets its next turn.
+    if event.kind == "preparation_withdrawn":
+        return State(state.desired_signature, state.desired_signature), Effects(
+            prepare_signature=state.desired_signature,
+        )
+
     prepare_signature = (
         state.desired_signature if state.desired_signature != event.signature else None
     )
@@ -76,3 +90,47 @@ def step(state: State, event: Event) -> tuple[State, Effects]:
         result_signature=result_signature,
         error=event.error if result_signature is not None else None,
     )
+
+
+def stage_receipt(same_input: bool, full: bool, preview: bool, failed: bool) -> Optional[str]:
+    """The coordinator and the admitted host queue apply the same replacement rule."""
+    if failed:
+        return "error"
+    if same_input and full and preview:
+        return None
+    return "success"
+
+
+def collect_slot(live: bool, error: bool, preview: bool, progressive: bool) -> Optional[str]:
+    if not live:
+        return None
+    if error:
+        return "error"
+    if preview and not progressive:
+        return None
+    return "success"
+
+
+def successor(scheduled: bool, running: bool, awaiting_publication: bool,
+              frame_pending: bool, current: bool, lane_busy: bool, analysis: bool) -> Optional[str]:
+    """A successor cannot overtake a prior receipt or an unobserved frame."""
+    if not scheduled or running or awaiting_publication or frame_pending:
+        return None
+    if current:
+        return "withdraw"
+    if lane_busy or analysis:
+        return None
+    return "start"
+
+
+def publication_allowed(frame_changing: bool, unevaluated: bool) -> bool:
+    return not frame_changing and not unevaluated
+
+
+def recipient(live: bool, same_state: bool, current: bool, preview: bool, failed: bool) -> Optional[str]:
+    """Recheck at consumption. A displaced decision can only request a new decision."""
+    if not live or not (current or (preview and not failed)):
+        return None
+    if not same_state:
+        return "retry"
+    return "apply"

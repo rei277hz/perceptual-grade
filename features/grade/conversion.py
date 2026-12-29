@@ -4,10 +4,63 @@ from dataclasses import dataclass
 import re
 from typing import Optional
 
+from .policy import conversion as policy
+
 
 _BACKUP_TAG = "_perceptual_grade_conversion_backup"
 _BACKUP_SAFE_TAG = _BACKUP_TAG + "_safe_to_cleanup"
 _NODE_SELECTOR = re.compile(r'''(?:^|\.)(nodes\[(?:-?\d+|"(?:\\.|[^"\\])*"|'(?:\\.|[^'\\])*')\])(?=[.\[])''')
+
+
+def run_conversion(operations, source_present):
+    """Consume synchronous receipts, including removal that raises after deletion."""
+    state, event = policy.new(), policy.Event("begin")
+    failures = []
+    while True:
+        state, effects = policy.step(state, event)
+        action = effects.action
+        if action is None:
+            raise RuntimeError("Grade conversion policy authorized no operation")
+        if action in ("commit", "release", "block"):
+            if action != "commit" and not failures:
+                failures.append(RuntimeError("Grade conversion could not be verified"))
+            try:
+                failures.extend(operations[action](tuple(failures)))
+            except Exception as error:
+                failures.append(error)
+            if action == "commit":
+                for error in failures:
+                    print("Perceptual Grade conversion cleanup failed:", error)
+                return
+            if len(failures) == 1:
+                raise failures[0]
+            raise ExceptionGroup("Grade conversion failed", failures)
+
+        observations = {}
+        failed = False
+        try:
+            observations = operations[action]() or {}
+        except Exception as error:
+            failures.append(error)
+            failed = True
+        try:
+            present = source_present()
+        except Exception as error:
+            failures.append(error)
+            present = None
+        if present is None:
+            failures.append(RuntimeError("Could not confirm Grade source presence"))
+        elif action == "remove":
+            if present and not failed:
+                failures.append(RuntimeError("Blender did not remove the converted Grade node"))
+        elif not present:
+            failures.append(RuntimeError("Grade source disappeared during conversion"))
+        elif not failed:
+            for observation, confirmed in observations.items():
+                if not confirmed:
+                    failures.append(RuntimeError(
+                        f"Grade conversion verification failed: {observation}"))
+        event = policy.Event(action, source_present=present, failed=failed, **observations)
 
 
 def _action_bindings(animation):
@@ -55,6 +108,10 @@ def _node_suffix(path, prefix):
 
 def _remove_conversion_driver(animation, curve):
     animation.drivers.remove(curve)
+
+
+def _restore_conversion_driver(destination, backup):
+    destination.from_existing(src_driver=backup)
 
 
 def _animation_owners(tree):
@@ -133,12 +190,15 @@ class _DriverTarget:
     destination: _TargetState
     node_path: Optional[tuple[str, str]] = None
 
-    def apply(self, node_prefix):
+    def expected(self, node_prefix):
         state = self.destination
         if self.node_path is not None:
             root, suffix = self.node_path
             state = _TargetState(state.id_type, state.owner, root + node_prefix + suffix)
-        state.assign(self.target)
+        return state
+
+    def apply(self, node_prefix):
+        self.expected(node_prefix).assign(self.target)
 
 
 class NodeAnimationConversion:
@@ -305,14 +365,37 @@ class NodeAnimationConversion:
         for target in self._targets():
             target.apply(prefix)
 
+    def matches(self, *, migrated):
+        """Read back the active bindings, surviving paths and driver targets."""
+        prefix = self.replacement.path_from_id()
+        for binding in self._bindings:
+            action = self._copies.get(binding.action.as_pointer(), (None, binding.action))[1]
+            if (binding.owner.action != action
+                    or binding.owner.action_slot != _matching_slot(action, binding.slot)):
+                return False
+        if any(curve.data_path != prefix + suffix for curve, suffix in self._survivors):
+            return False
+        readers = list(self._reader_targets)
+        for driver in self._drivers:
+            curve = self.tree.animation_data.drivers.find(
+                prefix + driver.suffix, index=driver.array_index,
+            )
+            if migrated and driver.remove:
+                if curve is not None:
+                    return False
+                continue
+            if curve is None or curve != driver.curve:
+                return False
+            readers.extend(plan for _index, plan in driver.targets)
+        for plan in readers:
+            target = plan.target
+            if (_TargetState(target.id_type, target.id, target.data_path) != plan.expected(prefix)
+                    or _resolve(target.id, target.data_path) is None):
+                return False
+        return True
+
     def remove_grade_drivers(self):
         """Backup then remove node-owned drivers on converted Grade fields."""
-        # Only the prepared kernel has the replacement's final sockets. Verify
-        # every remapped reader here while the source node can still be restored.
-        for plan in self._targets():
-            target = plan.target
-            if _resolve(target.id, target.data_path) is None:
-                raise RuntimeError(f"Could not resolve converted Grade driver path {target.data_path!r}")
         removable = tuple(driver for driver in self._drivers if driver.remove)
         if self._drivers_removed or not removable:
             return
@@ -324,6 +407,7 @@ class NodeAnimationConversion:
         self._driver_backup = backup
         backup[_BACKUP_TAG] = True
         backup[_BACKUP_SAFE_TAG] = False
+        backup.use_fake_user = True
         drivers = backup.animation_data_create().drivers
         copied = []
         for driver in removable:
@@ -377,25 +461,37 @@ class NodeAnimationConversion:
                 failures.append(error)
 
         if self._drivers_removed and self._driver_backup is not None:
-            try:
-                source_drivers = self._driver_backup.animation_data.drivers
-                destination = animation.drivers
-                for backup in self._driver_backups:
+            for backup in self._driver_backups:
+                try:
+                    destination = animation.drivers
                     if destination.find(backup.data_path, index=backup.array_index) is None:
-                        destination.from_existing(src_driver=backup)
-                for backup in tuple(source_drivers):
-                    source_drivers.remove(backup)
+                        _restore_conversion_driver(destination, backup)
+                except Exception as error:
+                    failures.append(error)
+
+        for driver in self._drivers:
+            try:
+                curve = animation.drivers.find(
+                    self.source_prefix + driver.suffix, index=driver.array_index,
+                )
+                if curve is None:
+                    raise RuntimeError("Grade rollback lost a source driver")
+                for index, plan in driver.targets:
+                    target = curve.driver.variables[index].targets[0]
+                    if _TargetState(target.id_type, target.id, target.data_path) != plan.original:
+                        raise RuntimeError("Grade rollback lost a driver target")
             except Exception as error:
                 failures.append(error)
 
-        self._remove_action_copies(failures)
-        if not failures:
-            if self._driver_backup is not None:
-                self._driver_backup[_BACKUP_SAFE_TAG] = True
-            self._remove_backup(failures)
-            self._clear()
         if failures:
             raise ExceptionGroup("Could not restore Grade node animation", failures)
+
+    def release_rollback(self):
+        """Discard temporary Actions and backup only after verified restoration."""
+        failures = []
+        self._remove_action_copies(failures)
+        failures.extend(self.commit())
+        return tuple(failures)
 
     def commit(self):
         """Release transaction state and discard the temporary driver backup."""
@@ -403,6 +499,7 @@ class NodeAnimationConversion:
         if self._driver_backup is not None:
             try:
                 self._driver_backup[_BACKUP_SAFE_TAG] = True
+                self._driver_backup.use_fake_user = False
             except Exception as error:
                 failures.append(error)
         self._remove_backup(failures)

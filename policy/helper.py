@@ -76,6 +76,18 @@ def close_problem(state: State) -> Optional[str]:
     return None
 
 
+def successor(active: Optional[int], selected: Optional[int], candidate: int,
+              queued: bool) -> Optional[int]:
+    """Retain the first waiting live job while skipping the finishing owner."""
+    if selected is not None or not queued or candidate == active:
+        return selected
+    return candidate
+
+
+def dispatch_allowed(state: State, identity: int, queued: bool) -> bool:
+    return queued and state.phase in ("probing", "ready") and state.active_id == identity
+
+
 def _dispatch_next(state: State, next_id: Optional[int]) -> State:
     return State(state.phase, state.probe_id, next_id,
                  state.error, state.close_requested)

@@ -1,11 +1,11 @@
-"""A02 hue spline, twelve density knots and independent final-hue exposure."""
+"""PG 0.1 hue spline, twelve density knots and independent final-hue exposure."""
 
 from dataclasses import dataclass, replace
 from functools import lru_cache
 import math
 import numpy as np
 
-from . import a02_spec as spec
+from . import pg01_spec as spec
 
 
 ANCHOR_DEGREES = spec.HUE_ANGLES

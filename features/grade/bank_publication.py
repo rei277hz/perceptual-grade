@@ -14,12 +14,14 @@ class PublicationResult:
     errors: tuple[Exception, ...]
 
 
-def run_bank_publication(active_bank, operations, *, admitted, active_valid):
+def run_bank_publication(active_bank, operations, *, admitted, active_valid, current):
     state = policy.new()
     event = policy.Event("begin", active_bank=active_bank,
                          admitted=bool(admitted), active_valid=bool(active_valid))
     failures = []
     while True:
+        if not current():
+            event = policy.Event("superseded")
         state, effects = policy.step(state, event)
         if effects.outcome is not None:
             if effects.outcome == "indeterminate":
@@ -46,12 +48,16 @@ def run_bank_publication(active_bank, operations, *, admitted, active_valid):
             event = policy.Event("selected",
                                  selected_bank=observation.get("selected_bank"),
                                  failed=operation_error is not None)
-        elif action == "deliver":
-            delivered = bool(observation.get("delivered"))
-            if not delivered and operation_error is None:
-                failures.append(RuntimeError("Grade publication delivery was not confirmed"))
-            event = policy.Event("delivered",
-                                 failed=operation_error is not None or not delivered)
+        elif action in ("deliver", "fail_closed"):
+            event = policy.Event(
+                "delivered" if action == "deliver" else "closed",
+                failed=operation_error is not None,
+                complete=observation.get("complete") is True,
+                verified=observation.get("verified") is True,
+            )
+            if operation_error is None and not policy.acknowledged(event):
+                reason = "publication delivery" if action == "deliver" else "failure output"
+                failures.append(RuntimeError(f"Grade {reason} was not confirmed"))
         elif action == "restore_selector":
             restored = observation.get("selected_bank") == effects.bank
             if not restored and operation_error is None:
@@ -59,8 +65,3 @@ def run_bank_publication(active_bank, operations, *, admitted, active_valid):
                     "Grade bank selector restoration was not confirmed"
                 ))
             event = policy.Event("restored")
-        else:
-            confirmed = bool(observation.get("closed"))
-            if not confirmed and operation_error is None:
-                failures.append(RuntimeError("Grade failure output was not confirmed"))
-            event = policy.Event("closed", failed=operation_error is not None or not confirmed)

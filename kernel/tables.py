@@ -1,4 +1,4 @@
-"""Immutable numeric storage for prepared A02 parameter banks."""
+"""Immutable numeric storage for prepared PG 0.1 parameter banks."""
 import numpy as np
 
 TEXTURE_WIDTH = 512

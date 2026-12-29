@@ -2,6 +2,7 @@
 
 from .host.callbacks import HostCallbackRouter
 from .runtime.scheduler import WorkScheduler
+from .policy import application as policy
 
 
 class AddonRuntime:
@@ -13,96 +14,134 @@ class AddonRuntime:
         self.bake = None
         self.timing_recording = None
         self.capture_helper = None
-        self._shutdown_phase = None
+        self._operation = policy.new()
+        self._driving = False
         self._shutdown_retry = self._retry_unregister
         self._retrying_shutdown = False
 
+    @property
+    def _shutdown_phase(self):
+        return self._operation.phase if policy.closing(self._operation) else None
+
     def _scheduler_tick(self):
-        try:
-            if self.grade is not None and self.scheduler.phase != "closed":
+        failed = False
+        if self.grade is not None and self.scheduler.phase != "closed":
+            try:
                 self.grade.observe_scheduled_work()
-            delay = self.scheduler.advance()
-            if self.grade is not None and self.scheduler.phase == "ready":
-                self.grade.collect_viewer_receipts()
+            except Exception as error:
+                failed = True
+                print("Perceptual Grade work observation failed:", error)
+        try:
+            delay = self.scheduler.advance(observation_failed=failed)
         except Exception as error:
             print("Perceptual Grade scheduler failed:", error)
-            return 0.2
+            delay = None
+        if self.grade is not None and self.scheduler.phase == "ready":
+            try:
+                self.grade.collect_viewer_receipts()
+            except Exception as error:
+                print("Perceptual Grade Viewer observation failed:", error)
         if self.scheduler.phase == "closed":
             return None
         return 0.02 if delay is None else max(0.005, min(0.02, delay))
 
     def register(self):
-        from .runtime.capture_helper import CaptureHelperBackend
-        from .features.grade import host as grade
-        from .host import timing_recording
-
-        if (self.grade is not None
-                and (self._shutdown_phase is not None
-                     or self.grade.registration_cleanup_needed())):
+        if (self._shutdown_phase is not None
+                or self.grade is not None and self.grade.registration_cleanup_needed()):
             self.unregister()
-        if self.capture_helper is None:
-            self.capture_helper = CaptureHelperBackend()
-        if self.scheduler.phase == "closed":
-            self.scheduler = WorkScheduler()
-        self.grade = grade
-        try:
-            grade.register(self.callbacks, scheduler=self.scheduler)
-            self.bake = grade.register_bake(self.capture_helper.create_job)
-            grade.register_scope(self.capture_helper.create_job, scheduler=self.scheduler)
-            self.timing_recording = timing_recording
-            timing_recording.register(grade, self.callbacks)
-            self.callbacks.ensure_timer(
-                "application", self._scheduler_timer, first_interval=0.0,
-                persistent=True,
-            )
-        except Exception as startup_error:
-            try:
-                self.unregister()
-            except Exception as cleanup_error:
-                raise ExceptionGroup(
-                    "Extension startup and rollback both failed",
-                    [startup_error, cleanup_error],
-                ) from startup_error
-            raise
+        self._drive("register")
 
     def unregister(self):
-        if self.grade is None:
-            return
-        if self._shutdown_phase is None:
-            self._shutdown_phase = "grade_admission"
+        if self.grade is not None or self._shutdown_phase is not None:
+            self._drive("unregister")
+
+    def _drive(self, event):
+        if self._driving:
+            raise RuntimeError("Extension registration change already in progress")
+        self._driving = True
+        errors = []
         try:
+            self._operation, effects = policy.step(self._operation, policy.Event(event))
+            while effects.action is not None:
+                action = effects.action
+                if action == "schedule_retry":
+                    self._schedule_shutdown_retry(errors[-1])
+                    break
+                if action == "release":
+                    self.grade = self.bake = self.capture_helper = None
+                    break
+                failed = False
+                try:
+                    self._apply(action)
+                except Exception as error:
+                    errors.append(error)
+                    failed = True
+                self._operation, effects = policy.step(
+                    self._operation, policy.Event("receipt", action, failed))
+        finally:
+            self._driving = False
+        if len(errors) == 1:
+            raise errors[0]
+        if errors:
+            raise ExceptionGroup("Extension startup and rollback both failed", errors)
+
+    def _apply(self, action):
+        if action == "grade":
+            from .runtime.capture_helper import CaptureHelperBackend
+            from .features.grade import host as grade
+
+            self.grade = grade
+            if self.capture_helper is None:
+                self.capture_helper = CaptureHelperBackend()
+            if self.scheduler.phase == "closed":
+                self.scheduler = WorkScheduler()
+            grade.register(self.callbacks, scheduler=self.scheduler)
+        elif action == "bake":
+            # Save the cleanup handle before the first fallible registration step.
+            self.bake = self.grade.bake_controller_handle()
+            self.grade.register_bake(self.capture_helper.create_job)
+        elif action == "scope":
+            self.grade.register_scope(self.capture_helper.create_job, scheduler=self.scheduler)
+        elif action == "timing":
+            from .host import timing_recording
+
+            self.timing_recording = timing_recording
+            timing_recording.register(self.grade, self.callbacks)
+        elif action == "timer":
+            self.callbacks.ensure_timer("application", self._scheduler_timer,
+                                        first_interval=0.0, persistent=True)
+        elif action == "grade_admission":
+            if self.timing_recording is not None:
+                self.timing_recording.unregister(self.callbacks)
+                self.timing_recording = None
+            if self.grade is not None:
+                self.grade.close_admission()
+        elif action == "bake_begin":
+            if self.bake is not None:
+                self.bake.begin_shutdown()
+        elif action == "vectorscope_begin":
             from .features.vectorscope import ui as vectorscope
 
-            if self._shutdown_phase == "grade_admission":
-                if self.timing_recording is not None:
-                    self.timing_recording.unregister(self.callbacks)
-                    self.timing_recording = None
-                self.grade.close_admission()
-                self._shutdown_phase = "bake_begin"
-            if self._shutdown_phase == "bake_begin":
-                if self.bake is not None:
-                    self.bake.begin_shutdown()
-                self._shutdown_phase = "vectorscope_begin"
-            if self._shutdown_phase == "vectorscope_begin":
-                vectorscope.begin_shutdown()
-                self.scheduler.close()
-                self._shutdown_phase = "capture_retirement"
-            if self._shutdown_phase == "capture_retirement":
-                if self.capture_helper is not None:
-                    self.capture_helper.close()
-                self._shutdown_phase = "bake_finish"
-            if self._shutdown_phase == "bake_finish":
-                if self.bake is not None:
-                    self.bake.finish_shutdown()
-                self._shutdown_phase = "vectorscope_finish"
-            if self._shutdown_phase == "vectorscope_finish":
-                vectorscope.finish_shutdown()
-                self._shutdown_phase = "feature_teardown"
-        except Exception as error:
-            self._schedule_shutdown_retry(error)
-            raise
+            vectorscope.begin_shutdown()
+            self.scheduler.close()
+        elif action == "capture_retirement":
+            if self.capture_helper is not None:
+                self.capture_helper.close()
+        elif action == "bake_finish":
+            if self.bake is not None:
+                self.bake.finish_shutdown()
+        elif action == "vectorscope_finish":
+            from .features.vectorscope import ui as vectorscope
 
-        self.capture_helper = None
+            vectorscope.finish_shutdown()
+        elif action == "feature_teardown":
+            self._teardown()
+        else:
+            raise RuntimeError(f"Unknown application action {action}")
+
+    def _teardown(self):
+        from .features.vectorscope import ui as vectorscope
+
         errors = []
         try:
             self.callbacks.unregister_timer("application", self._scheduler_timer)
@@ -118,7 +157,8 @@ class AddonRuntime:
             except Exception as error:
                 errors.append(error)
         try:
-            self.grade.unregister()
+            if self.grade is not None:
+                self.grade.unregister()
         except Exception as error:
             errors.append(error)
         if not self._retrying_shutdown:
@@ -127,16 +167,9 @@ class AddonRuntime:
             except Exception as error:
                 errors.append(error)
         if len(errors) == 1:
-            failure = errors[0]
-        elif errors:
-            failure = ExceptionGroup("Extension teardown failed", errors)
-        else:
-            self.grade = None
-            self.bake = None
-            self._shutdown_phase = None
-            return
-        self._schedule_shutdown_retry(failure)
-        raise failure
+            raise errors[0]
+        if errors:
+            raise ExceptionGroup("Extension teardown failed", errors)
 
     def _schedule_shutdown_retry(self, failure):
         try:
@@ -153,7 +186,7 @@ class AddonRuntime:
     def _retry_unregister(self):
         self._retrying_shutdown = True
         try:
-            self.unregister()
+            self._drive("retry")
         except Exception as error:
             print("Perceptual Grade extension shutdown failed:", error)
             return 0.1

@@ -10,6 +10,8 @@ from ...runtime.capture_host import (
     compositor_root, configure_linear, disable_file_outputs, open_snapshot,
 )
 from ...runtime.capture_images import route_datablock
+from ...runtime.capture_graph import identity
+from ...runtime.publication import PublicationDeferred
 
 
 MAX_CAPTURE_EDGE = 512
@@ -313,7 +315,7 @@ def _raw_compositor_image(route, scene):
     return image
 
 
-def capture_loaded_image(route):
+def capture_loaded_image(route, *, input_identities):
     """Read a bounded, already loaded input without freezing a scene snapshot."""
     import bpy
 
@@ -325,6 +327,8 @@ def capture_loaded_image(route):
     image = _raw_compositor_image(route, scene)
     if image is None or not image.has_data:
         return None
+    if identity(image) not in input_identities:
+        raise PublicationDeferred("The connected Image changed during Gizmo readback")
     width, height = image.size
     if not (0 < width <= MAX_CAPTURE_EDGE and 0 < height <= MAX_CAPTURE_EDGE):
         return None

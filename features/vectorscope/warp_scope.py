@@ -2,7 +2,7 @@
 
 import numpy as np
 
-from ...kernel.a02_spec import TONING_J
+from ...kernel.pg01_spec import TONING_J
 from . import analysis, appearance_scope
 
 
@@ -10,7 +10,7 @@ TONES = ("S", "LM", "M", "W", "H", "All")
 
 
 def analyze(final_rgb, appearance, space, *, size=analysis.SIZE):
-    """Return immutable S/LM/M/W/H/All traces in compressed a/b saturation space."""
+    """Return immutable S/LM/M/W/H/All traces on the modCAM16 saturation disk."""
     rgb = np.asarray(final_rgb, dtype=np.float64)
     cam = np.asarray(appearance, dtype=np.float64)
     if rgb.ndim != 3 or rgb.shape[-1] != 3 or min(rgb.shape[:2]) < 1:

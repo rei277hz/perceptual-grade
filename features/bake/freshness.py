@@ -10,6 +10,8 @@ from dataclasses import dataclass
 import json
 from typing import Optional
 
+from .policy import bake as policy
+
 
 RECEIPT_SCHEMA = 1
 
@@ -49,10 +51,13 @@ class BakeReceipt:
 
 def source_key(value):
     value = getattr(value, "original", value)
+    if value is None:
+        raise ValueError("Missing Bake source")
     uid = getattr(value, "session_uid", None)
     if uid is None:
-        pointer = getattr(value, "as_pointer", None)
-        uid = pointer() if pointer is not None else id(value)
+        uid = value.as_pointer()
+        if not uid:
+            raise ValueError("Invalid Bake source")
     return type(value).__name__, int(uid)
 
 
@@ -87,7 +92,10 @@ class BakeSources:
         return tuple(sorted(facts.values()))
 
     def bind(self, node_key, dependencies):
-        snapshot = self.snapshot(dependencies)
+        return self.bind_snapshot(node_key, self.snapshot(dependencies))
+
+    def bind_snapshot(self, node_key, snapshot):
+        """Restore a binding without sampling newer generations or dirty flags."""
         # Do not retire/recreate shared generations while replacing a binding.
         previous = self.bindings.get(node_key, ())
         self.bindings[node_key] = snapshot
@@ -107,42 +115,43 @@ class BakeSources:
                    for key, generation, _dirty in snapshot)
 
     def changed(self, node_key, dependencies):
-        baseline = self.bindings.get(node_key)
-        if baseline is None:
-            return False
-        current = self.snapshot(dependencies)
-        if tuple((key, generation) for key, generation, _dirty in current) != tuple(
-                (key, generation) for key, generation, _dirty in baseline):
-            return True
-        return any(dirty and not old_dirty
-                   for (_, _, dirty), (_, _, old_dirty) in zip(current, baseline))
+        return self._input_change(node_key, dependencies, same_route=False) is not None
 
-    def source_changed(self, node_key, dependencies):
-        """Detect changes to retained source IDs without treating rerouting as edits."""
+    def source_changed(self, node_key, dependencies, *, same_route=False):
+        return self._input_change(node_key, dependencies, same_route) == "source"
+
+    def _input_change(self, node_key, dependencies, same_route):
         baseline = self.bindings.get(node_key)
         if baseline is None:
-            return False
+            return None
         previous = {key: (generation, dirty)
                     for key, generation, dirty in baseline}
         current = self.snapshot(dependencies)
-        return any(
-            key in previous and (
-                generation != previous[key][0]
-                or (dirty and not previous[key][1])
-            )
-            for key, generation, dirty in current
+        return policy.input_change(
+            same_ids=previous.keys() == {key for key, _, _ in current},
+            same_route=same_route,
+            revised=any(generation != previous[key][0]
+                        for key, generation, _ in current if key in previous),
+            became_dirty=any(dirty and not previous[key][1]
+                             for key, _, dirty in current if key in previous),
         )
 
-    def invalidate(self, dependencies):
+    def invalidate(self, dependencies, *, complete=True):
         keys = set()
         for value in dependencies:
             try:
-                keys.add(source_key(value))
+                key = source_key(value)
             except (AttributeError, ReferenceError, RuntimeError, TypeError, ValueError):
-                continue
-        affected = set()
-        for key in keys:
+                complete = False
+                break
             if key in self.readers:
-                self.generations[key] = self.generations.get(key, 0) + 1
-                affected.update(self.readers[key])
+                keys.add(key)
+        scope = policy.invalidation_scope(complete, bool(keys))
+        if scope is None:
+            return set()
+        targets = self.readers if scope == "all" else keys
+        affected = set()
+        for key in targets:
+            self.generations[key] = self.generations.get(key, 0) + 1
+            affected.update(self.readers[key])
         return affected

@@ -18,6 +18,8 @@ from .. import localization
 from ..features.vectorscope import editor, ui as scope_ui
 from ..runtime import timing_recording
 from ..runtime import compositor_probe
+from ..runtime.publication import PublicationDeferred
+from ..policy import compositor_probe as probe_policy
 from ..runtime.compositor_effects import compositor_occurrences
 
 
@@ -25,7 +27,6 @@ _grade = None
 _pending = None
 _draw_handle = None
 _restore_observers = ()
-_timing_handlers = ()
 _callbacks = None
 _probe_controller = None
 
@@ -320,7 +321,7 @@ class _CompositorBranchProbe:
         self.scene = context.scene
         self.node = node
         self.recording = recording
-        self.state = compositor_probe.ProbeState()
+        self.state = probe_policy.new()
         self.original_frame = int(self.scene.frame_current)
         self.original_subframe = float(self.scene.frame_subframe)
         self.original_range = (
@@ -349,20 +350,19 @@ class _CompositorBranchProbe:
         )
         self.current_phase = None
         self.current_phase_index = None
-        self.setup_stage = None
         self.current_graph_hash = None
         self.wrapper_lease = None
         self.wait_started_ns = 0
         self.playback_requested = False
-        self.phase_started_playback = False
-        self.cancel_reason = None
         self.finished = False
         self._effects = []
         self.timer = self.tick
 
     def start(self):
         self._transition("start")
-        _callbacks.ensure_timer("timing_recording", self.timer, first_interval=0.05)
+        # A blocked load_pre must keep a consumer for post-load cleanup.
+        _callbacks.ensure_timer("timing_recording", self.timer, first_interval=0.05,
+                                persistent=True)
 
     def frame_context(self, scene):
         if self.current_phase is None or scene.as_pointer() != self.scene.as_pointer():
@@ -379,18 +379,37 @@ class _CompositorBranchProbe:
             "probe_disconnected_branch": self.current_phase["disconnect_branch"],
         }
 
-    def _transition(self, name, reason=None, pending_evaluations=0):
-        transition = compositor_probe.step(
-            self.state,
-            compositor_probe.ProbeEvent(
-                name, reason=reason, pending_evaluations=pending_evaluations,
-            ),
-        )
-        self.state = transition.state
-        if name in {"cancel", "failure"}:
+    def _transition(self, name, **facts):
+        self.state, effect = probe_policy.step(self.state, probe_policy.Event(name, **facts))
+        if name in {"cancel", "failure", "displaced", "retry_finalize"}:
             self._effects.clear()
-        self._effects.extend(transition.effects)
-        return transition.effects
+        if effect.action is not None:
+            self._effects.append(effect.action)
+
+    def _scene_displaced(self):
+        try:
+            return not self.recording.matches_scene(self.scene.as_pointer())
+        except ReferenceError:
+            return True
+
+    def _wrapper_displaced(self):
+        try:
+            return (not self.recording.matches_node(self.node.as_pointer())
+                    or self.node.node_tree != self.wrapper)
+        except ReferenceError:
+            return True
+
+    def after_lifecycle_change(self, *, replaced_file=False):
+        if self.state.status in {"complete", "displaced"}:
+            self._transition("retry_finalize")
+        elif replaced_file or self._scene_displaced():
+            # A successful load replaces all Main data. Do not inspect the old RNA.
+            self._transition("displaced", displaced=True, reason=self.state.reason)
+        else:
+            # Failed loads and in-place undo may preserve the original scene.
+            # Its frame and range still require a verified restoration.
+            return
+        self._consume_effects(forced=True)
 
     def _is_playing(self):
         try:
@@ -405,31 +424,27 @@ class _CompositorBranchProbe:
             bpy.ops.screen.animation_play()
 
     def _restore_links(self):
-        errors = []
-        allowed_sources = {source for source, _target in self.branch_links}
-        original = {(source.as_pointer(), target.as_pointer())
-                    for source, target in self.original_links}
-        for source, target in self.branch_links:
-            incoming = tuple(link for link in self.tree.links if link.to_socket == target)
-            expected = (source.as_pointer(), target.as_pointer()) in original
-            conflict = False
-            for link in incoming:
-                if link.from_socket not in allowed_sources:
-                    errors.append(f"Input {target.name} was connected by another edit")
-                    conflict = True
-                elif not expected or link.from_socket != source:
-                    try:
-                        self.tree.links.remove(link)
-                    except (ReferenceError, RuntimeError, TypeError) as error:
-                        errors.append(str(error))
-            if (expected and not conflict
-                    and not any(link.from_socket == source for link in incoming)):
-                try:
-                    self.tree.links.new(source, target)
-                except (ReferenceError, RuntimeError, TypeError) as error:
-                    errors.append(str(error))
-        if errors:
-            raise RuntimeError("; ".join(errors))
+        for branch, pair in zip(("live", "baked"), self.branch_links):
+            if pair in self.original_links:
+                self._connect_input(branch)
+            else:
+                self._remove_inactive_input(branch)
+
+    def _links_match(self, expected):
+        return all(
+            tuple(link.from_socket for link in self.tree.links if link.to_socket == target)
+            == ((source,) if (source, target) in expected else ())
+            for source, target in self.branch_links
+        )
+
+    def _mode_matches(self, use_bake):
+        return (bool(self.node.pg_use_bake) == use_bake
+                and bool(self.selector.inputs["Switch"].default_value) == use_bake
+                and _grade._effective_output_bound(self.node))
+
+    def _preview_includes_wrapper(self):
+        trees, _images = _compositor_graph_ids(self.scene, mode="preview")
+        return self.wrapper.as_pointer() in trees
 
     def _connect_input(self, branch):
         source, target = self.branch_links[0 if branch == "live" else 1]
@@ -453,55 +468,51 @@ class _CompositorBranchProbe:
         if incoming:
             self.tree.links.remove(incoming[0])
 
-    def _configure_phase(self):
-        if _grade._grade_resources.gate.blocked():
-            return False
+    def _configure_phase(self, action):
         if self.recording.pending_compositor_evaluations():
-            return False
-        if self.current_phase_index != self.state.phase_index:
-            if self.current_phase is not None:
-                self.recording.finish_probe_phase("completed")
-            self.current_phase_index = self.state.phase_index
-            self.current_phase = compositor_probe.phase(self.current_phase_index)
-            self.setup_stage = "release_phase_lease"
-
-        branch = self.current_phase["disconnect_branch"]
-        if self.setup_stage == "release_phase_lease":
-            self._release_wrapper_lease()
-            self._grade_request_evaluation()
-            self.setup_stage = "wait_for_links"
-            return False
-        if self.setup_stage == "wait_for_links":
-            if not self._compositor_is_quiet():
-                return False
-            _grade._bake.set_mode(self.node, self.current_phase["use_bake"])
-            self._grade_request_evaluation()
-            self.setup_stage = "wait_for_mode"
-            return False
-        if self.setup_stage == "wait_for_mode":
-            if not self._compositor_is_quiet():
-                return False
-            if branch is not None:
-                selected_branch = "baked" if branch == "live" else "live"
-                self._connect_input(selected_branch)
-                input_name = "Off" if branch == "live" else "On"
-                self.wrapper_lease = _grade._acquire_compositor_probe_wrapper_lease(
-                    self.node, self.tree, input_name,
-                )
-                self._remove_inactive_input(branch)
+            return None
+        if action != "reset_links" and not self._compositor_is_quiet():
+            return None
+        with _grade._grade_resources.gate.graph_commit():
+            if self._wrapper_displaced() or not self._preview_includes_wrapper():
+                raise RuntimeError("The compositor preview no longer includes this probe's wrapper")
+            if action == "reset_links":
+                if self.current_phase_index != self.state.phase_index:
+                    if self.current_phase is not None:
+                        self.recording.finish_probe_phase("completed")
+                    self.current_phase_index = self.state.phase_index
+                    self.current_phase = compositor_probe.phase(self.current_phase_index)
+                # Until the selector switches, disconnecting its active input
+                # would invalidate the wrapper and cause Grade to replace it.
+                self._connect_input("live")
+                self._connect_input("baked")
+                if not self._links_match(self.branch_links):
+                    raise RuntimeError("The compositor probe could not reset both inputs")
+                self._release_wrapper_lease()
                 self._grade_request_evaluation()
-                self.setup_stage = "wait_for_branch"
-                return False
-            self._connect_input("live")
-            self._connect_input("baked")
-            self._grade_request_evaluation()
-            self.setup_stage = "wait_for_branch"
-            return False
-        if self.setup_stage == "wait_for_branch":
-            if not self._compositor_is_quiet():
-                return False
-            self.setup_stage = "ready"
+                return "links"
+            if action == "select_mode":
+                _grade._bake.set_mode(self.node, self.current_phase["use_bake"], admitted=True)
+                self._grade_request_evaluation()
+                return "selected"
+            if action == "connect_branch":
+                branch = self.current_phase["disconnect_branch"]
+                if not self._mode_matches(self.current_phase["use_bake"]):
+                    raise RuntimeError("Probe mode changed during setup")
+                if branch is not None:
+                    self._connect_input("baked" if branch == "live" else "live")
+                    self._remove_inactive_input(branch)
+                else:
+                    self._connect_input("live")
+                    self._connect_input("baked")
+                self.wrapper_lease = _grade._acquire_compositor_probe_wrapper_lease(
+                    self.node, self.tree)
+                self._grade_request_evaluation()
+                return "connected"
+            self._set_range()
+            return "configured"
 
+    def _set_range(self):
         frame_start = self.original_frame
         frame_end = frame_start + compositor_probe.FRAMES_PER_PHASE - 1
         self.scene.frame_start = frame_start
@@ -513,7 +524,7 @@ class _CompositorBranchProbe:
             pass_index=self.current_phase["pass_index"],
             condition=self.current_phase["condition"],
             use_bake=self.current_phase["use_bake"],
-            disconnect_branch=branch,
+            disconnect_branch=self.current_phase["disconnect_branch"],
             start_frame=frame_start,
             frame_count=compositor_probe.FRAMES_PER_PHASE,
             warmup_frames=compositor_probe.WARMUP_FRAMES,
@@ -535,9 +546,6 @@ class _CompositorBranchProbe:
         )
         self.wait_started_ns = monotonic_ns()
         self.playback_requested = False
-        self.phase_started_playback = False
-        self.setup_stage = None
-        return True
 
     def _grade_request_evaluation(self):
         snapshot = _compositor_graph_snapshot(self.scene)
@@ -560,13 +568,17 @@ class _CompositorBranchProbe:
         return quiet_for >= self.QUIET_INTERVAL_NS
 
     def _start_playback(self):
-        if self.recording.pending_compositor_evaluations():
+        if not self._compositor_is_quiet():
             return False
-        quiet_for = self.recording.compositor_quiet_for_ns()
-        if quiet_for is None:
-            quiet_for = monotonic_ns() - self.wait_started_ns
-        if quiet_for < self.QUIET_INTERVAL_NS:
-            return False
+        # A frame change can run arbitrary handlers after the setup receipts.
+        expected = tuple(pair for branch, pair in zip(("live", "baked"), self.branch_links)
+                         if branch != self.current_phase["disconnect_branch"])
+        if self._wrapper_displaced() or not self._preview_includes_wrapper():
+            raise RuntimeError("Compositor probe wrapper changed before playback")
+        if not self._mode_matches(self.current_phase["use_bake"]):
+            raise RuntimeError("Compositor probe mode changed before playback")
+        if not self._links_match(expected):
+            raise RuntimeError("Compositor probe branch links changed before playback")
         self._toggle_playback()
         self.playback_requested = True
         self.wait_started_ns = monotonic_ns()
@@ -576,7 +588,6 @@ class _CompositorBranchProbe:
         if (self.finished or scene.as_pointer() != self.scene.as_pointer()
                 or self.state.status != "starting"):
             return
-        self.phase_started_playback = True
         self._transition("playback_started")
 
     def frame_observed(self, scene):
@@ -606,9 +617,8 @@ class _CompositorBranchProbe:
             self.request_cancel("external_graph_change")
 
     def request_cancel(self, reason="user"):
-        if self.finished:
+        if self.finished or self.state.status in {"complete", "displaced"}:
             return
-        self.cancel_reason = reason
         try:
             self.recording.emit("probe_cancel_requested", reason=reason,
                                 phase_index=self.state.phase_index)
@@ -618,90 +628,71 @@ class _CompositorBranchProbe:
         self.wait_started_ns = monotonic_ns()
 
     def _restore(self):
-        errors = []
-        try:
-            if self.node.as_pointer():
-                _grade._bake.set_mode(self.node, self.original_use_bake)
-        except Exception as error:
-            errors.append(f"bake mode: {error}")
-        try:
-            self._restore_links()
-        except Exception as error:
-            errors.append(f"wrapper links: {error}")
-        finally:
-            try:
-                self._release_wrapper_lease()
-            except Exception as error:
-                errors.append(f"wrapper lease: {error}")
-        try:
-            (self.scene.frame_start, self.scene.frame_end, self.scene.use_preview_range,
-             self.scene.frame_preview_start, self.scene.frame_preview_end) = self.original_range
-            self.scene.frame_set(self.original_frame, subframe=self.original_subframe)
-            _grade._request_compositor_evaluation(self.scene)
-        except Exception as error:
-            errors.append(f"scene frame and range: {error}")
-        return errors
+        with _grade._grade_resources.gate.graph_commit():
+            if not self._wrapper_displaced():
+                self._connect_input("live")
+                self._connect_input("baked")
+                _grade._bake.set_mode(self.node, self.original_use_bake, admitted=True)
+                if not self._wrapper_displaced() and self._mode_matches(self.original_use_bake):
+                    self._restore_links()
+            scene = self.scene
+            (scene.frame_start, scene.frame_end, scene.use_preview_range,
+             scene.frame_preview_start, scene.frame_preview_end) = self.original_range
+            scene.frame_set(self.original_frame, subframe=self.original_subframe)
+            restored = (scene.frame_start, scene.frame_end, scene.use_preview_range,
+                        scene.frame_preview_start, scene.frame_preview_end)
+            frame_matches = (restored == self.original_range
+                             and scene.frame_current == self.original_frame
+                             and abs(scene.frame_subframe - self.original_subframe) < 1e-6)
+            stopped = not self._is_playing()
+            if self._wrapper_displaced():
+                if not (frame_matches and stopped):
+                    raise RuntimeError("Could not restore the probe's scene after wrapper replacement")
+                return "displaced"
+            action = probe_policy.restore_action(
+                self._links_match(self.original_links), self._mode_matches(self.original_use_bake),
+                frame_matches, stopped)
+            if action != "release":
+                raise RuntimeError("Could not verify the original compositor probe state")
+            if self._preview_includes_wrapper():
+                _grade._request_compositor_evaluation(scene)
+            self._release_wrapper_lease()
+        return "restored"
 
-    def _finalize(self, reason):
+    def _finalize(self, *, forced, displaced):
         global _probe_controller
-        if self.finished:
-            return None
-        self.finished = True
-        try:
-            _callbacks.unregister_timer("timing_recording", self.timer)
-        except (AttributeError, ReferenceError, RuntimeError, ValueError):
-            pass
+        reason = self.state.reason or ("owner_displaced" if displaced else "probe_complete")
+        _detach_observers()
+        _callbacks.unregister_timer("timing_recording", self.timer)
+        # Once the timer has been removed, cleanup has no further consumer.
         try:
             self.recording.emit("compositor_probe_finished", reason=reason,
-                                phases_completed=len(self.recording._probe_phase_events))
+                                phases_completed=len(self.recording._probe_phase_events),
+                                forced_cleanup=forced, owner_displaced=displaced)
+        except Exception as error:
+            print("Perceptual Grade probe completion could not be recorded:", error)
+        try:
+            _finish_recording(reason)
         finally:
+            self.finished = True
             _probe_controller = None
-            _stop_recording(reason)
-        return None
 
-    def force_cleanup(self, reason):
+    def force_cleanup(self, reason, *, lifecycle=False):
+        """Synchronous teardown consumes the same stop, drain and restore effects."""
         if self.finished:
-            return []
-        self.finished = True
-        errors = []
-        try:
-            if self._is_playing():
-                self._toggle_playback()
-        except Exception as error:
-            errors.append(f"stop playback: {error}")
-        try:
-            self.recording.finish_probe_phase(reason)
-        except Exception as error:
-            errors.append(f"finish phase: {error}")
-        errors.extend(self._restore())
-        snapshot = None
-        try:
-            snapshot = _compositor_graph_snapshot(self.scene)
-        except Exception as error:
-            errors.append(f"snapshot restored graph: {error}")
-        try:
-            self.recording.emit("probe_restoration", reason=reason,
-                                errors=errors,
-                                restored_frame=self.scene.frame_current)
-            if snapshot is not None:
-                self.recording.graph_snapshot(
-                    snapshot, "probe_restore",
-                    frame=int(self.scene.frame_current),
-                    subframe=float(self.scene.frame_subframe), playback=False,
-                    **_compositor_bake_state(self.node),
-                )
-        except Exception:
-            pass
-        try:
-            self.recording.emit("compositor_probe_finished", reason=reason,
-                                restoration_errors=errors, forced_cleanup=True)
-        except Exception:
-            pass
-        try:
-            _callbacks.unregister_timer("timing_recording", self.timer)
-        except (AttributeError, ReferenceError, RuntimeError, ValueError):
-            pass
-        return errors
+            return
+        if self.state.status in {"complete", "displaced"}:
+            self._transition("retry_finalize")
+        else:
+            self._transition("cancel", reason=reason)
+        self._consume_effects(forced=True)
+        if self.state.status == "stopping" and not self._is_playing():
+            self._transition("playback_stopped")
+        if self.state.status == "draining":
+            self._transition("drain", pending_evaluations=self.recording.pending_compositor_evaluations())
+        self._consume_effects(forced=True)
+        if not self.finished and not lifecycle:
+            raise RuntimeError("Compositor probe still owns pending scene restoration")
 
     def _fail(self, error):
         try:
@@ -711,20 +702,27 @@ class _CompositorBranchProbe:
         except Exception:
             pass
         finally:
-            self._transition("failure", reason="probe_error")
+            if self.state.status in {"complete", "displaced"}:
+                self._transition("retry_finalize")
+            else:
+                self._transition("failure", reason="probe_error")
             self.wait_started_ns = monotonic_ns()
 
     def tick(self):
         if self.finished:
             return None
         try:
+            if self.state.status not in {"complete", "displaced"}:
+                if self._scene_displaced():
+                    self._transition("displaced", displaced=True, reason="scene_replaced")
+                elif self.state.reason is None and self._wrapper_displaced():
+                    self.request_cancel("wrapper_replaced")
             self._consume_effects()
             if self.finished:
                 return None
             if self.state.status == "starting":
                 if self._is_playing():
-                    if not self.phase_started_playback:
-                        self.playback_started(self.scene)
+                    self.playback_started(self.scene)
                 elif (self.playback_requested
                       and monotonic_ns() - self.wait_started_ns > 2_000_000_000):
                     self._transition("failure", reason="playback_start_timeout")
@@ -740,31 +738,31 @@ class _CompositorBranchProbe:
                     self._transition("playback_stopped")
                     self.wait_started_ns = monotonic_ns()
             elif self.state.status == "draining":
-                if self.recording.pending_compositor_evaluations():
-                    return 0.05
-                quiet_for = self.recording.compositor_quiet_for_ns()
-                if quiet_for is None:
-                    quiet_for = monotonic_ns() - self.wait_started_ns
-                if quiet_for < self.QUIET_INTERVAL_NS:
+                if not self._compositor_is_quiet():
                     return 0.05
                 self._transition("drain", pending_evaluations=0)
             self._consume_effects()
-            if self.state.status == "complete":
-                return None
-            return 0.05
+            return None if self.finished else 0.05
         except Exception as error:
             self._fail(error)
             return 0.05
 
-    def _consume_effects(self):
+    def _consume_effects(self, *, forced=False):
         while self._effects and not self.finished:
             effect = self._effects.pop(0)
             try:
-                if effect == "configure_phase":
-                    if not self._configure_phase():
+                if effect in ("reset_links", "select_mode", "connect_branch", "set_range"):
+                    prior = self.state
+                    try:
+                        receipt = self._configure_phase(effect)
+                    except PublicationDeferred:
+                        receipt = None
+                    if prior is not self.state:
+                        return
+                    if receipt is None:
                         self._effects.insert(0, effect)
                         return
-                    self._transition("configured")
+                    self._transition(receipt)
                 elif effect == "start_playback":
                     if not self._start_playback():
                         self._effects.insert(0, effect)
@@ -777,20 +775,24 @@ class _CompositorBranchProbe:
                 elif effect == "restore":
                     reason = self.state.reason or "probe_complete"
                     errors = []
-                    try:
-                        if self.recording.pending_compositor_evaluations():
-                            self._effects.insert(0, effect)
-                            return
-                    except Exception as error:
-                        errors.append(f"pending compositor evaluations: {error}")
+                    if self.recording.pending_compositor_evaluations():
+                        self._effects.insert(0, effect)
+                        return
                     try:
                         self.recording.finish_probe_phase(
                             "completed" if reason == "probe_complete" else reason,
                         )
                     except Exception as error:
                         errors.append(f"finish phase: {error}")
+                    restored = False
                     try:
-                        errors.extend(self._restore())
+                        if self._restore() == "displaced":
+                            self._transition("displaced", reason="wrapper_replaced", displaced=True)
+                            continue
+                        restored = True
+                    except PublicationDeferred:
+                        self._effects.insert(0, effect)
+                        return
                     except Exception as error:
                         errors.append(f"restore scene state: {error}")
                     snapshot = None
@@ -811,13 +813,14 @@ class _CompositorBranchProbe:
                             )
                     except Exception as error:
                         errors.append(f"record restoration: {error}")
-                    if errors:
+                    if not restored:
                         self._transition("restore_failed", reason="probe_restoration_failed")
-                    else:
-                        self._transition("restored")
-                elif effect == "finalize":
-                    reason = self.state.reason or "probe_complete"
-                    self._finalize(reason)
+                        return
+                    self._transition("restored")
+                elif effect in {"finalize", "discard"}:
+                    if effect == "discard":
+                        self._release_wrapper_lease()
+                    self._finalize(forced=forced, displaced=effect == "discard")
             except Exception as error:
                 self._fail(error)
                 return
@@ -875,7 +878,7 @@ def _start_recording(context, node, area, region):
 
 
 def _start_compositor_recording(context, node, *, recording_type="compositor_playback"):
-    global _timing_handlers, _restore_observers
+    global _restore_observers
     key = editor.key(context.window, context.area)
     source = _grade._source_for(node, _grade._working_space())
     environment = _compositor_environment(context)
@@ -1175,34 +1178,41 @@ def _start_compositor_recording(context, node, *, recording_type="compositor_pla
     timing_recording.start(recording)
     preparation.on_event = observe_preparation
     _restore_observers = ((preparation, "on_event", observe_preparation, old_preparation),)
-    _timing_handlers = handlers
-    for handler, callback in handlers:
-        handler.append(callback)
+    try:
+        _callbacks.register_handlers("timing_observers", handlers)
+    except Exception:
+        _stop_recording("registration_failed")
+        raise
     return recording
 
 
-def _stop_recording(reason):
-    global _draw_handle, _restore_observers, _timing_handlers, _pending, _probe_controller
+def _stop_recording(reason, *, lifecycle=False):
     if _probe_controller is not None:
-        controller = _probe_controller
-        _probe_controller = None
-        controller.force_cleanup(reason)
+        _probe_controller.force_cleanup(reason, lifecycle=lifecycle)
+        return
+    _detach_observers()
+    _finish_recording(reason)
+
+
+def _finish_recording(reason):
+    global _pending
     report = timing_recording.stop(reason)
     if report is not None:
         _pending = report
+
+
+def _detach_observers():
+    global _draw_handle, _restore_observers
     for owner, attr, observer, previous in _restore_observers:
         if getattr(owner, attr) is observer:
             setattr(owner, attr, previous)
     _restore_observers = ()
-    for handler, callback in _timing_handlers:
-        try:
-            handler.remove(callback)
-        except ValueError:
-            pass
-    _timing_handlers = ()
+    errors = _callbacks.unregister_handlers("timing_observers") if _callbacks is not None else ()
     if _draw_handle is not None:
         bpy.types.SpaceView3D.draw_handler_remove(_draw_handle, "WINDOW")
         _draw_handle = None
+    if errors:
+        raise ExceptionGroup("Timing observer teardown failed", list(errors))
 
 
 def _pick_file(operator, context):
@@ -1442,7 +1452,25 @@ _CLASSES = (PG_OT_start_timing_recording, PG_OT_start_compositor_probe,
 
 @persistent
 def _load_pre(_filepath):
-    _stop_recording("file_load")
+    _stop_recording("file_load", lifecycle=True)
+
+
+@persistent
+def _load_post(_filepath):
+    if _probe_controller is not None:
+        _probe_controller.after_lifecycle_change(replaced_file=True)
+
+
+@persistent
+def _undo_redo_pre(*_args):
+    if _probe_controller is not None:
+        _stop_recording("undo_redo", lifecycle=True)
+
+
+@persistent
+def _check_probe_owner(*_args):
+    if _probe_controller is not None:
+        _probe_controller.after_lifecycle_change()
 
 
 def register(grade, callbacks):
@@ -1452,7 +1480,15 @@ def register(grade, callbacks):
     for cls in _CLASSES:
         if not cls.is_registered:
             bpy.utils.register_class(cls)
-    callbacks.register_handlers("timing_recording", ((bpy.app.handlers.load_pre, _load_pre),))
+    callbacks.register_handlers("timing_recording", (
+        (bpy.app.handlers.load_pre, _load_pre),
+        (bpy.app.handlers.load_post, _load_post),
+        (bpy.app.handlers.load_post_fail, _check_probe_owner),
+        (bpy.app.handlers.undo_pre, _undo_redo_pre),
+        (bpy.app.handlers.redo_pre, _undo_redo_pre),
+        (bpy.app.handlers.undo_post, _check_probe_owner),
+        (bpy.app.handlers.redo_post, _check_probe_owner),
+    ))
 
 
 def unregister(callbacks):

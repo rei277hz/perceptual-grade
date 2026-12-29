@@ -7,7 +7,8 @@ import numpy as np
 
 from ...color_core.linear import rgb_to_xyz
 from ...color_core.modcam16 import encode_cones, signed_hk
-from ...kernel.prepare import prepare_linear, saturation_position
+from ...kernel.pg01_spec import SATURATION_PIVOT
+from ...kernel.prepare import prepare_linear
 from .analysis import normalize_histogram, splat_components
 
 
@@ -26,6 +27,36 @@ _FULL_HUE_SATURATION = .04
 class AppearanceScope:
     rgba: np.ndarray
     peak_j: float
+
+
+@dataclass(frozen=True, eq=False)
+class AppearanceFeatures:
+    """Shared finite appearance samples for Tone histogram and distribution."""
+    shape: tuple[int, int]
+    ja: np.ndarray
+    a: np.ndarray
+    b: np.ndarray
+    alpha: np.ndarray
+    chroma: np.ndarray
+    lightness: np.ndarray
+
+
+def features(rgba):
+    """Compute common finite, alpha-positive appearance features once."""
+    pixels = np.asarray(rgba, dtype=np.float64)
+    if pixels.ndim != 3 or pixels.shape[-1] != 4 or min(pixels.shape[:2]) < 1:
+        raise ValueError("Appearance scope input must be a nonempty RGBA image")
+    finite = np.isfinite(pixels).all(axis=-1) & (pixels[..., 3] > 0.)
+    samples = pixels[finite]
+    ja, a, b, alpha = samples.T
+    with np.errstate(over="ignore", invalid="ignore"):
+        chroma = np.hypot(a, b)
+        lightness = signed_hk(ja, chroma)
+    valid = np.isfinite(lightness)
+    return AppearanceFeatures(
+        pixels.shape[:2], ja[valid], a[valid], b[valid], alpha[valid],
+        chroma[valid], lightness[valid],
+    )
 
 
 def _smooth_positive(value):
@@ -55,21 +86,27 @@ def lightness_position(j, peak_j):
     return low_slope * value + slope_change * highlight
 
 
-def lightness_at_position(position, peak_j):
-    """Return raw J_HK at a scalar position on the visible lightness axis."""
-    peak = lightness_max(peak_j)
-    if position <= 0.:
-        return 0.
-    if position >= 1.:
-        return peak
-    low, high = 0., peak
-    for _ in range(48):
-        middle = .5 * (low + high)
-        if lightness_position(middle, peak_j) < position:
-            low = middle
-        else:
-            high = middle
-    return .5 * (low + high)
+def saturation_position(saturation):
+    """Project raw C/|J_A| onto the Appearance axis and Warp radius for display."""
+    s = np.asarray(saturation, dtype=np.float64)
+    # With x = min(s/p, p/s), each end is half of
+    # 1 - (1-x)/hypot(1-x, sqrt(1.5*x)). Rationalize near zero.
+    x = np.minimum(s, SATURATION_PIVOT) / np.maximum(s, SATURATION_PIVOT)
+    gap = 1. - x
+    length = np.sqrt(gap * gap + 1.5 * x)
+    distance = .75 * x / (length * (length + gap))
+    return np.where(s == SATURATION_PIVOT, .5, np.where(s < SATURATION_PIVOT, distance, 1. - distance))
+
+
+def saturation_value(position):
+    """Recover raw saturation from a pointer on either plot, including the rim."""
+    u = np.clip(np.asarray(position, dtype=np.float64), 0., 1.)
+    # Solve for sqrt(min(s/p, p/s)) on the nearer half. Use the reciprocal
+    # root to avoid subtracting nearly equal terms at the center of the disk.
+    with np.errstate(divide="ignore"):
+        t = np.sqrt(1.5) * np.abs(2. * u - 1.) / (2. * np.sqrt(u * (1. - u)))
+        ratio = (2. / (np.hypot(t, 2.) + t))**2
+        return np.where(u < .5, SATURATION_PIVOT * ratio, SATURATION_PIVOT / ratio)
 
 
 def saturation_coordinates(ja, ab):
@@ -116,21 +153,17 @@ def _trace(mass, hue_vector):
     return rgba
 
 
-def analyze(rgba, peak_j):
+def analyze(rgba, peak_j, *, shared=None):
     """Plot final (J_A, a, b, alpha) samples using the selected peak range."""
-    pixels = np.asarray(rgba, dtype=np.float64)
-    if pixels.ndim != 3 or pixels.shape[-1] != 4 or min(pixels.shape[:2]) < 1:
-        raise ValueError("Appearance scope input must be a nonempty RGBA image")
-    finite = np.isfinite(pixels).all(axis=-1) & (pixels[..., 3] > 0.)
-    ja, a, b, alpha = pixels[finite].T
-    with np.errstate(over="ignore", invalid="ignore"):
-        chroma = np.hypot(a, b)
-        lightness = signed_hk(ja, chroma)
-    valid = np.isfinite(lightness)
+    shared = features(rgba) if shared is None else shared
+    if not isinstance(shared, AppearanceFeatures):
+        raise TypeError("Appearance features must be a shared AppearanceFeatures value")
+    ja, a, b, alpha = shared.ja, shared.a, shared.b, shared.alpha
+    chroma, lightness = shared.chroma, shared.lightness
     weights = np.minimum(alpha, 1.)
     maximum = lightness_max(peak_j)
     # Captures store the neutral endpoint at float32 precision.
-    visible = valid & (lightness <= max(maximum, float(np.float32(maximum))))
+    visible = lightness <= max(maximum, float(np.float32(maximum)))
     ja, a, b, chroma, lightness, weights = (
         channel[visible] for channel in (ja, a, b, chroma, lightness, weights))
     saturation = np.where(chroma > 0., np.inf, 0.)

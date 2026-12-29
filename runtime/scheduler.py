@@ -6,14 +6,14 @@ import threading
 import time
 from typing import Optional
 
+from ..policy.application import service
 from ..policy.scheduler import (
-    Event, WorkPriority, admitted, is_task_kind, may_preempt, new, precedes,
-    rank, retry_delay_ms, step,
+    Event, Effects, State, WorkPriority, admitted, is_task_kind, new, preempt_effect, precedes,
+    prefer_group_turn, retry_delay_ms, step,
 )
 
 
 _IDLE_INTERVAL = 0.008
-_PREVIEW_SERVICE_WINDOW = 0.1
 _CORRECTNESS_KINDS = ("render", "lifecycle")
 _LOG = logging.getLogger(__name__)
 
@@ -31,12 +31,14 @@ class _Task:
     pause_group: object
     resources: tuple
     serial: int
+    logical_id: int
     due: float
     image_preview: bool = False
     receipt_ready: object = None
     playback_capture: bool = False
     playback_scope: bool = False
     playback_scope_active: object = None
+    interactive_plot: bool = False
     attempts: int = 0
     retry_at: Optional[float] = None
     promotion_satisfied: object = None
@@ -50,6 +52,7 @@ class WorkScheduler:
         self._on_wake = on_wake
         self._tasks = {}
         self._serial = 0
+        self._logical_serial = 0
         self._state = new()
         self._foreground = None
         self._group_owners = {}
@@ -57,11 +60,6 @@ class WorkScheduler:
         self._resource_owners = {}
         self._running = None
         self._selecting = False
-        self._preview_turn_key = None
-        self._preview_turn_deadline = None
-        self._preview_resume_key = None
-        self._plot_turn_due = False
-        self._scope_turn = None
 
     @property
     def phase(self):
@@ -74,9 +72,8 @@ class WorkScheduler:
     def set_phase(self, phase):
         if phase not in {"ready", "starting", "recovering", "changing", "closed"}:
             raise ValueError("Unknown scheduler phase")
-        self._state, _effects = step(self._state, Event(phase))
-        if phase != "ready":
-            self._clear_service_turns()
+        self._state, effects = step(self._state, Event(phase))
+        self._apply_effects(effects)
         self._wake()
 
     def focus(self, editor):
@@ -99,9 +96,14 @@ class WorkScheduler:
             raise ValueError("Playback scope service requires a plot task")
         self._serial += 1
         previous = self._tasks.get(key)
+        if previous is None:
+            self._logical_serial += 1
+            logical_id = self._logical_serial
+        else:
+            logical_id = previous.logical_id
         task = _Task(key, kind, advance, ready, on_pause, on_error, editor,
                      tuple(prerequisites), pause_group, tuple(dict.fromkeys(resources)),
-                     self._serial, self._clock(), image_preview=bool(image_preview),
+                     self._serial, logical_id, self._clock(), image_preview=bool(image_preview),
                      receipt_ready=receipt_ready,
                      playback_capture=playback_capture,
                      promotion_satisfied=promotion_satisfied,
@@ -109,11 +111,15 @@ class WorkScheduler:
                      playback_scope_active=playback_scope_active)
         self._tasks[key] = task
         if previous is not None:
-            self._pause(previous)
-            if self._scope_turn is previous:
-                self._scope_turn = None
-            if self._preview_turn_key == key and not task.image_preview:
-                self._clear_service_turns()
+            withdraw_service = previous.image_preview and not task.image_preview
+            self._state, effects = step(
+                self._state, Event(
+                    "replace", task_id=previous.serial,
+                    service_key=previous.logical_id if withdraw_service else None,
+                    withdraw_service=withdraw_service,
+                ),
+            )
+            self._apply_effects(effects, task=previous)
             current = self._tasks.get(key)
             if current is not task:
                 return None if current is None else current.serial
@@ -121,16 +127,74 @@ class WorkScheduler:
         return task.serial
 
     def withdraw(self, key):
-        task = self._tasks.pop(key, None)
+        task = self._tasks.get(key)
         if task is not None:
-            self._pause(task)
-            if self._scope_turn is task:
-                self._scope_turn = None
+            self._state, effects = step(
+                self._state, Event("withdraw", service_key=task.logical_id,
+                                   task_id=task.serial),
+            )
+            self._apply_effects(effects, task=task)
             if self._group_last.get(task.pause_group) == key:
                 self._group_last.pop(task.pause_group, None)
-            if self._preview_turn_key == key:
-                self._finish_preview_turn()
         return task is not None
+
+    def _apply_effects(self, effects: Effects, *, task=None, error=None):
+        """Apply scheduler-authorized effects to one known task."""
+        if effects.clear_tasks:
+            self._tasks.clear()
+            self._group_owners.clear()
+            self._group_last.clear()
+            self._resource_owners.clear()
+            return
+        if effects.remove_task_id is not None:
+            target = self._task_for_effect(effects.remove_task_id, task)
+            if target is not None and self._tasks.get(target.key) is target:
+                del self._tasks[target.key]
+        if effects.release_group and task is not None:
+            self._release_group(task)
+        if effects.pause_id is not None:
+            target = task if task is not None and task.serial == effects.pause_id else (
+                self._task_for_serial(effects.pause_id)
+            )
+            if target is not None:
+                pause_error = self._pause(target)
+                if pause_error is not None:
+                    self._state, failure_effects = step(
+                        self._state, Event("pause_failed", task_id=target.serial),
+                    )
+                    self._apply_effects(
+                        failure_effects, task=target, error=pause_error,
+                    )
+        if effects.report_id is not None:
+            target = task if task is not None and task.serial == effects.report_id else (
+                self._task_for_serial(effects.report_id)
+            )
+            if target is not None:
+                self._report_failure(target, error)
+        if effects.release_task_id is not None:
+            target = self._task_for_effect(effects.release_task_id, task)
+            if target is not None:
+                self._release_group(target)
+                self._release_resources(target)
+        if effects.release_resource_id is not None and effects.release_resource is not None:
+            target = self._task_for_effect(effects.release_resource_id, task)
+            if target is not None:
+                self._release_resource(target, effects.release_resource)
+
+    def _task_for_effect(self, serial, task):
+        if task is not None and task.serial == serial:
+            return task
+        return self._task_for_serial(serial)
+
+    def _owner_effect(self, task, owner, priority, promoted):
+        owner_priority = self._priority(owner, promoted)
+        same_group = (task.pause_group is not None
+                      and task.pause_group == owner.pause_group)
+        return preempt_effect(
+            priority, owner_priority, same_group,
+            self._group_last.get(task.pause_group) == owner.key,
+            owner_id=owner.serial,
+        )
 
     def release_resources(self, key, resources):
         """Release resources a running task no longer needs, preserving its priority."""
@@ -140,11 +204,15 @@ class WorkScheduler:
         released = set(resources) & set(task.resources)
         if not released:
             return False
-        task.resources = tuple(resource for resource in task.resources
-                                if resource not in released)
+        authorized = False
         for resource in released:
-            if self._resource_owners.get(resource) is task:
-                del self._resource_owners[resource]
+            self._state, effects = step(
+                self._state, Event("release", task_id=task.serial, resource=resource),
+            )
+            authorized = authorized or effects.release_resource_id is not None
+            self._apply_effects(effects, task=task)
+        if not authorized:
+            return False
         self._wake()
         return True
 
@@ -161,6 +229,17 @@ class WorkScheduler:
             task.due = now if task.retry_at is None else max(now, task.retry_at)
             self._wake()
 
+    def prioritize_plot(self, key, enabled=True):
+        """Update the interactive flag only for an eligible cached plot task."""
+        task = self._tasks.get(key)
+        if task is None or task.kind != "plot":
+            return False
+        if enabled and (task.resources or task.playback_capture):
+            return False
+        task.interactive_plot = bool(enabled)
+        self._wake()
+        return True
+
     def _wake(self):
         if self._on_wake is not None:
             try:
@@ -174,15 +253,17 @@ class WorkScheduler:
     @property
     def playback_analysis_active(self):
         """Hold new ordinary previews until the granted analysis finishes."""
-        return self._scope_turn is not None
+        return self._state.playback_scope_id is not None
 
     def mark_playback_scope(self, key, enabled):
         """Pin a preexisting plot without replacing or pausing its capture."""
         task = self._tasks.get(key)
         if task is not None and task.kind == "plot":
             task.playback_scope = enabled
-            if not enabled and self._scope_turn is task:
-                self._scope_turn = None
+            if not enabled:
+                self._state, _effects = step(
+                    self._state, Event("unpin", task_id=task.serial),
+                )
 
     def has_work(self):
         return bool(self._tasks)
@@ -194,12 +275,16 @@ class WorkScheduler:
                 or not any(other is not task and other.image_preview
                            for other in self._tasks.values())):
             return False
-        self._serial += 1
-        task.serial = self._serial
-        self._release_group(task)
-        if self._preview_turn_key == task.key:
-            self._finish_preview_turn()
-        return True
+        transition = step(self._state, Event(
+            "yield_preview", running_preview=True, another_preview=True,
+            plot_pending=any(item.kind == "plot" for item in self._tasks.values()),
+        ))
+        if transition[1].yield_preview:
+            self._apply_effects(transition[1], task=task)
+            self._serial += 1
+            task.serial = self._serial
+        self._state = transition[0]
+        return transition[1].yield_preview
 
     def has_kind(self, kind):
         """Return whether an admitted or queued task has this work class."""
@@ -240,6 +325,14 @@ class WorkScheduler:
                 released = True
         return released
 
+    def _release_resource(self, task, resource):
+        if resource not in task.resources:
+            return False
+        task.resources = tuple(item for item in task.resources if item != resource)
+        if self._resource_owners.get(resource) is task:
+            del self._resource_owners[resource]
+        return True
+
     def _pause(self, task):
         released = self._release_group(task)
         released = self._release_resources(task) or released
@@ -247,7 +340,8 @@ class WorkScheduler:
             try:
                 task.on_pause()
             except Exception as error:
-                self._report_failure(task, error)
+                return error
+        return None
 
     def _report_failure(self, task, error):
         if task.on_error is None:
@@ -263,54 +357,44 @@ class WorkScheduler:
             task.attempts += 1
             task.retry_at = self._clock() + retry_delay_ms(task.attempts) / 1000.0
             task.due = task.retry_at
-            self._report_failure(task, error)
+            self._state, effects = step(
+                self._state, Event("failed", task_id=task.serial),
+            )
+            self._apply_effects(effects, task=task, error=error)
 
-    def _priority(self, task, promoted, *, preview_turn=False):
+    def _priority(self, task, promoted):
         plot = promoted.get(task.key)
-        preview_turn = bool(preview_turn or self._is_preview_turn(task))
+        active_preview = (
+            self._state.preview_key == task.logical_id
+            and (self._state.owed == "preview"
+                 or self._state.preview_deadline_ns is not None
+                 and int(self._clock() * 1_000_000_000) < self._state.preview_deadline_ns)
+        )
         if task.kind == "consistency" and plot is not None:
-            return WorkPriority(task.kind, plot.serial, plot.foreground, True,
-                                preview_turn)
+            return WorkPriority(task.kind, plot.order, plot.foreground, True,
+                                active_preview)
         foreground = task.editor is not None and task.editor == self._foreground
         return WorkPriority(task.kind, task.serial, foreground,
-                            preview_turn=preview_turn)
+                            preview_turn=active_preview)
 
-    def _is_preview_turn(self, task):
-        return (
-            task.image_preview
-            and (task.key == self._preview_turn_key
-                 and self._preview_turn_deadline is not None
-                 and self._clock() < self._preview_turn_deadline
-                 or task.key == self._preview_resume_key)
-        )
-
-    def _finish_preview_turn(self):
-        key = self._preview_turn_key
-        self._preview_turn_key = None
-        self._preview_turn_deadline = None
-        self._preview_resume_key = None
-        if key is not None and any(task.kind == "plot" for task in self._tasks.values()):
-            self._plot_turn_due = True
-
-    def _clear_service_turns(self):
-        self._preview_turn_key = None
-        self._preview_turn_deadline = None
-        self._preview_resume_key = None
-        self._plot_turn_due = False
-        self._scope_turn = None
-
-    def _begin_preview_turn(self, task, now):
-        self._preview_turn_key = task.key
-        self._preview_turn_deadline = now + _PREVIEW_SERVICE_WINDOW
-        self._preview_resume_key = None
-
-    def _best_task(self, candidates, promoted):
+    def _best_task(self, candidates, promoted, *, check_conflicts=False):
         selected = None
         best = None
         for task in candidates:
             if self._tasks.get(task.key) is not task:
                 continue
             priority = self._priority(task, promoted)
+            if check_conflicts:
+                owner = self._group_owners.get(task.pause_group)
+                if (owner is not None and owner is not task
+                        and self._owner_effect(task, owner, priority, promoted).pause_id is None):
+                    continue
+                if any(
+                        owner is not task and self._owner_effect(
+                            task, owner, priority, promoted,
+                        ).pause_id is None
+                        for owner in self._resource_conflicts(task)):
+                    continue
             if best is None or self._prefer_group_turn(task, selected, priority, best):
                 selected, best = task, priority
         return selected, best
@@ -375,140 +459,129 @@ class WorkScheduler:
             self._backoff(task, error)
             return False
 
-    def _choice(self, now, *, boundary=False):
-        tasks = tuple(task for task in self._tasks.values() if admitted(task.kind, self.phase))
+    def _task_for_serial(self, serial):
+        if serial is None:
+            return None
+        return next((task for task in self._tasks.values() if task.serial == serial), None)
+
+    def _matches_dispatch_kind(self, task, kind, mode):
+        if kind == "critical":
+            return task.kind in _CORRECTNESS_KINDS
+        if kind == "frame":
+            return task.kind == "frame"
+        if kind == "playback":
+            return ((mode == "playback_capture" and task.playback_capture)
+                    or (task.playback_scope
+                        and task.serial == self._state.playback_scope_id))
+        if kind == "receipt":
+            return task.image_preview and task.receipt_ready is not None
+        if kind == "plot":
+            return task.kind == "plot"
+        if kind == "preview":
+            return task.image_preview
+        return kind == "fallback"
+
+    def _choice(self, now, *, boundary=False, mode="ordinary",
+                playback_capture_id=None, render_id=None, observation_failed=False):
+        tasks = tuple(task for task in self._tasks.values()
+                      if admitted(task.kind, self.phase) and service(
+                          self.phase, observation_failed, task.kind in _CORRECTNESS_KINDS))
         promoted = self._plot_prerequisites(tasks)
-
-        if self._preview_turn_key not in self._tasks:
-            self._preview_turn_key = None
-            self._preview_turn_deadline = None
-            self._preview_resume_key = None
-
         runnable = tuple(task for task in tasks
                          if (not boundary or task.kind in _CORRECTNESS_KINDS
-                             or task.kind == "frame" or task.image_preview)
+                             or task.kind == "frame" or task.image_preview
+                             or task.serial == self._state.playback_scope_id)
                          and self._runnable(
                              task, now, frame_boundary=boundary and (
                                  task.kind == "frame" or task.image_preview)))
         critical, priority = self._best_task(
-            (task for task in runnable if task.kind in _CORRECTNESS_KINDS), promoted,
+            (task for task in runnable if task.kind in _CORRECTNESS_KINDS),
+            promoted, check_conflicts=True,
         )
-        if critical is not None:
-            return (None if boundary else critical), priority, promoted
-
         frame, priority = self._best_task(
-            (task for task in runnable if task.kind == "frame"), promoted)
-        if frame is not None:
-            return frame, priority, promoted
-
-        if self._scope_turn is not None:
-            scope = self._scope_turn
-            if self._tasks.get(scope.key) is scope and scope.playback_scope:
-                if scope in runnable:
-                    return scope, self._priority(scope, promoted), promoted
-                runnable = tuple(task for task in runnable if self._ready_receipt(task))
-            else:
-                self._scope_turn = None
-
-        if self._plot_turn_due and not boundary:
-            plot, priority = self._best_task(
-                (task for task in runnable if task.kind == "plot"), promoted,
-            )
-            if plot is not None:
-                return plot, priority, promoted
-            if not any(task.kind == "plot" for task in tasks):
-                self._plot_turn_due = False
-
-        resume = self._tasks.get(self._preview_resume_key)
-        if resume is not None and resume in runnable:
-            return resume, self._priority(resume, promoted, preview_turn=True), promoted
-
-        preview = self._tasks.get(self._preview_turn_key)
-        if preview is not None and self._is_preview_turn(preview) and preview in runnable:
-            return preview, self._priority(preview, promoted), promoted
-
-        if preview is None:
-            preview, _priority = self._best_task(
-                (task for task in runnable if task.image_preview), promoted,
-            )
-            if preview is not None:
-                self._begin_preview_turn(preview, now)
-                return preview, self._priority(preview, promoted), promoted
-
-        selected = None
-        best = None
-        for task in runnable:
-            if self._tasks.get(task.key) is not task:
-                continue
-            priority = self._priority(task, promoted)
-            owner = self._group_owners.get(task.pause_group)
-            if owner is not None and owner is not task:
-                if not self._can_pause(task, owner, priority,
-                                       self._priority(owner, promoted)):
-                    continue
-            if any(
-                    owner is not task and not self._can_pause(
-                        task, owner, priority, self._priority(owner, promoted),
-                    )
-                    for owner in self._resource_conflicts(task)):
-                continue
-            if best is None or self._prefer_group_turn(task, selected, priority, best):
-                selected, best = task, priority
-        return selected, best, promoted
+            (task for task in runnable if task.kind == "frame"), promoted,
+            check_conflicts=True,
+        )
+        pinned = self._task_for_serial(self._state.playback_scope_id)
+        playback = (pinned if pinned in runnable and pinned.playback_scope else None)
+        receipt, _priority = self._best_task(
+            (task for task in runnable if self._ready_receipt(task)), promoted,
+            check_conflicts=True,
+        )
+        plot, _priority = self._best_task(
+            (task for task in runnable if task.kind == "plot"), promoted,
+            check_conflicts=True,
+        )
+        interactive, _priority = self._best_task(
+            (task for task in runnable if task.kind == "plot" and task.interactive_plot),
+            promoted, check_conflicts=True,
+        )
+        preview, _priority = self._best_task(
+            (task for task in runnable if task.image_preview), promoted,
+            check_conflicts=True,
+        )
+        fallback, _priority = self._best_task(runnable, promoted, check_conflicts=True)
+        playback_capture = self._task_for_serial(playback_capture_id)
+        if (playback_capture is None or playback_capture not in runnable
+                or not playback_capture.playback_capture):
+            playback_capture = None
+        transition = step(self._state, Event(
+            "select", mode=mode, boundary=boundary,
+            now_ns=int(now * 1_000_000_000),
+            critical_id=None if critical is None else critical.serial,
+            frame_id=None if frame is None else frame.serial,
+            playback_id=None if playback is None else playback.serial,
+            receipt_id=None if receipt is None else receipt.serial,
+            playback_capture_id=(None if playback_capture is None
+                                 else playback_capture.serial),
+            render_id=render_id,
+            plot_id=None if plot is None else plot.serial,
+            interactive_plot_id=None if interactive is None else interactive.serial,
+            preview_id=None if preview is None else preview.serial,
+            fallback_kind=None if fallback is None else fallback.kind,
+            fallback_id=None if fallback is None else fallback.serial,
+            plot_pending=any(task.kind == "plot" for task in tasks),
+        ))
+        self._state = transition[0]
+        selected = self._task_for_serial(transition[1].dispatch_id)
+        if (selected is None
+                or not self._matches_dispatch_kind(
+                    selected, transition[1].dispatch_kind, mode,
+                )):
+            return None, None, promoted
+        return selected, self._priority(selected, promoted), promoted
 
     def _after_advance(self, task, delay):
         now = self._clock()
-        if task.kind == "plot":
-            if (self._tasks.get(task.key) is task and task.playback_scope
-                    and task.playback_scope_active is not None
-                    and task.playback_scope_active()):
-                self._scope_turn = task
-            elif self._scope_turn is task:
-                self._scope_turn = None
-            if self._plot_turn_due:
-                self._plot_turn_due = False
-            if self._scope_turn is None and self._preview_turn_key in self._tasks:
-                self._preview_resume_key = self._preview_turn_key
-            return
+        if (task.kind == "plot" and task.playback_scope
+                and task.playback_scope_active is not None
+                and task.playback_scope_active()
+                and self._tasks.get(task.key) is task):
+            self._state, _effects = step(
+                self._state, Event("pin", task_id=task.serial),
+            )
+        elif task.serial == self._state.playback_scope_id:
+            self._state, _effects = step(
+                self._state, Event("unpin", task_id=task.serial),
+            )
 
-        if not task.image_preview:
-            return
-        current = self._tasks.get(task.key)
-        if current is not None and current is not task and current.image_preview:
-            if self._preview_resume_key == task.key:
-                self._preview_resume_key = None
-            if (self._preview_turn_deadline is not None
-                    and now >= self._preview_turn_deadline
-                    and any(pending.kind == "plot" for pending in self._tasks.values())):
-                self._plot_turn_due = True
-            return
-        if self._preview_resume_key == task.key:
-            self._preview_resume_key = None
-        if delay is None:
-            self._finish_preview_turn()
-        elif (self._preview_turn_key == task.key
-              and self._preview_turn_deadline is not None
-              and now >= self._preview_turn_deadline
-              and any(pending.kind == "plot" for pending in self._tasks.values())):
-            self._plot_turn_due = True
-
-    def _same_priority_class(self, left, right):
-        return (rank(left.kind, left.promoted, left.preview_turn)
-                == rank(right.kind, right.promoted, right.preview_turn))
-
-    def _can_pause(self, candidate, owner, candidate_priority, owner_priority):
-        if may_preempt(candidate_priority, owner_priority):
-            return True
-        group = candidate.pause_group
-        return (
-            group is not None
-            and group == owner.pause_group
-            and candidate.kind == owner.kind == "consistency"
-            and self._same_priority_class(candidate_priority, owner_priority)
-            and candidate_priority.promoted == owner_priority.promoted
-            and candidate_priority.foreground == owner_priority.foreground
-            and self._group_last.get(group) == owner.key
-        )
+        preview = next((item for item in self._tasks.values() if item.image_preview), None)
+        interactive = any(item.kind == "plot" and item.interactive_plot
+                          for item in self._tasks.values())
+        if task.image_preview or task.kind == "plot":
+            self._state, _effects = step(self._state, Event(
+                "served", task_kind="preview" if task.image_preview else "plot",
+                service_key=(task.logical_id if task.image_preview
+                             else None if preview is None else preview.logical_id),
+                now_ns=int(now * 1_000_000_000),
+                plot_pending=any(item.kind == "plot" for item in self._tasks.values()),
+                preview_pending=preview is not None,
+                preview_continues=(
+                    preview is not None and task.image_preview
+                    and preview.logical_id == task.logical_id
+                ),
+                interactive=task.interactive_plot or interactive,
+            ))
 
     def _resource_conflicts(self, task):
         owners = {}
@@ -520,34 +593,24 @@ class WorkScheduler:
 
     def _prefer_group_turn(self, candidate, incumbent, candidate_priority,
                            incumbent_priority):
-        if precedes(candidate_priority, incumbent_priority):
-            return True
-        if precedes(incumbent_priority, candidate_priority):
-            return False
-        if (candidate.pause_group is None
-                or candidate.pause_group != incumbent.pause_group
-                or candidate_priority.kind != incumbent_priority.kind
-                or candidate_priority.promoted != incumbent_priority.promoted
-                or candidate_priority.foreground != incumbent_priority.foreground):
-            return False
-        last = self._group_last.get(candidate.pause_group)
-        if candidate.key != last and incumbent.key == last:
-            return True
-        if candidate.key == last and incumbent.key != last:
-            return False
-        return False
+        group = candidate.pause_group
+        return prefer_group_turn(
+            candidate_priority, incumbent_priority,
+            same_group=(group is not None and group == incumbent.pause_group),
+            last_candidate=self._group_last.get(group) == candidate.key,
+            last_incumbent=self._group_last.get(group) == incumbent.key,
+        )
 
     def _admission_current(self, task):
         return self._tasks.get(task.key) is task and admitted(task.kind, self.phase)
 
     def _settle_phase(self, task, delay):
-        if self._tasks.get(task.key) is not task:
-            return
-        if delay is None:
-            self._release_group(task)
-            self._release_resources(task)
-            del self._tasks[task.key]
-        else:
+        self._state, effects = step(
+            self._state, Event("settle", task_id=task.serial, completed=delay is None),
+        )
+        if effects.remove_task_id is not None:
+            self._apply_effects(effects, task=task)
+        elif self._tasks.get(task.key) is task:
             task.retry_at = None
             task.due = self._clock() + max(0.0, float(delay))
 
@@ -563,6 +626,11 @@ class WorkScheduler:
         task = self._tasks.get(key)
         if task is None or task.kind != "render" or not admitted(task.kind, self.phase):
             return False
+        transition = step(self._state, Event("select", mode="render", render_id=task.serial))
+        self._state = transition[0]
+        if (transition[1].dispatch_id != task.serial
+                or transition[1].dispatch_kind != "critical"):
+            return False
         self._running = task
         try:
             if any(dependency in self._tasks for dependency in task.prerequisites):
@@ -571,10 +639,20 @@ class WorkScheduler:
                 return False
             if not self._admission_current(task):
                 return False
-            capture = self._group_owners.get("capture")
-            if (capture is not None and capture is not task
-                    and may_preempt(self._priority(task, {}), self._priority(capture, {}))):
-                self._pause(capture)
+            conflicts = tuple({id(owner): owner for owner in (
+                *self._group_owners.values(),
+                *self._resource_owners.values(),
+            ) if owner is not None and owner is not task}.values())
+            effects = tuple(
+                self._owner_effect(task, owner, self._priority(task, {}), {})
+                for owner in conflicts
+            )
+            if any(effect.pause_id != owner.serial for owner, effect in zip(conflicts, effects)):
+                return False
+            for owner, effect in zip(conflicts, effects):
+                self._apply_effects(effect, task=owner)
+                if not self._admission_current(task):
+                    return False
             if not self._admission_current(task):
                 return False
             self._settle_phase(task, task.advance())
@@ -585,14 +663,14 @@ class WorkScheduler:
         finally:
             self._running = None
 
-    def advance(self):
+    def advance(self, *, observation_failed=False):
         """Run one bounded task phase and return the next timer interval."""
         if self._running is not None or self._selecting:
             return _IDLE_INTERVAL
         now = self._clock()
         self._selecting = True
         try:
-            task = self._select_after_preemption(now)
+            task = self._select_after_preemption(now, observation_failed=observation_failed)
         finally:
             self._selecting = False
         if task is None:
@@ -613,7 +691,6 @@ class WorkScheduler:
                 self._settle_phase(task, delay)
                 self._after_advance(task, delay)
             except Exception as error:
-                self._pause(task)
                 self._backoff(task, error)
             finally:
                 if task.pause_group is not None:
@@ -633,12 +710,15 @@ class WorkScheduler:
         try:
             now = self._clock()
             task = self._tasks.get(key)
-            if (task is None or not task.playback_capture or not self._runnable(task, now)
-                    or self._group_owners.get(task.pause_group) is not None
-                    or self._resource_conflicts(task)
-                    or any(other.kind in _CORRECTNESS_KINDS
-                           and self._runnable(other, now)
-                           for other in tuple(self._tasks.values()))):
+            if task is None or not task.playback_capture or not self._runnable(task, now):
+                return False
+            if (self._group_owners.get(task.pause_group) is not None
+                    or self._resource_conflicts(task)):
+                return False
+            selected, _priority, _promoted = self._choice(
+                now, mode="playback_capture", playback_capture_id=task.serial,
+            )
+            if selected is not task:
                 return False
         finally:
             self._selecting = False
@@ -663,9 +743,10 @@ class WorkScheduler:
             if task.key != frame_key or self.has(frame_key):
                 return
 
-    def _select_after_preemption(self, now, *, boundary=False):
+    def _select_after_preemption(self, now, *, boundary=False, observation_failed=False):
         while True:
-            task, priority, promoted = self._choice(now, boundary=boundary)
+            task, priority, promoted = self._choice(
+                now, boundary=boundary, observation_failed=observation_failed)
             if task is None:
                 return None
             owners = (
@@ -678,10 +759,14 @@ class WorkScheduler:
             ) if owner is not None}.values())
             paused_owner = False
             for owner in owners:
-                if (owner is not None and owner is not task
-                        and self._can_pause(
-                            task, owner, priority, self._priority(owner, promoted))):
-                    self._pause(owner)
+                if owner is not None and owner is not task:
+                    effects = self._owner_effect(task, owner, priority, promoted)
+                else:
+                    effects = Effects()
+                if effects.pause_id is not None:
+                    if effects.pause_id != owner.serial:
+                        return None
+                    self._apply_effects(effects, task=owner)
                     paused_owner = True
                     break
             if paused_owner:
@@ -696,8 +781,3 @@ class WorkScheduler:
 
     def close(self):
         self.set_phase("closed")
-        self._tasks.clear()
-        self._group_owners.clear()
-        self._group_last.clear()
-        self._resource_owners.clear()
-        self._clear_service_turns()

@@ -6,13 +6,14 @@ from math import prod
 import numpy as np
 
 from ...color_core import linear as color_linear
+from ...kernel import pg01_spec as spec
 from . import white_target
 
 
 SIZE = 144
 CHROMA_LIMIT = 0.65
 _DISPLAY_GAIN = 65535.0
-_Y = np.array((0.2126, 0.7152, 0.0722), dtype=np.float64)
+_Y = np.asarray(spec.REC709_LUMA, dtype=np.float64)
 _COLOR_BARS = (("R", (1, 0, 0)), ("Y", (1, 1, 0)), ("G", (0, 1, 0)),
                ("C", (0, 1, 1)), ("B", (0, 0, 1)), ("M", (1, 0, 1)))
 _GAUSSIAN_SIGMA = 1.0
@@ -36,8 +37,8 @@ def chroma(code):
     """Return Cb and Cr from Rec.709 code RGB."""
     code = np.asarray(code, dtype=np.float64)
     luma = code @ _Y
-    cb = (code[..., 2] - luma) / 1.8556
-    cr = (code[..., 0] - luma) / 1.5748
+    cb = (code[..., 2] - luma) / spec.CB_SCALE
+    cr = (code[..., 0] - luma) / spec.CR_SCALE
     return cb, cr
 
 
