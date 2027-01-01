@@ -140,7 +140,8 @@ def publish_grade_parameters(operations, source, authorized_records, prepared, *
     if recording is not None and not recording.matches_source(source):
         recording = None
     transaction_started = perf_counter_ns() if recording is not None else None
-    old_active = resource.active_bank if resource.active_bank in (0, 1) else 0
+    old_active = (resource.active_bank if resource.active_bank in (bank_policy.BANK_A, bank_policy.BANK_B)
+                  else bank_policy.BANK_A)
     old_generation = resource.generation if resource.generation is not None else 0
     generation = resources.next_generation(resource)
 
@@ -254,7 +255,7 @@ def publish_grade_parameters(operations, source, authorized_records, prepared, *
             allocated = []
             try:
                 primaries = []
-                for bank in (0, 1):
+                for bank in (bank_policy.BANK_A, bank_policy.BANK_B):
                     role_images = {}
                     for role in PARAMETER_ROLES:
                         image = make_image(bank, role)

@@ -20,7 +20,6 @@ class Preferences:
     position: tuple[float, float] = HOME
     sizes: dict[str, float | tuple[float, float]] = field(default_factory=dict)
     tone_anchor: int = TONE_LEVEL_FIELDS.index("input_midtones_ev")
-    warp_tone: int = 5
     warp_anchor: int = 0
     warp_family: str = "radial"
     inspection_binding: tuple | None = None
@@ -56,8 +55,8 @@ def inspection_identity(node):
 
 
 def is_node_editor(context):
-    area = context.area
-    return context.window is not None and area is not None and area.type == "NODE_EDITOR"
+    return (getattr(context, "window", None) is not None
+            and getattr(context.area, "type", None) == "NODE_EDITOR")
 
 
 def layout(area, region, preferences):

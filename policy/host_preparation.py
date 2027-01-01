@@ -33,13 +33,7 @@ class Event:
 
 @dataclass(frozen=True)
 class Effects:
-    enqueue: bool = False
-    claim: bool = False
-    cancel: bool = False
-    poll: bool = False
-    preview: bool = False
-    close: bool = False
-    release: bool = False
+    action: Optional[str] = None
     complete: Optional[str] = None
 
 
@@ -76,20 +70,20 @@ def _queue(state: State, event: Event) -> tuple[State, Effects]:
         if not event.demanded:
             return State("retired"), Effects(complete="withdrawn")
         if event.kind == "submit":
-            return State("queued"), Effects(enqueue=True)
+            return State("queued"), Effects("enqueue")
     if (state.phase == "queued" and event.kind == "select"
             and event.available and event.selected and event.admitted
             and event.demanded and not event.blocked):
-        return State("running"), Effects(claim=True)
+        return State("running"), Effects("claim")
     return state, Effects()
 
 
 def _retirement(state: State, event: Event) -> tuple[State, Effects]:
     if state.phase == "blocked":
         if event.kind == "turn":
-            return state, Effects(close=True)
+            return state, Effects("close")
         if event.kind == "closed":
-            return State("retired"), Effects(release=True)
+            return State("retired"), Effects("release")
         return state, Effects()
     if event.kind == "close_failed":
         # Fail the logical request once. The writer still owns the slot.
@@ -98,11 +92,11 @@ def _retirement(state: State, event: Event) -> tuple[State, Effects]:
         return state, Effects()
     if state.phase == "interrupted" and event.admitted:
         if event.demanded:
-            return State("queued"), Effects(enqueue=True, release=True)
-        return State("retired"), Effects(release=True, complete="withdrawn")
+            return State("queued"), Effects("release_and_requeue")
+        return State("retired"), Effects("release", complete="withdrawn")
     if state.phase == "finishing" and event.admitted:
-        return State("retired"), Effects(release=True, complete="result")
-    return State("retired"), Effects(release=True, complete="failure")
+        return State("retired"), Effects("release", complete="result")
+    return State("retired"), Effects("release", complete="failure")
 
 
 def step(state: State, event: Event) -> tuple[State, Effects]:
@@ -116,26 +110,26 @@ def step(state: State, event: Event) -> tuple[State, Effects]:
 
     if event.kind == "turn":
         if state.phase == "cancelling":
-            return state, Effects(poll=True)
+            return state, Effects("poll")
         superseded = state.phase == "previewed" and not event.demanded
         if event.cancellable and (event.preempt or superseded or not event.admitted):
-            return State("cancelling"), Effects(cancel=True, poll=True)
+            return State("cancelling"), Effects("cancel_and_poll")
         if superseded:
-            return State("interrupted"), Effects(close=True)
-        return state, Effects(poll=True)
+            return State("interrupted"), Effects("close")
+        return state, Effects("poll")
 
     if event.kind == "yield" and state.phase != "cancelling" and event.cancellable:
-        return State("cancelling"), Effects(cancel=True)
+        return State("cancelling"), Effects("cancel")
     if event.kind == "preview":
         if not event.progressive:
-            return State("failing"), Effects(close=True)
+            return State("failing"), Effects("close")
         if state.phase == "running":
-            return State("previewed"), Effects(preview=event.admitted)
+            return State("previewed"), Effects("preview" if event.admitted else None)
     if event.kind == "full":
         # A full result can win the race with cooperative cancellation.
-        return State("finishing"), Effects(close=True)
+        return State("finishing"), Effects("close")
     if event.kind == "cancelled" and state.phase == "cancelling":
-        return State("interrupted"), Effects(close=True)
+        return State("interrupted"), Effects("close")
     if event.kind in ("failure", "cancelled", "shutdown"):
-        return State("failing"), Effects(close=True)
+        return State("failing"), Effects("close")
     return state, Effects()

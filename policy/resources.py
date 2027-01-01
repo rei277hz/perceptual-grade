@@ -6,6 +6,10 @@ from dataclasses import dataclass
 from typing import Literal, Optional
 
 
+BANK_A = 0
+BANK_B = 1
+
+
 @dataclass(frozen=True)
 class Adoption:
     owner_matches: bool
@@ -24,7 +28,7 @@ class Adoption:
 def may_adopt(observation: Adoption) -> bool:
     if (not observation.owner_matches or not observation.node_matches
             or not observation.space_matches or not observation.complete
-            or not observation.image_valid or observation.active not in (0, 1)
+            or not observation.image_valid or observation.active not in (BANK_A, BANK_B)
             or observation.generation < 0):
         return False
     if observation.image_agrees is None:
@@ -71,8 +75,7 @@ def kernel_status(kernel: Kernel, desired: Optional[str], preparation: Optional[
 
 @dataclass(frozen=True)
 class State:
-    phase: Literal["disposal", "retirement", "fence", "detach", "observe",
-                   "retain", "evict", "recheck", "remove", "terminal"]
+    phase: Literal["disposal", "fence", "retirement", "observe", "evict", "recheck", "terminal"]
 
 
 @dataclass(frozen=True)
@@ -108,24 +111,20 @@ def eligible(event: Event) -> bool:
 def step(state: State, event: Event) -> tuple[State, Effects]:
     if state.phase == "disposal":
         return State("fence"), Effects("fence")
-    if state.phase == "retirement":
-        return State("observe"), Effects("observe")
     if state.phase == "fence":
         if event.failed:
             return State("terminal"), Effects()
-        return State("detach"), Effects("detach")
-    if state.phase == "detach":
-        # A partially detached resource is still protected by fresh user counts.
+        return new_retirement(), Effects("detach")
+    if state.phase == "retirement":
+        # Both direct retirement and partial detachment need fresh user counts.
         return State("observe"), Effects("observe")
     if state.phase == "observe":
         if event.failed:
             return State("terminal"), Effects()
         if event.live and event.owned and event.retain_for_undo:
-            return State("retain"), Effects("retain")
+            return State("terminal"), Effects("retain")
         if not event.live or eligible(event):
             return State("evict"), Effects("evict")
-        return State("terminal"), Effects()
-    if state.phase == "retain":
         return State("terminal"), Effects()
     if state.phase == "evict":
         if event.failed:
@@ -133,8 +132,6 @@ def step(state: State, event: Event) -> tuple[State, Effects]:
         return State("recheck"), Effects("recheck")
     if state.phase == "recheck":
         if not event.failed and eligible(event):
-            return State("remove"), Effects("remove")
-        return State("terminal"), Effects()
-    if state.phase == "remove":
+            return State("terminal"), Effects("remove")
         return State("terminal"), Effects()
     return state, Effects()

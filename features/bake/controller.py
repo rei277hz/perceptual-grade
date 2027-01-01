@@ -2,9 +2,11 @@
 
 # pg-book: technical-report/en#grade-policy.bake
 
+from dataclasses import dataclass
 import json
 from pathlib import Path
 import threading
+from time import monotonic
 from uuid import uuid4
 
 import numpy as np
@@ -31,12 +33,27 @@ BAKE_CONTEXT = "_pg_bake_context"
 BAKE_NODE_SIGNATURE = "_pg_bake_node_receipt"
 
 
+@dataclass(frozen=True)
+class BakeProgress:
+    request_id: str
+    state: bake_policy.State
+    seconds: int
+
+    @property
+    def cancellable(self):
+        return bake_policy.can_cancel(self.state, True)
+
+
+def _progress(entry, now):
+    return BakeProgress(entry["request_id"], entry["state"], int(now - entry["started"]))
+
+
 class BakeController:
     def __init__(self, bpy, *, gate, nodes, prepare_kernels, wrapper,
                  ensure_wrapper, synchronize_output, live_error, fail_output,
                  block_nodes, timer_callback, reader_inventory=None,
                  verify_kernels=None, verify_blocked=None, verify_reader=None,
-                 lifecycle_generation=lambda: 0):
+                 lifecycle_generation=lambda: 0, redraw=None):
         self.bpy = bpy
         self.gate = gate
         self.nodes = nodes
@@ -53,6 +70,8 @@ class BakeController:
         self.fail_output = fail_output
         self.block_nodes = block_nodes
         self.timer_callback = timer_callback
+        self.redraw = redraw
+        self._last_progress_draw = ()
         self.timer_router = None
         self.scheduler = None
         self._scheduler_jobs_key = ("bake", "jobs")
@@ -108,15 +127,35 @@ class BakeController:
     def busy(self, node):
         return self.manager is not None and node.as_pointer() in self.manager.jobs
 
-    def cancel(self, node):
-        if self.manager is not None:
-            pointer = node.as_pointer()
-            self.manager.withdraw(pointer)
-            self._update_jobs_schedule()
+    def progress(self, node):
+        entry = None if self.manager is None else self.manager.jobs.get(node.as_pointer())
+        return None if entry is None else _progress(entry, monotonic())
+
+    def _redraw_progress(self):
+        # Sample the existing foreground pump. Redraw on phase changes,
+        # whole seconds and retirement, without a separate UI timer.
+        if self.redraw is None or self.manager is None:
+            return
+        now = monotonic()
+        key = tuple(_progress(entry, now) for entry in self.manager.jobs.values())
+        if key != self._last_progress_draw:
+            self._last_progress_draw = key
+            self.redraw()
+
+    def cancel(self, node, request_id=None):
+        progress = self.progress(node)
+        if progress is None or not bake_policy.can_cancel(
+                progress.state, request_id is None or progress.request_id == request_id):
+            return False
+        self.manager.withdraw(node.as_pointer())
+        self._update_jobs_schedule()
+        self._redraw_progress()
+        return True
 
     def withdraw_all(self):
         if self.manager is not None:
             self.manager.cancel_all()
+            self._redraw_progress()
 
     def forget(self, pointer):
         self.sources.forget(pointer)
@@ -207,13 +246,14 @@ class BakeController:
         if manager is None or manager.closed or not manager.jobs:
             return None
         manager.poll(one_phase=True)
-        self._release_request_sources(manager)
+        self._redraw_progress()
         return 0.02 if manager.jobs else None
 
     def _scheduler_pause(self):
         if self.manager is None:
             return
         self.manager.pause()
+        self._redraw_progress()
         owner = self.manager.cancellation_retry()
         if owner is not None and self.scheduler is not None and self.scheduler.phase != "closed":
             # A replacement plot can be queued behind this very job on the
@@ -228,7 +268,7 @@ class BakeController:
         if manager is None or manager.cancellation_retry() is not owner:
             return None
         manager.retry_cancellation(owner)
-        self._release_request_sources(manager)
+        self._redraw_progress()
         return 0.02 if manager.cancellation_retry() is owner else None
 
     def _scheduler_jobs_error(self, error):
@@ -270,13 +310,18 @@ class BakeController:
                      if bake_routes.is_bake_target(node)}
         except PublicationDeferred:
             # Only a complete inventory can retire a missing reader.
-            return 0.02
-        if generation != self.lifecycle_generation():
+            nodes = None
+        node = None if nodes is None else nodes.get(pointer)
+        action = bake_policy.reader_inventory(
+            generation == self.lifecycle_generation(), nodes is not None, node is not None)
+        if action is None:
             return None
-        node = nodes.get(pointer)
-        if node is None:
+        if action == "retry":
+            return 0.02
+        if action == "forget":
             self.pending_invalidations.discard(pointer)
             self.pending_reconciliations.discard(pointer)
+            self.sources.forget(pointer)
             return None
         gate = self.gate()
         if gate is None:
@@ -305,11 +350,11 @@ class BakeController:
         return (0.02 if bake_policy.reader_retry(generation == self.lifecycle_generation(),
                                                  pending, True) else None)
 
-    def _release_request_sources(self, manager):
-        for key in tuple(self.sources.bindings):
-            if (isinstance(key, tuple) and len(key) == 2
-                    and key[0] == "request" and key[1] not in manager.jobs):
-                self.sources.forget(key)
+    def _retire_sources(self, entry):
+        """Retirement also runs for a cancelled last job with no future timer."""
+        self.sources.forget(("request", entry["node_key"]))
+        for pointer in entry.get("bake_tracking", ()):
+            self.sources.forget(("rollback", entry["request_id"], pointer))
 
     def image_valid(self, node):
         image = getattr(node, "pg_bake_image", None)
@@ -322,13 +367,16 @@ class BakeController:
         )
         enabled = policy.mode == "baked"
         pointer = node.as_pointer()
-        self.mode_updates.add(pointer)
-        try:
-            node.pg_use_bake = enabled
-            if admitted and bool(node.pg_use_bake) != enabled:
-                raise RuntimeError("Bake reader rejected its output selection")
-        finally:
-            self.mode_updates.discard(pointer)
+        # Even an equal RNA assignment tags the Stack's material for a
+        # dependency update. Still reconcile the native branch below.
+        if bool(node.pg_use_bake) != enabled:
+            self.mode_updates.add(pointer)
+            try:
+                node.pg_use_bake = enabled
+                if admitted and bool(node.pg_use_bake) != enabled:
+                    raise RuntimeError("Bake reader rejected its output selection")
+            finally:
+                self.mode_updates.discard(pointer)
         if not reconcile:
             return enabled
         try:
@@ -501,19 +549,32 @@ class BakeController:
                 or any(owner.get(key) != value for owner, key, value in snapshot.metadata)):
             raise RuntimeError("Restored Bake Image changed during reader activation")
 
-    def _restore_tracking(self, entry):
-        node = entry["node"]
-        pointer = entry["node_key"]
-        baseline = entry["bake_binding"]
-        if baseline is None:
+    def _capture_tracking(self, entry, readers):
+        # Keep observing old sources while the replacement owns the live binding.
+        entry["bake_tracking"] = {}
+        for reader in readers:
+            pointer = reader.as_pointer()
+            entry["bake_tracking"][pointer] = pointer in self.pending_invalidations
+            baseline = self.sources.bindings.get(pointer)
+            if baseline is not None:
+                self.sources.bind_snapshot(("rollback", entry["request_id"], pointer), baseline)
+
+    def _restore_tracking(self, entry, node):
+        pointer = node.as_pointer()
+        baseline = self.sources.bindings.get(("rollback", entry["request_id"], pointer))
+        pending = entry["bake_tracking"][pointer]
+        effect = bake_policy.restore_sources(
+            None if baseline is None else self.sources.matches(baseline), pending)
+        # An outstanding notification can belong to the replacement alone.
+        # Real edits to the old inputs have advanced their watched generations.
+        self.pending_invalidations.discard(pointer)
+        if effect.binding == "forget":
             self.sources.forget(pointer)
         else:
             self.sources.bind_snapshot(pointer, baseline)
-        if entry["bake_pending_invalidation"]:
+        if effect.requeue:
             self.pending_invalidations.add(pointer)
-        if bake_policy.restored_source_stale(
-                None if baseline is None else self.sources.matches(baseline),
-                pointer in self.pending_invalidations):
+        if effect.invalidate:
             self._persist_source_change(node)
 
     def _publish(self, entry, result, error):
@@ -557,8 +618,7 @@ class BakeController:
                     (reader, bool(reader.pg_use_bake), reader.get(BAKE_NODE_SIGNATURE))
                     for reader in readers
                 )
-            entry["bake_binding"] = self.sources.bindings.get(entry["node_key"])
-            entry["bake_pending_invalidation"] = entry["node_key"] in self.pending_invalidations
+            self._capture_tracking(entry, (node,) if created else readers)
             entry["bake_receipt_snapshot"] = tuple(
                 (node, key, node.get(key)) for key in (BAKE_NODE_SIGNATURE, BAKE_CONTEXT)
             )
@@ -626,7 +686,6 @@ class BakeController:
         self._write_verified(((node, BAKE_CONTEXT, context),))
         backend = bake_routes.backend_signature(route)
         self.write_receipt(node, route["receipt_signature"], backend)
-        entry["bake_pending_invalidation"] |= entry["node_key"] in self.pending_invalidations
         self._remember_observation(node)
         self._require_owner(entry, node, image)
         self.set_mode(node, True, admitted=True)
@@ -677,7 +736,7 @@ class BakeController:
                 self.set_mode(node, False, admitted=True)
                 self._require_owner(entry, node, None)
                 self._write_verified(entry["bake_receipt_snapshot"])
-                self._restore_tracking(entry)
+                self._restore_tracking(entry, node)
             readers, complete = self._readers(image)
             if not bake_policy.restoration_allowed(
                     self._same_generation(entry), self._same_operation(entry),
@@ -708,11 +767,9 @@ class BakeController:
             self._require_owner(entry, reader, image)
             if reader != node:
                 self._write_verified(((reader, BAKE_NODE_SIGNATURE, receipt),))
-            expected[reader.as_pointer()] = selected, receipt
-        self._require_owner(entry, node, image)
-        self._restore_tracking(entry)
-        # Restoration may have marked the previous receipt as invalidated.
-        expected[entry["node_key"]] = expected[entry["node_key"]][0], node.get(BAKE_NODE_SIGNATURE)
+            self._require_owner(entry, reader, image)
+            self._restore_tracking(entry, reader)
+            expected[reader.as_pointer()] = selected, reader.get(BAKE_NODE_SIGNATURE)
         if snapshot is not None:
             self._tag_readers(entry, changed=False)
         for reader, selected, _receipt in entry["bake_reader_snapshots"]:
@@ -801,13 +858,7 @@ class BakeController:
         except Exception as error:
             print("Perceptual Grade Bake reconciliation failed:", error)
             reconcile_failed = True
-        try:
-            for key in tuple(self.sources.bindings):
-                if isinstance(key, tuple) and key[1] not in manager.jobs:
-                    self.sources.forget(key)
-        except Exception as error:
-            print("Perceptual Grade Bake source cleanup failed:", error)
-            reconcile_failed = True
+        self._redraw_progress()
         if (pending or reconcile_failed
                 or self.pending_reconciliations or self.pending_invalidations):
             return 0.02
@@ -845,13 +896,34 @@ class BakeController:
         operation = self.prepare_kernels if prepare else self.verify_kernels
         return signature, operation(node, upstream)
 
+    def _source_owner(self, node):
+        """A route read can trigger a new Image selection or receipt."""
+        generation = self.lifecycle_generation()
+        pointer = node.as_pointer()
+        image = getattr(node, "pg_bake_image", None)
+        binding = self.sources.bindings.get(pointer)
+        signature = self.receipt_signature(node)
+
+        def owned(expected=signature):
+            current = generation == self.lifecycle_generation()
+            return bake_policy.reader_owned(
+                current, current and getattr(node, "pg_bake_image", None) == image,
+                current and self.sources.bindings.get(pointer) is binding
+                and self.receipt_signature(node) == expected)
+
+        return owned
+
     def _remember_observation(self, node):
+        owned = self._source_owner(node)
         dependencies = []
         bake_routes.preview(node, self.stored_context(node), dependencies=dependencies)
+        if not owned():
+            raise RuntimeError("Bake source binding changed during activation")
         self.sources.bind(node.as_pointer(), dependencies)
         self.pending_invalidations.discard(node.as_pointer())
 
     def observed_signature(self, node, context, *, track_sources=False):
+        owned = self._source_owner(node) if track_sources else None
         dependencies = []
         observation = bake_routes.observe(
             node, context, dependencies=dependencies,
@@ -860,13 +932,14 @@ class BakeController:
         route = observation["route"]
         if route is None:
             return None
-        if track_sources:
+        if owned is not None and owned():
             pointer = node.as_pointer()
             if self.sources.source_changed(
                     pointer, dependencies,
                     same_route=route["receipt_signature"] == self.receipt_signature(node)):
                 self._persist_source_change(node)
-                self.sources.bind(pointer, dependencies)
+                if owned():
+                    self.sources.bind(pointer, dependencies)
             elif pointer not in self.sources.bindings:
                 self.sources.bind(pointer, dependencies)
         return route["receipt_signature"]
@@ -949,6 +1022,8 @@ class BakeController:
             if self.wrapper(node) is None:
                 self.ensure_wrapper(node)
             write_metadata(((node, BAKE_ERROR, None),))
+            if pointer in self.manager.jobs:
+                raise RuntimeError("This node already has a Bake request")
             request_key = ("request", pointer)
             self.sources.bind_snapshot(request_key, route["source_revisions"])
             try:
@@ -960,6 +1035,7 @@ class BakeController:
                     rollback_callback=self._rollback,
                     contain_callback=self._contain,
                     failure_callback=self._report_failure,
+                    retire_callback=self._retire_sources,
                     publication_context=self.gate().commit,
                     prepare_kernels=lambda owner, accepted: inspect(owner, accepted, prepare=True)[1],
                     defer_snapshot=self.scheduler is not None,
@@ -969,20 +1045,36 @@ class BakeController:
                     self.sources.forget(request_key)
                 raise
         self.ensure_timer()
+        self._redraw_progress()
 
     def image_changed(self, node, _context):
         pointer = node.as_pointer()
         if pointer in self.mode_updates or pointer in self.image_updates:
             return
-        self.set_mode(node, False)
+        # Withdraw the old destination before any native work that can start
+        # a request for the new one. Never invalidate by pointer afterwards.
+        owned = self._source_owner(node)
+        if self.manager is not None:
+            self.manager.invalidate(node, None)
+            self._redraw_progress()
+        if not owned():
+            return
         self.sources.forget(pointer)
         self.pending_invalidations.discard(pointer)
+        owned = self._source_owner(node)
         self.write_receipt(node, None)
+        if not owned(None):
+            return
+        self.set_mode(node, False)
+        if not owned(None):
+            return
         image = getattr(node, "pg_bake_image", None)
         if image is not None and self.image_valid(node):
             try:
+                dependencies = []
                 observation = bake_routes.observe(
-                    node, self.stored_context(node), call_site="bake_image_changed",
+                    node, self.stored_context(node), dependencies=dependencies,
+                    call_site="bake_image_changed",
                 )
                 route = observation.get("route")
                 effects = bake_policy.binding_policy(
@@ -990,16 +1082,18 @@ class BakeController:
                     self.image_valid(node),
                     route is not None and (route.get("domain") == "UV")
                     == (image.get(BAKE_DOMAIN) == "UV"),
+                    owned(None),
                 )
                 if effects.receipt_signature is not None:
-                    self.write_receipt(node, effects.receipt_signature,
-                                        bake_routes.backend_signature(route))
-                    node[BAKE_CONTEXT] = json.dumps(self._context(route), separators=(",", ":"))
-                    self._remember_observation(node)
+                    context = json.dumps(self._context(route), separators=(",", ":"))
+                    self._write_verified(((node, BAKE_CONTEXT, context),))
+                    if owned(None):
+                        self.write_receipt(node, effects.receipt_signature,
+                                           bake_routes.backend_signature(route))
+                        if owned(effects.receipt_signature):
+                            self.sources.bind(pointer, dependencies)
             except (AttributeError, ReferenceError, RuntimeError, TypeError, ValueError):
                 pass
-        if self.manager is not None:
-            self.manager.invalidate(node, None)
 
     def toggle_available(self, node, _context=None):
         return bake_policy.bake_toggle_available(
@@ -1050,6 +1144,7 @@ class BakeController:
         if self.manager is not None:
             try:
                 self.manager.invalidate(node, None)
+                self._redraw_progress()
             except Exception:
                 self.set_mode(node, False)
         if (getattr(node, "pg_use_bake", False)
@@ -1075,11 +1170,19 @@ class BakeController:
             self.queue_reconcile((node,))
 
     def mark_sources(self, dependencies, *, complete=True):
-        affected = self.sources.invalidate(dependencies, complete=complete)
-        self.pending_invalidations.update(key for key in affected if isinstance(key, int))
+        changes = self.sources.invalidate(dependencies, complete=complete)
+        receipts = {key for key in changes if isinstance(key, int)}
+        requests = {key[1] for key in changes if isinstance(key, tuple) and key[0] == "request"}
+        affected = {}
+        for pointer in receipts | requests:
+            action = bake_policy.source_action(pointer in receipts, pointer in requests)
+            if action is not None:
+                affected[pointer] = action
+        self.pending_invalidations.update(pointer for pointer, action in affected.items()
+                                          if action == "persist")
         if affected:
             self.ensure_timer()
-        return {key[1] if isinstance(key, tuple) else key for key in affected}
+        return affected
 
     def _persist_source_change(self, node):
         receipt = BakeReceipt.decode(node.get(BAKE_NODE_SIGNATURE))
@@ -1087,20 +1190,52 @@ class BakeController:
                 receipt is not None, receipt is not None and not receipt.source_invalidated):
             self.write_receipt(node, receipt.signature, receipt.backend_signature, True)
 
+    def _consume_source_changes(self, generation, pending, inventory):
+        """Save, explicit edits and scheduled turns consume the same warning."""
+        readers = {}
+        for pointer in pending:
+            if pointer not in self.pending_invalidations:
+                continue
+            node = inventory.get(pointer)
+            action = bake_policy.reader_inventory(
+                generation == self.lifecycle_generation(), True, node is not None)
+            if action is None:
+                break
+            self.pending_invalidations.remove(pointer)
+            if action == "forget":
+                self.sources.forget(pointer)
+                continue
+            binding = self.sources.bindings.get(pointer)
+            verified = False
+            try:
+                self._persist_source_change(node)
+                verified = True
+            finally:
+                receipt = bake_policy.source_receipt(
+                    generation == self.lifecycle_generation() and self.sources.bindings.get(pointer) is binding,
+                    pointer in self.pending_invalidations, verified)
+                if receipt == "retry":
+                    self.pending_invalidations.add(pointer)
+                elif receipt == "forget":
+                    self.sources.forget(pointer)
+            readers[pointer] = node
+        if generation != self.lifecycle_generation():
+            raise PublicationDeferred("Bake sources were superseded")
+        return readers
+
     def invalidate_source(self, image):
         """Notify the add-on after a script changes an Image's pixel buffer."""
         if threading.current_thread() is not threading.main_thread():
             raise RuntimeError("Bake source invalidation requires Blender's main thread")
         if not isinstance(image, self.bpy.types.Image):
             raise TypeError("Bake source invalidation requires a Blender Image")
+        generation = self.lifecycle_generation()
         affected = self.mark_sources((image,))
         if affected:
-            nodes = tuple(node for node in self.nodes()
-                          if node.as_pointer() in affected)
-            for node in nodes:
-                self._persist_source_change(node)
-                self.sources.forget(node.as_pointer())
-            self.pending_invalidations.difference_update(affected)
+            inventory = {node.as_pointer(): node for node in self.nodes()
+                         if node.as_pointer() in affected}
+            self._consume_source_changes(generation, affected, inventory)
+            nodes = tuple(inventory.values())
             if self.scheduler is None:
                 self.reconcile(nodes)
             else:
@@ -1111,11 +1246,25 @@ class BakeController:
         gate = self.gate()
         if gate is None:
             return
+        generation = self.lifecycle_generation()
+        pending = tuple(self.pending_reconciliations)
         candidates = tuple(self.nodes()) if nodes is None else tuple(nodes)
+        if generation != self.lifecycle_generation():
+            raise PublicationDeferred("Bake inventory was superseded")
+        if nodes is None:
+            inventory = {node.as_pointer(): node for node in candidates
+                         if bake_routes.is_bake_target(node)}
+            for pointer in pending:
+                if bake_policy.reader_inventory(
+                        generation == self.lifecycle_generation(), True, pointer in inventory) == "forget":
+                    self.pending_reconciliations.discard(pointer)
+                    self.sources.forget(pointer)
         try:
             with gate.graph_commit():
                 self.reconcile_in_scope(candidates, inventory=inventory)
         except PublicationDeferred:
+            if generation != self.lifecycle_generation():
+                raise
             self.pending_reconciliations.update(
                 node.as_pointer() for node in candidates
                 if bake_routes.is_bake_target(node)
@@ -1134,19 +1283,23 @@ class BakeController:
         """Persist pending provenance before Blender serializes receipts."""
         if not self.pending_invalidations:
             return
+        generation = self.lifecycle_generation()
+        pending = tuple(self.pending_invalidations)
         inventory = {node.as_pointer(): node for node in self.nodes()
                      if bake_routes.is_bake_target(node)}
-        for pointer in tuple(self.pending_invalidations):
-            node = inventory.get(pointer)
-            if node is not None:
-                self._persist_source_change(node)
-                self.sources.forget(pointer)
-                self.pending_reconciliations.add(pointer)
-            self.pending_invalidations.discard(pointer)
+        self.pending_reconciliations.update(self._consume_source_changes(generation, pending, inventory))
         self.ensure_timer()
+
+    def _reader_action(self, generation, manager, pointer, job):
+        return bake_policy.reader_observation(
+            generation == self.lifecycle_generation() and manager is self.manager,
+            manager is None or manager.jobs.get(pointer) is job,
+            pointer in self.pending_reconciliations or pointer in self.pending_invalidations,
+            job is not None)
 
     def reconcile_in_scope(self, nodes, *, inventory=None, scoped=False,
                            retry_errors=False):
+        generation = self.lifecycle_generation()
         selected = {node.as_pointer(): node for node in nodes
                     if bake_routes.is_bake_target(node)}
         if self.pending_invalidations:
@@ -1158,25 +1311,36 @@ class BakeController:
             if inventory is None:
                 inventory = {node.as_pointer(): node for node in self.nodes()
                              if bake_routes.is_bake_target(node)}
-            for pointer in pending:
-                node = inventory.get(pointer)
-                if node is not None:
-                    self._persist_source_change(node)
-                    self.sources.forget(pointer)
-                    selected[pointer] = node
-                self.pending_invalidations.discard(pointer)
+            selected.update(self._consume_source_changes(generation, pending, inventory))
 
         for pointer, node in selected.items():
+            if generation != self.lifecycle_generation():
+                return
             # Consume only the work this pass observed. A native callback may
             # request another turn for the same pointer during synchronization.
             self.pending_reconciliations.discard(pointer)
-            using_bake = bool(node.pg_use_bake)
-            job = None if self.manager is None else self.manager.jobs.get(pointer)
+            manager = self.manager
+            job = None if manager is None else manager.jobs.get(pointer)
             has_receipt = self.receipt_signature(node) is not None
             if has_receipt:
                 self.observed_signature(node, self.stored_context(node), track_sources=True)
-            if job is not None:
-                self.manager.invalidate(node, self.manager._resolve_signature(job))
+            action = self._reader_action(generation, manager, pointer, job)
+            if action == "check_request":
+                signature = manager._resolve_signature(job)
+                action = self._reader_action(generation, manager, pointer, job)
+            if action is None:
+                return
+            if action == "retry":
+                self.pending_reconciliations.add(pointer)
+                self.ensure_timer()
+                continue
+            if action == "check_request":
+                manager.invalidate(node, signature)
+                self._redraw_progress()
+            if generation != self.lifecycle_generation():
+                return
+            # Read selection after observing the source, including any nested UI edit.
+            using_bake = bool(node.pg_use_bake)
             try:
                 if not (using_bake or job is not None or has_receipt):
                     self.synchronize_output(node, use_bake=False)
@@ -1199,3 +1363,9 @@ class BakeController:
                 if retry_errors:
                     raise
                 self.fail_output(node, str(error))
+        # A later reader can requeue an earlier one, including after its
+        # branch selector was verified. A frame or recovery pass must wait.
+        requeued = any(pointer in self.pending_reconciliations or pointer in self.pending_invalidations
+                       for pointer in selected)
+        if bake_policy.reader_retry(generation == self.lifecycle_generation(), requeued, True):
+            raise PublicationDeferred("Bake reader changed during reconciliation")

@@ -6,7 +6,7 @@ from math import prod
 import numpy as np
 
 from ...color_core import linear as color_linear
-from ...kernel import pg01_spec as spec
+from ...kernel import pg014_spec as spec
 from . import white_target
 
 

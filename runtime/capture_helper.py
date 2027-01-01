@@ -51,7 +51,7 @@ class CaptureOwner:
 
     def pause(self):
         job, effects = self._event("pause")
-        return effects.cancel and self._cancel(job)
+        return effects.action == "cancel" and self._cancel(job)
 
     def needs_cancel_retry(self):
         return capture_ownership.needs_cancel_retry(self._state)
@@ -62,9 +62,9 @@ class CaptureOwner:
             "shutdown" if shutdown else "turn",
             accept_result=accept_result and self.result is None,
         )
-        if effects.cancel:
+        if effects.action == "cancel_and_inspect":
             self._cancel(job)
-        if effects.advance:
+        if effects.action == "advance":
             try:
                 result = job.advance()
             except Exception as error:
@@ -72,9 +72,9 @@ class CaptureOwner:
             if result is None:
                 return False
             job, effects = self._event("receipt", failed=isinstance(result, BaseException))
-            if effects.inspect:
+            if effects.action == "inspect":
                 self.result = result
-        if not effects.inspect:
+        if effects.action not in ("inspect", "cancel_and_inspect"):
             return False
         try:
             retired = job.retired() is True
@@ -82,9 +82,9 @@ class CaptureOwner:
             self._report_retry()
             retired = False
         job, effects = self._event("retirement", retired=retired)
-        if effects.cancel:
+        if effects.action == "cancel":
             self._cancel(job)
-        return effects.release
+        return effects.action == "release"
 
 
 class CaptureHelperBackend:

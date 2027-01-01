@@ -13,6 +13,7 @@ from ...kernel.grade_parameters import (
 from ...kernel.node_templates import grade_parameter_bindings_valid, validate_grade_template
 from ...policy import resources as resource_policy
 from ...runtime.publication import PublicationDeferred, PublicationGate
+from .policy.bank_publication import BANK_A, BANK_B, inactive_bank
 
 
 OWNER = "_perceptual_grade_parameter_owner"
@@ -72,15 +73,13 @@ class GradeResource:
 
     @property
     def image(self):
-        if self.banks is None or self.active_bank not in (0, 1):
+        if self.banks is None or self.active_bank not in (BANK_A, BANK_B):
             return None
         return self.banks[self.active_bank]
 
     @property
     def candidate_bank(self):
-        if self.banks is None or self.active_bank not in (0, 1):
-            return None
-        return 1 - self.active_bank
+        return None if self.banks is None else inactive_bank(self.active_bank)
 
 
 class GradeResources:
@@ -110,7 +109,7 @@ class GradeResources:
 
     @staticmethod
     def _valid_bank_index(bank):
-        return type(bank) is int and bank in (0, 1)
+        return type(bank) is int and bank in (BANK_A, BANK_B)
 
     def next_generation(self, resource):
         self._serial = max(self._serial, resource.generation or 0) + 1

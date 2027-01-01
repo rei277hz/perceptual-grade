@@ -1,6 +1,9 @@
-"""Three independent PG 0.1 compression controls beside the xy chart."""
+"""PG 0.1.4 gamut compression controls beside the xy chart."""
 
 from ...kernel.settings import OUTPUT_LIMITS
+
+
+BUTTONS = ("compression_enabled", "clip_negative", "affected_only")
 
 
 def control_at(box, point):

@@ -1,6 +1,5 @@
 """Plain compositor binding and completion facts shared with native callbacks."""
 
-from collections import deque
 from dataclasses import dataclass
 import threading
 
@@ -18,7 +17,7 @@ class CompositorReceipts:
         self._lock = threading.Lock()
         self._bindings = {}
         self._completed = {}
-        self._pending = deque()
+        self._pending = {}
         self._serial = policy.new().serial
 
     def _apply_locked(self, events):
@@ -89,22 +88,25 @@ class CompositorReceipts:
             return dict(self._bindings.get(scene, {}))
 
     def completed(self, receipt):
-        """Queue plain terminal receipts from any thread."""
+        """Stage at most one immutable evaluation snapshot per scene from any thread."""
         if receipt is None:
             return
         with self._lock:
-            self._pending.append((receipt.identity, receipt.epoch,
-                                  receipt.snapshot, receipt.successful))
+            scene = receipt.identity
+            collected = self._completed.get(scene)
+            pending = self._pending.get(scene)
+            if policy.stage_completion(
+                    None if collected is None else collected[0],
+                    None if pending is None else pending[0],
+                    receipt.epoch, receipt.successful):
+                self._pending[scene] = receipt.epoch, receipt.snapshot
 
     def collect(self):
-        """Accept later successful snapshots on the main-thread adapter tick."""
+        """Only the main-thread adapter tick makes staged snapshots visible."""
         with self._lock:
-            while self._pending:
-                scene, epoch, snapshot, successful = self._pending.popleft()
-                previous = self._completed.get(scene)
-                if policy.accept_completion(None if previous is None else previous[0],
-                                            epoch, successful):
-                    self._completed[scene] = epoch, dict(snapshot)
+            for scene, (epoch, snapshot) in self._pending.items():
+                self._completed[scene] = epoch, dict(snapshot)
+            self._pending.clear()
 
     def awaiting(self, node, scenes, *, complete=True):
         """Current binding differs from the last completed visible snapshot."""
@@ -135,10 +137,10 @@ class CompositorReceipts:
                     del self._bindings[scene]
             for _epoch, snapshot in self._completed.values():
                 snapshot.pop(node, None)
-            self._pending = deque(
-                (scene, epoch, tuple((identity, generation) for identity, generation in snapshot
-                                     if identity != node), successful)
-                for scene, epoch, snapshot, successful in self._pending)
+            for scene, (epoch, snapshot) in self._pending.items():
+                self._pending[scene] = epoch, tuple(
+                    pair for pair in snapshot if pair[0] != node
+                )
 
     def reset(self):
         with self._lock:

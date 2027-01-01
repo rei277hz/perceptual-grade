@@ -56,7 +56,7 @@ class RenderPreflightTicket:
     """Plain cross-thread rendezvous; it contains no Blender/RNA references."""
 
     state: render_preflight.State
-    lease: Optional[EvaluationReceipt]
+    lease_epoch: Optional[int]
     _finished: threading.Event = field(default_factory=threading.Event)
     _error: Optional[BaseException] = None
     _lock: threading.Lock = field(default_factory=threading.Lock)
@@ -68,7 +68,7 @@ class RenderPreflightTicket:
             if effects.action == "fail":
                 self._error = (
                     error if error is not None
-                    else RuntimeError(effects.error or "Render preflight failed")
+                    else RuntimeError(self.state.error or "Render preflight failed")
                 )
             return effects
 
@@ -219,7 +219,7 @@ class PublicationGate:
         entered = scope is not None and scope.ticket is ticket
         return render_preflight.ticket_effect(ticket.state, render_preflight.TicketEvent(
             kind, position=position,
-            lease_epoch=None if ticket.lease is None else ticket.lease.epoch,
+            lease_epoch=ticket.lease_epoch,
             observed_epoch=None if observed is None else observed.epoch,
             lease_conflict=len(receipts) > 1,
             occupied=self._preflight_active is not None or (scope is not None and not entered),
@@ -242,9 +242,9 @@ class PublicationGate:
         subframe = str(subframe)
         with self._lock:
             receipts = self._evaluations.get(("render", scene_identity), ())
-            lease = receipts[0] if len(receipts) == 1 else None
+            lease_epoch = receipts[0].epoch if len(receipts) == 1 else None
             ticket = RenderPreflightTicket(
-                render_preflight.new(scene_identity, frame, subframe), lease,
+                render_preflight.new(scene_identity, frame, subframe), lease_epoch,
             )
             action = self._ticket_action_locked(ticket, "request")
             if action == "reject":

@@ -381,7 +381,7 @@ class PreparationRuntime:
         return self._cancel_host_job(work, effects)
 
     def _cancel_host_job(self, work, effects):
-        if not effects.cancel:
+        if effects.action != "cancel":
             return False
         try:
             work.job.cancel()
@@ -487,13 +487,13 @@ class PreparationRuntime:
             cancellable=callable(getattr(work.job, "cancel", None)),
             preempt=preempt, progressive=work.snapshot.progressive,
         ))
-        if effects.claim:
+        if effects.action == "claim":
             self._host_queue.remove(work)
             self._host_active = work
-        if effects.release:
+        if effects.action in ("release", "release_and_requeue"):
             work.job = None
             self._host_active = None
-        if effects.enqueue:
+        if effects.action in ("enqueue", "release_and_requeue"):
             self._host_queue.append(work)
         return effects
 
@@ -720,7 +720,7 @@ class PreparationRuntime:
         work = _HostWork(snapshot, future)
         with self._lock, self._host_lock:
             effects = self._host_event_locked(work, "submit")
-            if not effects.enqueue:
+            if effects.action != "enqueue":
                 raise self._unavailable_error_locked(effects.complete)
         return await future
 
@@ -747,7 +747,7 @@ class PreparationRuntime:
                 for work in self._host_queue:
                     selected = signatures is None or work.snapshot.request_signature in signatures
                     effects = self._host_event_locked(work, "select", selected=selected)
-                    if effects.claim:
+                    if effects.action == "claim":
                         break
                 else:
                     return False
@@ -765,14 +765,14 @@ class PreparationRuntime:
         # handoff to the coordinator loop. Every receipt checks the same owner.
         quality = prepared = None
         try:
-            if effects.claim:
+            if effects.action == "claim":
                 work.job = self._lanes[work.lane].host_owner.create_job(
                     work.snapshot.payload, work.snapshot.progressive,
                 )
                 effects = self._host_event(work, "shutdown" if self.closed else "turn")
-            if effects.cancel:
+            if effects.action == "cancel_and_poll":
                 work.job.cancel()
-            if effects.poll:
+            if effects.action in ("poll", "cancel_and_poll"):
                 receipt = work.job.advance()
                 if receipt is None:
                     return True
@@ -780,13 +780,13 @@ class PreparationRuntime:
                 if quality not in ("preview", "full"):
                     raise RuntimeError(f"Unknown host preparation quality: {quality}")
                 effects = self._host_event(work, quality)
-                if effects.preview:
+                if effects.action == "preview":
                     self._emit_preview(work.snapshot, prepared)
         except Exception as error:
             self._host_failure(work, error)
             return True
 
-        if effects.close:
+        if effects.action == "close":
             error = None
             if quality == "preview":
                 error = RuntimeError("A final-only host job emitted a preview")
@@ -796,7 +796,7 @@ class PreparationRuntime:
     def _host_failure(self, work, error):
         kind = "cancelled" if isinstance(error, CancelledError) else "failure"
         effects = self._host_event(work, kind)
-        if effects.close:
+        if effects.action == "close":
             self._retire_host_job(work, error=error)
 
     def _retire_host_job(self, work, *, prepared=None, error=None):

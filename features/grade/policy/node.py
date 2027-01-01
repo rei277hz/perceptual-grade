@@ -47,12 +47,10 @@ class Effects:
     """Optional output policy and authorized adapter operations."""
 
     output_mode: Optional[str] = None
-    prepare_signature: Optional[str] = None
-    build_signature: Optional[str] = None
-    build_quality: Optional[str] = None
+    action: Optional[str] = None
+    signature: Optional[str] = None
+    quality: Optional[str] = None
     error: Optional[str] = None
-    rebuild: bool = False
-    dispose: bool = False
     affected_only: Optional[bool] = None
 
 
@@ -107,13 +105,29 @@ def output_mode(state: State) -> Literal["current", "preview", "pending", "error
     return "preview"
 
 
-def inspection_action(current: bool, admitted: bool, requested: bool, live: bool) -> Optional[str]:
-    """Only an admitted request for the current reader may change its graph."""
+def inspection_action(current: bool, admitted: bool, requested: bool, live: bool,
+                      editor_matches: bool, previous_active: bool) -> Optional[str]:
+    """One editor must release its previous reader before activating another."""
     if not current:
         return None
     if not admitted:
         return "defer"
-    return "inspect" if requested and live else "restore"
+    if requested and live and editor_matches:
+        return "defer" if previous_active else "inspect"
+    return "restore"
+
+
+def inspection_receipt(current: bool, enabled: bool, editor_matches: bool,
+                       verified: bool) -> Optional[str]:
+    if not current:
+        return None
+    if enabled and not editor_matches:
+        return "restore"
+    if not verified:
+        return "retry"
+    if not enabled:
+        return "release"
+    return None
 
 
 def effective_bake(requested: bool, inspecting: bool, failed: bool) -> bool:
@@ -142,26 +156,19 @@ def selection_verified(
 
 def _effects(
     state: State,
-    prepare: Optional[str] = None,
-    build: Optional[str] = None,
-    build_quality: Optional[str] = None,
-    rebuild: bool = False,
+    action: Optional[str] = None,
+    signature: Optional[str] = None,
+    quality: Optional[str] = None,
     affected_only: Optional[bool] = None,
 ) -> Effects:
-    return Effects(
-        prepare_signature=prepare,
-        build_signature=build,
-        build_quality=build_quality,
-        error=state.error,
-        rebuild=rebuild,
-        affected_only=affected_only,
-    )
+    """Reconcile presentation even if no work was requested."""
+    return Effects(output_mode(state), action, signature, quality, state.error, affected_only)
 
 
-def _transition(state: State, event: Event) -> tuple[State, Effects]:
-    """Reduce node lifecycle and scalar Grade Stack observations."""
+def step(state: State, event: Event) -> tuple[State, Effects]:
+    """Authorize at most one work operation alongside the resulting output policy."""
     if event.kind == "dispose":
-        return new(), Effects(dispose=True, affected_only=False)
+        return new(), Effects(action="dispose", affected_only=False)
 
     if event.kind == "inspection":
         next_state = replace(
@@ -173,33 +180,13 @@ def _transition(state: State, event: Event) -> tuple[State, Effects]:
         return state, _effects(state)
 
     if event.kind == "stack_replace":
-        return state, _effects(state, rebuild=event.stack_changed)
+        return state, _effects(state, "rebuild" if event.stack_changed else None)
 
     if event.kind == "grade_changed":
-        return state, _effects(state, rebuild=event.grade_referenced)
+        return state, _effects(state, "rebuild" if event.grade_referenced else None)
 
-    if event.kind == "gesture_begin":
-        next_state = State(
-            state.desired_signature,
-            state.applied_signature,
-            state.applied_quality,
-            True,
-            state.error,
-            state.desired_preparation_signature,
-            state.affected_only,
-        )
-        return next_state, _effects(next_state)
-
-    if event.kind == "gesture_release":
-        next_state = State(
-            state.desired_signature,
-            state.applied_signature,
-            state.applied_quality,
-            False,
-            state.error,
-            state.desired_preparation_signature,
-            state.affected_only,
-        )
+    if event.kind in ("gesture_begin", "gesture_release"):
+        next_state = replace(state, gesture_active=event.kind == "gesture_begin")
         return next_state, _effects(next_state)
 
     if event.kind == "request":
@@ -226,7 +213,10 @@ def _transition(state: State, event: Event) -> tuple[State, Effects]:
             and (event.signature != state.desired_signature or not output_allowed(next_state))
             else None
         )
-        return next_state, _effects(next_state, prepare=prepare, affected_only=next_state.affected_only)
+        return next_state, _effects(
+            next_state, "prepare" if prepare is not None else None, prepare,
+            affected_only=next_state.affected_only,
+        )
 
     if event.error is not None:
         if event.kind == "preparation_result":
@@ -289,24 +279,14 @@ def _transition(state: State, event: Event) -> tuple[State, Effects]:
     if not is_current and not lagging_preview_allowed:
         return state, _effects(state)
 
-    already_applied = (
-        event.signature == state.applied_signature
-        and event.quality == state.applied_quality
-    )
-    already_full = (
-        event.signature == state.applied_signature
-        and state.applied_quality == "full"
-    )
+    if output_allowed(state) or (
+            event.signature == state.applied_signature
+            and state.applied_quality in ("full", event.quality)):
+        return state, _effects(state)
     if event.kind == "preparation_result":
-        if output_allowed(state) or already_applied or already_full:
-            return state, _effects(state)
-        return state, _effects(
-            state, build=event.signature, build_quality=event.quality
-        )
+        return state, _effects(state, "build", event.signature, event.quality)
 
     if event.kind == "installation_result":
-        if output_allowed(state) or already_applied or already_full:
-            return state, _effects(state)
         next_state = State(
             state.desired_signature,
             event.signature,
@@ -318,11 +298,3 @@ def _transition(state: State, event: Event) -> tuple[State, Effects]:
         return next_state, _effects(next_state, affected_only=next_state.affected_only)
 
     return state, _effects(state)
-
-
-def step(state: State, event: Event) -> tuple[State, Effects]:
-    """Attach the resulting presentation policy to authorized work effects."""
-    next_state, effects = _transition(state, event)
-    if effects.dispose:
-        return next_state, effects
-    return next_state, replace(effects, output_mode=output_mode(next_state))

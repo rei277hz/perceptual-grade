@@ -2,7 +2,7 @@
 
 # pg-book: technical-report/en#grade-policy.render-preflight
 
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from typing import Literal, Optional
 
 
@@ -31,48 +31,36 @@ class Event:
 @dataclass(frozen=True)
 class Effects:
     action: Optional[str] = None
-    error: Optional[str] = None
 
 
 def new(scene_identity: int, frame: int, subframe: str) -> State:
     return State("waiting", scene_identity, frame, subframe)
 
 
+def _failure(state: State, error: str) -> tuple[State, Effects]:
+    return replace(state, phase="failed", error=error), Effects("fail")
+
+
 def step(state: State, event: Event) -> tuple[State, Effects]:
     if state.phase != "waiting":
         return state, Effects()
     if event.kind == "failed":
-        error = (event.error if event.error is not None
-                 else "Grade render preflight failed")
-        failed = State("failed", state.scene_identity, state.frame,
-                       state.subframe, error=error)
-        return failed, Effects("fail", error)
+        return _failure(state, event.error if event.error is not None
+                        else "Grade render preflight failed")
     if event.kind != "published":
         return state, Effects()
     if not event.inventory_complete:
-        error = "Incomplete Grade inventory during render preflight"
-        return (State("failed", state.scene_identity, state.frame, state.subframe, error),
-                Effects("fail", error))
+        return _failure(state, "Incomplete Grade inventory during render preflight")
     if (event.scene_identity != state.scene_identity
             or event.frame != state.frame or event.subframe != state.subframe):
-        error = "Render preflight observation changed"
-        failed = State("failed", state.scene_identity, state.frame,
-                       state.subframe, error=error)
-        return failed, Effects("fail", error)
+        return _failure(state, "Render preflight observation changed")
     if (event.signature is None or event.error is not None
             or event.published_signature != event.signature):
-        error = (event.error if event.error is not None
-                 else "Published Grade does not match this render frame")
-        failed = State("failed", state.scene_identity, state.frame,
-                       state.subframe, error=error)
-        return failed, Effects("fail", error)
+        return _failure(state, event.error if event.error is not None
+                        else "Published Grade does not match this render frame")
     if not event.bindings_verified:
-        error = "Grade bindings were not verified for this render frame"
-        return (State("failed", state.scene_identity, state.frame, state.subframe, error),
-                Effects("fail", error))
-    released = State("released", state.scene_identity, state.frame,
-                     state.subframe)
-    return released, Effects("release")
+        return _failure(state, "Grade bindings were not verified for this render frame")
+    return replace(state, phase="released", error=None), Effects("release")
 
 
 @dataclass(frozen=True)

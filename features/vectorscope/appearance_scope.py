@@ -6,9 +6,8 @@ from functools import lru_cache
 import numpy as np
 
 from ...color_core.linear import rgb_to_xyz
-from ...color_core.modcam16 import encode_cones, signed_hk
-from ...kernel.pg01_spec import SATURATION_PIVOT
-from ...kernel.prepare import prepare_linear
+from ...kernel.pg014_spec import SATURATION_PIVOT
+from ...kernel.prepare import encode_cones, prepare_linear
 from .analysis import normalize_histogram, splat_components
 
 
@@ -33,12 +32,11 @@ class AppearanceScope:
 class AppearanceFeatures:
     """Shared finite appearance samples for Tone histogram and distribution."""
     shape: tuple[int, int]
-    ja: np.ndarray
+    lightness: np.ndarray
     a: np.ndarray
     b: np.ndarray
     alpha: np.ndarray
     chroma: np.ndarray
-    lightness: np.ndarray
 
 
 def features(rgba):
@@ -51,11 +49,10 @@ def features(rgba):
     ja, a, b, alpha = samples.T
     with np.errstate(over="ignore", invalid="ignore"):
         chroma = np.hypot(a, b)
-        lightness = signed_hk(ja, chroma)
-    valid = np.isfinite(lightness)
+    valid = np.isfinite(chroma)
     return AppearanceFeatures(
         pixels.shape[:2], ja[valid], a[valid], b[valid], alpha[valid],
-        chroma[valid], lightness[valid],
+        chroma[valid],
     )
 
 
@@ -75,7 +72,7 @@ def lightness_max(peak_j):
 
 
 def lightness_position(j, peak_j):
-    """Return the unclipped plot position of raw J_HK for this peak."""
+    """Return the unclipped plot position of raw J for this peak."""
     maximum = lightness_max(peak_j) / LIGHTNESS_KNEE
     max_offset = _smooth_positive(maximum - 1.) - _BLACK_OFFSET
     slope_change = ((1. - _KNEE_POSITION * maximum)
@@ -87,7 +84,7 @@ def lightness_position(j, peak_j):
 
 
 def saturation_position(saturation):
-    """Project raw C/|J_A| onto the Appearance axis and Warp radius for display."""
+    """Project raw M/|J| onto the Appearance axis and Warp radius for display."""
     s = np.asarray(saturation, dtype=np.float64)
     # With x = min(s/p, p/s), each end is half of
     # 1 - (1-x)/hypot(1-x, sqrt(1.5*x)). Rationalize near zero.
@@ -110,7 +107,7 @@ def saturation_value(position):
 
 
 def saturation_coordinates(ja, ab):
-    """Project modCAM16 samples onto the Warp unit disk (+a up, +b left)."""
+    """Project JMh samples onto the Warp unit disk (+a up, +b left)."""
     ab = np.asarray(ab, dtype=np.float64)
     a, b = ab[..., 0], ab[..., 1]
     chroma = np.hypot(a, b)
@@ -127,7 +124,7 @@ def _palette_anchors():
     space = "Linear Rec.709"
     swatches = np.array(((1., 0., 0.), (1., 1., 0.), (0., 1., 0.),
                          (0., 1., 1.), (0., 0., 1.), (1., 0., 1.)))
-    opponent = encode_cones(swatches @ prepare_linear(space=space).to_cones.T).q[:, 1:]
+    opponent = encode_cones(swatches @ prepare_linear(space=space).to_cones.T)[:, 1:]
     hue = np.arctan2(opponent[:, 1], opponent[:, 0])
     luminance = swatches @ _REC709_LUMINANCE
     # Preserve each swatch's RGB direction from gray at fixed linear luminance.
@@ -154,21 +151,21 @@ def _trace(mass, hue_vector):
 
 
 def analyze(rgba, peak_j, *, shared=None):
-    """Plot final (J_A, a, b, alpha) samples using the selected peak range."""
+    """Plot final (J, a, b, alpha) samples using the selected peak range."""
     shared = features(rgba) if shared is None else shared
     if not isinstance(shared, AppearanceFeatures):
         raise TypeError("Appearance features must be a shared AppearanceFeatures value")
-    ja, a, b, alpha = shared.ja, shared.a, shared.b, shared.alpha
-    chroma, lightness = shared.chroma, shared.lightness
+    lightness, a, b, alpha = shared.lightness, shared.a, shared.b, shared.alpha
+    chroma = shared.chroma
     weights = np.minimum(alpha, 1.)
     maximum = lightness_max(peak_j)
     # Captures store the neutral endpoint at float32 precision.
     visible = lightness <= max(maximum, float(np.float32(maximum)))
-    ja, a, b, chroma, lightness, weights = (
-        channel[visible] for channel in (ja, a, b, chroma, lightness, weights))
+    a, b, chroma, lightness, weights = (
+        channel[visible] for channel in (a, b, chroma, lightness, weights))
     saturation = np.where(chroma > 0., np.inf, 0.)
     with np.errstate(over="ignore"):
-        np.divide(chroma, np.abs(ja), out=saturation, where=ja != 0.)
+        np.divide(chroma, np.abs(lightness), out=saturation, where=lightness != 0.)
     positions = np.clip(lightness_position(lightness, peak_j), 0., 1.)
     rows = np.minimum((_HEIGHT * positions).astype(int), _HEIGHT - 1)
     cols = np.minimum((_WIDTH * saturation_position(saturation)).astype(int), _WIDTH - 1)

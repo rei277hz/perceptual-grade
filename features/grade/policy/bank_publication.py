@@ -6,6 +6,10 @@ from dataclasses import dataclass
 from typing import Literal, Optional
 
 
+BANK_A = 0
+BANK_B = 1
+
+
 @dataclass(frozen=True)
 class State:
     phase: Literal["idle", "repair_gate", "stage", "select",
@@ -34,8 +38,12 @@ class Effects:
     outcome: Optional[str] = None
 
 
-def _inactive_bank(active_bank: Optional[int]) -> Optional[int]:
-    return None if active_bank is None else 1 - active_bank
+def inactive_bank(active_bank: Optional[int]) -> Optional[int]:
+    if active_bank == BANK_A:
+        return BANK_B
+    if active_bank == BANK_B:
+        return BANK_A
+    return None
 
 
 def reader_allowed(admitted: bool, same_record: bool, same_source: bool) -> bool:
@@ -77,13 +85,13 @@ def step(state: State, event: Event) -> tuple[State, Effects]:
     if state.phase == "idle":
         if event.kind != "begin":
             return state, Effects()
-        if event.failed or not event.admitted or event.active_bank not in (0, 1):
+        if event.failed or not event.admitted or event.active_bank not in (BANK_A, BANK_B):
             return State("fail"), Effects("fail_closed")
         if not event.active_valid:
             return (State("repair_gate", event.active_bank),
                     Effects("fail_closed", event.active_bank))
         return (State("stage", event.active_bank),
-                Effects("stage", _inactive_bank(event.active_bank)))
+                Effects("stage", inactive_bank(event.active_bank)))
 
     if state.phase in ("repair_gate", "fail"):
         if event.kind != "closed":
@@ -95,7 +103,7 @@ def step(state: State, event: Event) -> tuple[State, Effects]:
                     Effects("fail_closed", state.active_bank))
         if state.phase == "repair_gate":
             return (State("stage", state.active_bank),
-                    Effects("repair", _inactive_bank(state.active_bank)))
+                    Effects("repair", inactive_bank(state.active_bank)))
         return State("terminal"), Effects(outcome="failed_closed")
 
     if state.phase == "stage":
@@ -105,12 +113,12 @@ def step(state: State, event: Event) -> tuple[State, Effects]:
             return (State("fail", state.active_bank),
                     Effects("fail_closed", state.active_bank))
         return (State("select", state.active_bank),
-                Effects("select", _inactive_bank(state.active_bank)))
+                Effects("select", inactive_bank(state.active_bank)))
 
     if state.phase == "select":
         if event.kind != "selected":
             return state, Effects()
-        candidate_bank = _inactive_bank(state.active_bank)
+        candidate_bank = inactive_bank(state.active_bank)
         if event.failed or event.selected_bank != candidate_bank:
             return (State("restore_selector", state.active_bank),
                     Effects("restore_selector", state.active_bank))

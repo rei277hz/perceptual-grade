@@ -52,6 +52,14 @@ def accept_completion(previous: Optional[int], epoch: int, successful: bool) -> 
     return successful and (previous is None or epoch > previous)
 
 
+def stage_completion(collected: Optional[int], pending: Optional[int],
+                     epoch: int, successful: bool) -> bool:
+    """Keep the first successful snapshot at the highest epoch until collection."""
+    return accept_completion(collected, epoch, successful) and (
+        pending is None or epoch > pending
+    )
+
+
 def awaiting(complete: bool, pending: bool = False, visible: bool = False,
              generation: Optional[int] = None, sampled: Optional[int] = None) -> bool:
     """Fold a visibility scan, including an empty or incomplete scan."""

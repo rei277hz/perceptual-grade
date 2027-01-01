@@ -348,7 +348,7 @@ class _CompositorBranchProbe:
             if any(link.from_socket == source and link.to_socket == target
                    for link in self.tree.links)
         )
-        self.current_phase = None
+        # The recording can lag the requested phase until link reset is admitted.
         self.current_phase_index = None
         self.current_graph_hash = None
         self.wrapper_lease = None
@@ -358,6 +358,11 @@ class _CompositorBranchProbe:
         self._effects = []
         self.timer = self.tick
 
+    @property
+    def current_phase(self):
+        index = self.current_phase_index
+        return None if index is None else compositor_probe.phase(index)
+
     def start(self):
         self._transition("start")
         # A blocked load_pre must keep a consumer for post-load cleanup.
@@ -365,18 +370,19 @@ class _CompositorBranchProbe:
                                 persistent=True)
 
     def frame_context(self, scene):
-        if self.current_phase is None or scene.as_pointer() != self.scene.as_pointer():
+        phase = self.current_phase
+        if phase is None or scene.as_pointer() != self.scene.as_pointer():
             return {}
         frame_index = int(scene.frame_current) - self.original_frame + 1
         return {
             "probe_phase_id": self.current_phase_index + 1,
-            "probe_condition": self.current_phase["condition"],
-            "probe_pass": self.current_phase["pass_index"],
+            "probe_condition": phase["condition"],
+            "probe_pass": phase["pass_index"],
             "probe_sample_index": max(0, min(frame_index, compositor_probe.FRAMES_PER_PHASE)),
             "probe_warmup_frames": compositor_probe.WARMUP_FRAMES,
             "probe_measured_frames": compositor_probe.MEASURED_FRAMES,
-            "probe_use_bake": self.current_phase["use_bake"],
-            "probe_disconnected_branch": self.current_phase["disconnect_branch"],
+            "probe_use_bake": phase["use_bake"],
+            "probe_disconnected_branch": phase["disconnect_branch"],
         }
 
     def _transition(self, name, **facts):
@@ -478,10 +484,9 @@ class _CompositorBranchProbe:
                 raise RuntimeError("The compositor preview no longer includes this probe's wrapper")
             if action == "reset_links":
                 if self.current_phase_index != self.state.phase_index:
-                    if self.current_phase is not None:
+                    if self.current_phase_index is not None:
                         self.recording.finish_probe_phase("completed")
                     self.current_phase_index = self.state.phase_index
-                    self.current_phase = compositor_probe.phase(self.current_phase_index)
                 # Until the selector switches, disconnecting its active input
                 # would invalidate the wrapper and cause Grade to replace it.
                 self._connect_input("live")
@@ -519,12 +524,13 @@ class _CompositorBranchProbe:
         self.scene.frame_end = frame_end
         self.scene.use_preview_range = False
         self.scene.frame_set(frame_start)
+        phase = self.current_phase
         self.recording.start_probe_phase(
             phase_id=self.current_phase_index + 1,
-            pass_index=self.current_phase["pass_index"],
-            condition=self.current_phase["condition"],
-            use_bake=self.current_phase["use_bake"],
-            disconnect_branch=self.current_phase["disconnect_branch"],
+            pass_index=phase["pass_index"],
+            condition=phase["condition"],
+            use_bake=phase["use_bake"],
+            disconnect_branch=phase["disconnect_branch"],
             start_frame=frame_start,
             frame_count=compositor_probe.FRAMES_PER_PHASE,
             warmup_frames=compositor_probe.WARMUP_FRAMES,

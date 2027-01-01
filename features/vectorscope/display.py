@@ -7,11 +7,11 @@ import numpy as np
 from ... import localization
 from ...color_core import linear as color_linear
 from ...kernel.settings import OutputSettings
-from ...kernel.pg01_spec import HUES, LIMITS, TONING_NAMES
-from ...kernel.tone_ui import TONE_CONTRAST_FIELDS, TONE_EDITABLE_KNOTS, TONE_LEVEL_FIELDS
+from ...kernel.pg014_spec import HUES, LIMITS, TONING_NAMES
+from ...kernel.tone_ui import TONE_EDITABLE_KNOTS, TONE_LEVEL_FIELDS
 from ...kernel.warp6 import FIELD_RANGES
 from . import (appearance_scope, distribution_geometry, geometry, output_geometry,
-               output_scope, tone_geometry, warp_geometry)
+               output_scope, tone_geometry, warp_geometry, warp_scope)
 from .geometry import curve_point as _curve_point
 from .geometry import tone_anchor_levels as _tone_anchor_levels
 from .geometry import tone_model as _tone_model
@@ -26,7 +26,6 @@ _PALETTE = {
     for name, rgb in {
         "panel": "3d3d3d", "header": "303030", "plot": "282828",
         "output_plot": "000000",
-        "plot_highlight": "393939",
         "outline": "575757", "grid": "404040", "text": "e6e6e6",
         "ivory": "fff6e3", "ink": "101010",
         "muted": "aaaaaa", "blue": "265787", "orange": "e87d0d",
@@ -154,11 +153,14 @@ def _lines(points, color, width=1., *, cache=None):
     batch.draw(shader)
 
 
-def _circle(center, radius, color, width=1., *, cache=None):
+def _circle(center, radius, color, width=1., *, cache=None, clip=None):
     cx, cy = center
     step = 4 if radius <= 8 else 1
     points = [(cx + radius * dx, cy + radius * dy) for dx, dy in _CIRCLE[::step]]
-    _lines([p for segment in zip(points, points[1:]) for p in segment], color, width, cache=cache)
+    segments = zip(points, points[1:])
+    if clip is not None:
+        segments = ((a, b) for a, b in segments if geometry.contains(clip, a) and geometry.contains(clip, b))
+    _lines([p for segment in segments for p in segment], color, width, cache=cache)
 
 
 def _target_corners(point, half, arm):
@@ -216,7 +218,7 @@ def _exposure_slider(rect, value, scale):
     _fill((knob[0] - 3 * scale, knob[1] - 3 * scale, 6 * scale, 6 * scale), tint)
 
 
-def _draw_header(box, stage, *, output_only=False):
+def _draw_header(box, stage, *, output_only=False, stale=False):
     x, y, _, _ = box["header"]
     scale = box["scale"]
     _fill(box["rect"], _PALETTE["panel"])
@@ -224,8 +226,15 @@ def _draw_header(box, stage, *, output_only=False):
     tabs = (["output"] if output_only else
             [name for name in ("linear", "warp", "tone", "output")
              if name + "_tab" in box])
+    # Reserve the same space on every frame, including when the clock is hidden.
+    tab_x = box[tabs[0] + "_tab"][0]
     _text(localization.tr("gizmo.wordmark"), x + 12 * scale, y + 10 * scale,
-          10 * scale, _PALETTE["text"], box[tabs[0] + "_tab"][0] - x - 16 * scale)
+          10 * scale, _PALETTE["text"], tab_x - x - 32 * scale)
+    if stale:
+        cx, cy = tab_x - 12 * scale, y + 16 * scale
+        _circle((cx, cy), 5.5 * scale, _PALETTE["muted"], 1.3 * scale)
+        _lines(((cx, cy + 3.5 * scale), (cx, cy), (cx, cy), (cx + 2.5 * scale, cy - scale)),
+               _PALETTE["muted"], 1.3 * scale)
     for name in tabs:
         rect = box[name + "_tab"]
         active = stage == name.upper()
@@ -272,27 +281,17 @@ def _draw_linear(box, state, key, linear):
     _exposure_slider(box["exposure"], linear.exposure, scale)
 
 
-def _handle_face(center, width, height, color, scale):
-    """A bright tab with clipped corners and a one-pixel dark outline."""
-    x, y = center
-    for inset, tint in ((0, _PALETTE["ink"]), (1, color)):
-        a, b = (width / 2 - inset) * scale, (height / 2 - inset) * scale
-        cut = (2 - inset) * scale
-        _fill_polygon(((x - a + cut, y - b), (x + a - cut, y - b),
-                       (x + a, y - b + cut), (x + a, y + b - cut),
-                       (x + a - cut, y + b), (x - a + cut, y + b),
-                       (x - a, y + b - cut), (x - a, y - b + cut)), tint)
-
-
 def _contrast_caps(points, color, scale):
     left, (x, y), right = points
-    _lines((left, right), color, 1.5 * scale)
-    for cap in (left, right):
-        _handle_face(cap, 10, 12, color, scale)
-    # The neutral diamond is a reference, even while both caps are active.
-    for radius, tint in ((4, "ink"), (3, "muted")):
-        r = radius * scale
-        _fill_polygon(((x, y - r), (x + r, y), (x, y + r), (x - r, y)), _PALETTE[tint])
+    _lines((left, right, (x, y - 3 * scale), (x, y + 3 * scale)), _PALETTE["muted"], 1.2 * scale)
+    # Two vertical capsule grips. Keep the entire original hit area.
+    for cx, cy in (left, right):
+        for radius, tint in ((3.5, _PALETTE["ink"]), (2.5, color)):
+            _fill_polygon(tuple(
+                (cx + dx * radius * scale, cy + (sign * 4 + dy * radius) * scale)
+                for sign, arc in ((1, _CIRCLE[:49:6]), (-1, _CIRCLE[48::6]))
+                for dx, dy in arc
+            ), tint)
 
 
 def _regional_icon(center, color, scale):
@@ -304,16 +303,9 @@ def _regional_icon(center, color, scale):
         _circle(point, 2. * scale, color, 1.5 * scale)
 
 
-def _black_disc(center, color, scale):
-    x, y = center
-    ink = _PALETTE["ink"]
-    _fill_polygon(tuple((x + 8 * scale * dx, y + 8 * scale * dy)
-                        for dx, dy in _CIRCLE[:-1:4]), ink)
-    _circle(center, 6 * scale, color, 2 * scale)
-    for dx in (-scale, scale):
-        for base, tip, half, tint in ((8, 15, 5, ink), (9, 14, 3.5, color)):
-            _fill_polygon(((x + base * dx, y - half * scale), (x + tip * dx, y),
-                           (x + base * dx, y + half * scale)), tint)
+def _floor_marker(center, color, scale):
+    _circle(center, 4.5 * scale, _PALETTE["ink"], 7. * scale)
+    _circle(center, 5.5 * scale, color, 2. * scale)
 
 
 def _draw_tone_curve(rect, model, histogram, selected, scale, peak_j, active_control):
@@ -360,22 +352,32 @@ def _draw_tone_curve(rect, model, histogram, selected, scale, peak_j, active_con
             level = peak_j * tick / 36
             identity.append(_curve_point(rect, level, level, peak_j))
     _lines(identity, _PALETTE["reference"], scale, cache=("curve identity", rect))
-    _black_disc(tone_geometry.black_point(rect, model.settings.merged_black_level),
-                _PALETTE["orange" if active_control == "merged_black_level" else "ivory"], scale)
-
     curves = tone_geometry.segments(rect, model.settings)
     strokes = np.stack((curves[:, :-1], curves[:, 1:]), axis=2)
     _lines(strokes.reshape(-1, 2), _PALETTE["orange"], 1.6 * scale)
+    floor = tone_geometry.black_point(rect, model.settings.merged_black_level)
+    if active_control == "toe_lift_ev":
+        _lines(strokes[:2].reshape(-1, 2), _PALETTE["text"], 2.4 * scale)
+    if active_control in {"toe_lift_ev", "merged_black_level"}:
+        _lines(tone_geometry.tangent(rect, floor, tone_geometry.initial_slope(model), 2. * scale),
+               _PALETTE["ivory"], 1.6 * scale)
+    _floor_marker(floor, _PALETTE["orange" if active_control == "merged_black_level" else "ivory"], scale)
     sources, targets = _tone_anchor_levels(model)
     for index, (source_j, target_j) in enumerate(zip(sources, targets, strict=True)):
         hovered = tone_geometry.KNOT_FIELDS[index][0] == active_control
         color = _PALETTE["text" if hovered else ("orange" if index == selected else "ivory")]
         center = _curve_point(rect, source_j, target_j, peak_j)
-        if index < len(TONE_CONTRAST_FIELDS):
+        if index in (1, 2):
             tangent = tone_geometry.tangent(rect, center, model.slopes[index + 1], scale)
             _lines(tangent, _PALETTE["ink"], 4 * scale)
             _lines(tangent, color, (2. if hovered else 1.4) * scale)
-        if index == 2:
+        if index == 0:
+            # A diamond on the arc is a grab cue rather than a movable knot.
+            cx, cy = center
+            for size, tint in ((6., _PALETTE["ink"]), (4., color)):
+                r = size * scale
+                _fill_polygon(((cx-r, cy), (cx, cy+r), (cx+r, cy), (cx, cy-r)), tint)
+        elif index == 2:
             # A square distinguishes the slope-only reference white.
             r = 4 * scale
             x0, y0 = center[0] - r, center[1] - r
@@ -444,7 +446,7 @@ def _draw_appearance(box, state, key, tone, appearance_settings, active_control)
     compact = width < 124 * scale
     distribution = None if state is None else state.appearance
     status = None if state is None else state.appearance_status
-    _fill(rect, _PALETTE["plot_highlight" if active_control == "saturation_stops" else "plot"])
+    _fill(rect, _PALETTE["plot"])
 
     guide = []
     for index, value in enumerate((0., *distribution_geometry.SAMPLES, math.inf)):
@@ -498,12 +500,8 @@ def _draw_appearance(box, state, key, tone, appearance_settings, active_control)
     title_y = box["curve_title"][1] + 8 * scale
     _text(localization.tr("scope.appearance.title"), left, title_y, _PLOT_TITLE_SIZE * scale,
           _PALETTE["text"], column_width)
-    if status == "preview":
-        _text(localization.tr("scope.appearance.preview"), right - 4 * scale,
-              y + 4 * scale, 8 * scale, _PALETTE["text"], width - 8 * scale, align=1.)
-    elif status in {"updating", "bake", "unavailable", "error"}:
-        status_id = status if status in {"bake", "unavailable"} else (
-            "unavailable" if status == "error" else "updating")
+    if status in {"bake", "unavailable", "error"}:
+        status_id = "bake" if status == "bake" else "unavailable"
         _text(localization.tr("scope.appearance." + status_id), x + width * .5,
               y + height * .5 - 3 * scale, 8 * scale,
               _PALETTE["orange" if status_id == "unavailable" else "text"],
@@ -514,15 +512,18 @@ def _draw_appearance(box, state, key, tone, appearance_settings, active_control)
                   _PALETTE["muted"], width - 4 * scale, align=.5)
 
     caps = distribution_geometry.contrast_handles(rect, appearance_settings, scale)
-    left, _, right = distribution_geometry.contrast_samples(rect, appearance_settings)
     active = active_control in distribution_geometry.CONTRAST_HANDLES
     tint = _PALETTE["orange" if active else "ivory"]
-    _lines((left, caps[0], right, caps[2]), tint, 1.5 * scale)
     _contrast_caps(caps, tint, scale)
 
 
 def _tone_readout(mode, linear, tone, appearance, *, compact=False):
     tr = localization.tr
+    if mode == "toe_lift_ev":
+        value = tone.toe_lift_ev
+        label = tr("gizmo.toe_lift_ev" if compact else "property.toe_lift_ev")
+        limit = min(abs(value - v) for v in tone_geometry.toe_limits(tone)) < 1.e-5
+        return f"↕ {label}  {value:+.2f}" + (" · " + tr("gizmo.limit") if limit else "")
     if mode in tone_geometry.KNOTS:
         fields = tone_geometry.KNOTS[mode]
         labels = []
@@ -541,7 +542,7 @@ def _tone_readout(mode, linear, tone, appearance, *, compact=False):
     if mode == "exposure":
         return f"{tr('property.exposure')}  {linear.exposure:+.2f} EV"
     if mode == "merged_black_level":
-        return f"{tr('property.merged_black_level')}  {tone.merged_black_level:.3f} Jₐ"
+        return f"{tr('property.merged_black_level')}  {tone.merged_black_level:.3f} J"
     return None
 
 
@@ -575,7 +576,7 @@ def _draw_tone_legend(rect, scale):
     span = 8 * scale
     _contrast_caps(((pivot[0] - span, cy), pivot, (pivot[0] + span, cy)), tint, .6 * scale)
     _regional_icon(regional, tint, scale)
-    _black_disc(black, tint, .6 * scale)
+    _floor_marker(black, tint, .6 * scale)
 
 
 def _draw_tone(box, state, key, linear, tone, appearance, selected, active_control):
@@ -618,12 +619,14 @@ def _warp_slider(rect, label, value, limits, scale):
     _lines(((knob, rail - 2 * scale), (knob, rail + 2 * scale)), _PALETTE["orange"], 2 * scale)
 
 
-def _draw_warp(box, state, key, warp, toning, tone, selection, anchor, family):
+_RING_COLORS = ("B", "B", "C", "ivory", "ivory")
+
+
+def _draw_warp(box, state, key, warp, toning, anchor, family, *, active_ring=None, ring_held=False):
     rect, scale = box["scope"], box["scale"]
     x, y, side, _ = rect
     radius = side * .5
     center = (x + radius, y + radius)
-    tone_index = None if selection == 5 else selection
     view = warp_geometry.web(warp, toning)
 
     def screen(point):
@@ -637,12 +640,28 @@ def _draw_warp(box, state, key, warp, toning, tone, selection, anchor, family):
     _lines(((x, center[1]), (x + side, center[1]), (center[0], y), (center[0], y + side)),
            _PALETTE["grid"], scale, cache=("warp axes", rect))
     if state is not None and state.warp is not None:
-        _draw_trace(rect, state.warp[selection], (key, "warp"))
+        if isinstance(state.warp, warp_scope.Preview):
+            trace = state.warp.ring if ring_held else state.warp.disk
+        else:
+            trace = state.warp[active_ring] if ring_held else state.warp[-1]
+        _draw_trace(rect, trace, (key, "warp"))
     _lines(segments(view.spokes), (*_PALETTE["reference"][:3], .43), .8 * scale)
     _lines(segments(view.edges), _PALETTE["orange"], scale)
     for point in view.reference:
         _lines(_target_corners(screen(point), 6 * scale, 2.5 * scale),
                _PALETTE["reference"], scale)
+    radii = warp_geometry.ring_radii(side, scale)
+    for index, point in enumerate(view.centers):
+        if index != active_ring:
+            color = _PALETTE[_RING_COLORS[index]]
+            if ring_held:
+                color = (*color[:3], .3)
+            _circle(screen(point), radii[index], color, 1.4 * scale, clip=rect)
+    if active_ring is not None:
+        point = screen(view.centers[active_ring])
+        color = _PALETTE[_RING_COLORS[active_ring]]
+        _circle(point, radii[active_ring], _PALETTE["ink"], 4 * scale, clip=rect)
+        _circle(point, radii[active_ring], color, 2.4 * scale, clip=rect)
     for index, point in enumerate(view.midpoints):
         color = _PALETTE["text" if index == anchor and family == "midpoint" else "orange"]
         px, py = screen(point)
@@ -653,8 +672,6 @@ def _draw_warp(box, state, key, warp, toning, tone, selection, anchor, family):
     for index, corner in enumerate(view.corners):
         radial_color = _PALETTE["text" if index == anchor and family == "radial" else "orange"]
         _circle(screen(corner), 4 * scale, radial_color, 2 * scale)
-    if tone_index is not None:
-        _circle(screen(view.centers[tone_index]), 5 * scale, _PALETTE["C"], 2 * scale)
     for label, px, py in (("+a", center[0] + 4 * scale, y + side - 11 * scale),
                           ("−a", center[0] + 4 * scale, y + 3 * scale),
                           ("+b", x + 3 * scale, center[1] + 4 * scale),
@@ -662,17 +679,16 @@ def _draw_warp(box, state, key, warp, toning, tone, selection, anchor, family):
         _text(label, px, py, 8 * scale, _PALETTE["muted"], 16 * scale)
     _text(localization.tr("scope.warp.title"), x, y - 20 * scale, 10 * scale,
           _PALETTE["text"], side)
-    filters = (*TONING_NAMES, "all")
-    for index, (button, band) in enumerate(zip(box["warp_tones"], filters)):
-        bx, by, bw, bh = button
-        label = localization.tr("scope.warp.filter_" + band)
-        _fill(button, _PALETTE["blue" if index == selection else "header"])
-        _text(label, bx + bw * .5, by + bh * .3, 9 * scale, _PALETTE["text"], bw, align=.5)
+    title_x, title_y, width, _ = box["warp_anchor_title"]
+    if active_ring is not None:
+        label = localization.tr("tone." + TONING_NAMES[active_ring])
+        _text(label, title_x + width, title_y, 9 * scale, _PALETTE[_RING_COLORS[active_ring]],
+              width * .5, align=1.)
+        width = width * .5 - 3 * scale
     if anchor is not None:
         label = localization.tr("hue." + HUES[anchor])
         if family == "midpoint":
             label += "–" + localization.tr("hue." + HUES[(anchor + 1) % 6])
-        title_x, title_y, width, _ = box["warp_anchor_title"]
         _text(label, title_x, title_y, 9 * scale, _PALETTE["text"], width)
         for field, rail in box["warp_sliders"].items():
             _warp_slider(rail, localization.tr("property.warp_" + field),
@@ -683,13 +699,13 @@ def _draw_warp(box, state, key, warp, toning, tone, selection, anchor, family):
 
 def _draw_output_controls(box, settings, active_control, scale):
     for field, (x, y, width, height) in box["output_sliders"].items():
-        active = active_control == field
-        color = _PALETTE["C" if active else "orange"]
+        active = settings.compression_enabled and active_control == field
+        color = _PALETTE["C" if active else "orange" if settings.compression_enabled else "outline"]
+        label_color = _PALETTE["text" if settings.compression_enabled else "muted"]
         value = getattr(settings, field)
         label = localization.tr(("gizmo." if width < 160 * scale else "property.") + field)
-        digits = 5 if field == "compression_knee" and value >= .9995 else 3
-        _text(label, x, y + height * .52, 9 * scale, _PALETTE["text"], width - 44 * scale)
-        _text(f"{value:.{digits}f}", x + width, y + height * .52, 9 * scale, color,
+        _text(label, x, y + height * .52, 9 * scale, label_color, width - 44 * scale)
+        _text(f"{value:.3f}", x + width, y + height * .52, 9 * scale, color,
               44 * scale, align=1.)
         rail_y = y + height * .25
         thumb = x + width * output_geometry.position(field, value)
@@ -697,7 +713,7 @@ def _draw_output_controls(box, settings, active_control, scale):
         _lines(((x, rail_y), (x + width, rail_y)), _PALETTE["outline"], 3 * scale)
         _lines(((default, rail_y), (thumb, rail_y)), color, 2 * scale)
         _lines(((default, rail_y - 4 * scale), (default, rail_y + 4 * scale)),
-               _PALETTE["text"], scale)
+               label_color, scale)
         _circle((thumb, rail_y), (4. if active else 3.) * scale, color, 2 * scale)
 
 
@@ -754,30 +770,38 @@ def _draw_output(box, state, key, controls, active_control):
     marker = min(scale, width / 128.)
     _circle(screen(white), 4 * marker, _PALETTE["text"], 1.5 * scale)
     _draw_output_controls(box, settings, active_control, scale)
-    for name, active in (("clip_negative", settings.clip_negative), ("affected_only", inspecting)):
+    for name in output_geometry.BUTTONS:
+        active = inspecting if name == "affected_only" else getattr(settings, name)
         bx, by, bw, bh = box[name]
         _fill(box[name], _PALETTE["blue" if active else "header"])
-        _text(localization.tr("property." + name), bx + bw * .5, by + bh * .3,
+        label = "gizmo.compression_enabled" if name == "compression_enabled" else "property." + name
+        _text(localization.tr(label), bx + bw * .5, by + bh * .3,
               10 * scale, _PALETTE["text"], bw - 8 * scale, align=.5)
 
 
+def _stale_preview(state):
+    if state is None:
+        return False
+    if state.appearance is not None and state.appearance_status in {"updating", "retained", "preview"}:
+        return True
+    plots = (state.rgba, state.tone_histogram, state.warp, state.output)
+    return state.status in {"updating", "preview"} and any(plot is not None for plot in plots)
+
+
 def _draw_status(box, state):
-    if state is not None and state.status == "current":
+    if state is None or state.status not in {"error", "unavailable"}:
         return
-    failed = state is not None and state.status in {"error", "unavailable"}
-    title = localization.tr("scope.vectorscope.unavailable" if failed
-                            else "scope.vectorscope.updating")
-    if failed and state.error:
+    title = localization.tr("scope.vectorscope.unavailable")
+    if state.error:
         title += "  " + state.error.splitlines()[0]
     x, y, width, _ = box["status"]
     scale = box["scale"]
-    _text(title, x, y + 3 * scale, 9 * scale,
-          _PALETTE["orange" if failed else "muted"], width)
+    _text(title, x, y + 3 * scale, 9 * scale, _PALETTE["orange"], width)
 
 
 def draw(region, box, state, key, stage, linear, tone, appearance, selected, active_control,
-         warp=None, toning=None, warp_tone=5, warp_anchor=None, warp_family="radial",
-         output=None, output_only=False):
+         warp=None, toning=None, warp_anchor=None, warp_family="radial", *,
+         active_ring=None, ring_held=False, output=None, output_only=False):
     """Draw only the supplied view, with GPU state restored on exit."""
     import gpu
     from mathutils import Matrix
@@ -793,12 +817,14 @@ def draw(region, box, state, key, stage, linear, tone, appearance, selected, act
                 (0, 2 / region.height, 0, -1),
                 (0, 0, -1, 0), (0, 0, 0, 1),
             )))
-            _draw_header(box, stage, output_only=output_only)
+            _draw_header(box, stage, output_only=output_only, stale=_stale_preview(state))
             if stage == "LINEAR":
                 _draw_linear(box, state, key, linear)
             elif stage == "WARP":
-                _draw_warp(box, state, key, warp, toning, tone, warp_tone, warp_anchor,
-                           warp_family)
+                # Drawing the header text can disable blending for the Toning rings.
+                gpu.state.blend_set("ALPHA")
+                _draw_warp(box, state, key, warp, toning, warp_anchor, warp_family,
+                           active_ring=active_ring, ring_held=ring_held)
             elif stage == "OUTPUT":
                 _draw_output(box, state, key, output, active_control)
             else:

@@ -1,10 +1,10 @@
-"""PG 0.1 forward-only Output in the consuming node's scene gamut."""
+"""PG 0.1.4 forward-only Output in the consuming node's scene gamut."""
 from functools import lru_cache
 
 import numpy as np
 
-from . import pg01_spec as spec
-from .pg01_capacity import TABLE
+from . import pg014_spec as spec
+from .pg012_capacity import TABLE
 from .settings import OutputSettings, Settings
 
 
@@ -39,8 +39,12 @@ def capacity_pixels(space):
 
 
 def _capacity(table, hue, height):
-    r = (spec.AW / 3.05) * (.01 * height)**(1. / spec.GAMMA)
-    d = r / (r + 200.) - .5
+    r = spec.WHITE_RESPONSE * (.01 * height)**(1. / spec.GAMMA)
+    return _capacity_at_response(table, hue, r)
+
+
+def _capacity_at_response(table, hue, r):
+    d = r / (r + .5) - .5
     a = abs(d)
     y = 16. + np.sign(d) * np.minimum(96.*a, np.minimum(4. + 32.*a, 8. + 16.*a))
     j = np.minimum(y.astype(np.int32), 31)
@@ -64,30 +68,51 @@ def _capacity(table, hue, height):
 
 def _compress_chart(q, settings, space):
     """Map chart points in place and return the mask that needs RGB decoding."""
+    coefficient = settings.compression_coefficient
+    if not coefficient:
+        return np.zeros(len(q), dtype=bool)
     table = TABLE[GAMUTS.index(space)].astype(np.float64)
     ja, a, b = q.T
-    hue, c = np.degrees(np.arctan2(b, a)), np.hypot(a, b)
-    base = _capacity(table, hue, abs(ja))
-    start = settings.compression_knee * base
-    excess, width = np.maximum(0., c - start), (1. - settings.compression_knee) * base
-    small, large = np.minimum(excess, width), np.maximum(excess, width)
-    root = np.sqrt(np.divide(small, large, out=np.zeros_like(c), where=large > 0.))
-    target = np.minimum(base, start + small / (1. + root)**2)
-    strength = settings.compression_strength
-    out = (1. - strength) * c + strength * target
-    active = (c > start) & (out < c)
-    if not active.any():
+    c = np.hypot(a, b)
+    r = spec.WHITE_RESPONSE * (.01 * abs(ja))**(1. / spec.GAMMA)
+    # The reciprocal radius interpolates four positive table values. Even
+    # the largest entry gives a lower bound on capacity at every hue.
+    # Leave a roundoff margin and run the full shoulder near the bound.
+    upper = table[:, 3:].max() * (1. + 1.e-12)
+    candidates = np.flatnonzero(c > settings.protection * (r / upper))
+    active = np.zeros(len(q), dtype=bool)
+    if not candidates.size:
         return active
-    # At zero capacity the shoulder gives out/c = 1 - strength and J stays fixed.
-    gain = np.divide(out, c, out=np.ones_like(c), where=active)
+    hue = np.degrees(np.arctan2(b[candidates], a[candidates]))
+    base = _capacity_at_response(table, hue, r[candidates])
+    c = c[candidates]
+    start = settings.protection * base
+    excess, width = np.maximum(0., c - start), (1. - settings.protection) * base
+    # Invert the ratio outside capacity so neither fractional power sees a large argument.
+    small, large = np.minimum(excess, width), np.maximum(excess, width)
+    t = np.divide(small, large, out=np.zeros_like(c), where=large > 0.)**spec.COMPRESSION_POWER
+    divisor = np.where(excess <= width, 1. + coefficient * t, t + coefficient)
+    out = start + small / divisor**(1. / spec.COMPRESSION_POWER)
+    if coefficient == 1.:
+        np.minimum(out, base, out=out)
+    changed = (c > start) & (out < c)
+    indices = candidates[changed]
+    if not indices.size:
+        return active
+    active[indices] = True
+    # Zero capacity maps to black for every positive travel.
+    x, y = c[changed], out[changed]
+    gain = y / x
     if settings.compression_density:
-        moved = active & (base > 0.)
-        x, y, limit = c[moved], out[moved], base[moved]
+        limit = base[changed]
+        moved = limit > 0.
+        x, y, limit = x[moved], y[moved], limit[moved]
         # Stable difference y/(y+limit) - x/(x+limit).
         delta = ((y - x) / (x + limit)) * (limit / (y + limit))
-        q[moved, 0] *= np.exp2(4. * settings.compression_density * delta)
-        gain[moved] *= _capacity(table, hue[moved], abs(q[moved, 0])) / limit
-    q[active, 1:] *= gain[active, None]
+        rows = indices[moved]
+        q[rows, 0] *= np.exp2(4. * settings.compression_density * delta)
+        gain[moved] *= _capacity(table, hue[changed][moved], abs(q[rows, 0])) / limit
+    q[indices, 1:] *= gain[:, None]
     return active
 
 
@@ -98,11 +123,12 @@ def output_rgb(rgba, settings=OutputSettings(), space="Linear Rec.709"):
         raise ValueError("Output requires finite RGBA pixels")
     if space not in GAMUTS:
         raise ValueError(f"Unsupported scene RGB space: {space}")
-    if not settings.compression_strength and not settings.clip_negative:
+    compress = settings.compression_enabled and settings.compression_reach > 0.
+    if not compress and not settings.clip_negative:
         return opened
     result = opened.copy()
     rgb = result.reshape(-1, 4)[:, :3]
-    if settings.compression_strength:
+    if compress:
         chart = _chart(space)
         q = chart._encode(rgb)
         active = _compress_chart(q, settings, space)

@@ -127,6 +127,34 @@ def publication_allowed(frame_changing: bool, unevaluated: bool) -> bool:
     return not frame_changing and not unevaluated
 
 
+def evaluation_depth(depth: int, entering: bool) -> int:
+    """Closing one scene evaluation cannot open another scene's publication gate."""
+    if entering:
+        return depth + 1
+    return depth - 1 if depth > 0 else 0
+
+
+def frame_action(current: bool, changing: bool,
+                 phase: Literal["pending", "observe", "refresh", "bake"],
+                 outcome: Literal["ready", "deferred", "failed", "gone"]) -> Optional[str]:
+    """A scene remains queued until both Grade and Bake accepted the observation."""
+    if not current:
+        return None
+    if outcome == "gone":
+        return "release"
+    if changing or outcome == "deferred":
+        return "retry"
+    if outcome == "failed":
+        return "protect" if phase == "refresh" or phase == "bake" else "retry"
+    if phase == "pending":
+        return "observe"
+    if phase == "observe":
+        return "refresh"
+    if phase == "refresh":
+        return "bake"
+    return "release"
+
+
 def recipient(live: bool, same_state: bool, current: bool, preview: bool, failed: bool) -> Optional[str]:
     """Recheck at consumption. A displaced decision can only request a new decision."""
     if not live or not (current or (preview and not failed)):

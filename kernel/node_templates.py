@@ -34,7 +34,7 @@ from .grade_parameters import (
 )
 
 
-SCHEMA = 21
+SCHEMA = 25
 MANIFEST_NAME = "node_templates.json"
 BLEND_NAME = "node_templates.blend"
 STACK_SHADER_NAME = "grade_stack.glsl"

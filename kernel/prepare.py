@@ -5,23 +5,22 @@ import math
 import numpy as np
 
 from ..color_core import linear as color_linear
-from . import pg01_spec as spec
+from . import pg014_spec as spec
 from .settings import D65, SPACES
 from .settings import (LinearSettings, ToneSettings, Settings,
                        ToningSettings, AppearanceSettings,
                        Warp6Settings)
-from ..color_core.modcam16 import (encode_cones, eccentricity, INVERSE,
-                                   signed_power)
-from .warp6 import (apply_state as apply_warp, brightness, expose,
-                    inverse_rational, rational, ray)
+from .warp6 import apply_state as apply_warp, expose, inverse_rational, rational
 from .tables import readonly
 
 if TYPE_CHECKING:
     from .grade_parameters import PreparedParameters
 
-GAMMA = spec.GAMMA
 CAT16 = np.asarray(color_linear.CAT16, dtype=np.float64)
 WHITE_XYZ = np.asarray(color_linear.xyz(D65), dtype=np.float64)
+_TO_CONES = readonly(spec.XYZ_D65_TO_CONES)
+_FROM_CONES = readonly(spec.CONES_TO_XYZ_D65)
+_AB_TO_RESPONSE = readonly(spec.AB_TO_RESPONSE)
 # Columns of the fixed unit-Y basis are white, Rec.709 red and Rec.709 blue.
 # Only the two colored columns can change under a directional edit.
 _AXES, _QUARTER_TURNS = readonly(spec.linear_axes(color_linear)).transpose(1, 0, 2)
@@ -144,8 +143,10 @@ def prepare_linear(settings=LinearSettings(), space='Linear Rec.709'):
     rgb_white = color_linear.SPACES[space][1]
     before = np.asarray(color_linear.bradford(rgb_white, D65)) @ raw
     after = np.linalg.inv(before)
-    normalized = CAT16/(CAT16 @ WHITE_XYZ)[:, None]
-    to_cones = normalized @ before
+    # CAT16 is used for white balance only. The appearance basis is the
+    # sharpened ACES JMh cone matrix, adapted to the scene working white.
+    to_cones = _TO_CONES @ before
+    from_cones = after @ _FROM_CONES
     rgb = after @ matrix @ before
     # Preserve exact neutral/reset and scalar-exposure transforms.
     scalar = matrix[0, 0]
@@ -153,8 +154,8 @@ def prepare_linear(settings=LinearSettings(), space='Linear Rec.709'):
         rgb = scalar*np.eye(3)
     return PreparedLinear(settings, space, matrix, _native_array(rgb, 'RGB matrix'),
                           readonly(before), readonly(after), readonly(to_cones),
-                          readonly(np.linalg.inv(to_cones)),
-                          _native_array(normalized @ matrix @ before, 'Linear cone matrix'))
+                          readonly(from_cones),
+                          _native_array(_TO_CONES @ matrix @ before, 'Linear cone matrix'))
 
 
 def inverse_linear(linear, matrix, description='Inverse Grade'):
@@ -176,34 +177,32 @@ def inverse_linear(linear, matrix, description='Inverse Grade'):
     return adjugate(matrix)
 
 
-def viewing(reference=203.):
-    la = .1*reference
-    k = 1/(5*la+1)
-    fl = .2*k**4*5*la+.1*(1-k**4)**2*(5*la)**(1/3)
-    p = fl**.42
-    return fl, 3.05*400*p/(27.13+p)
+def _response(cones):
+    t = (spec.FL * np.abs(cones))**.42 / 27.13
+    return np.sign(cones) * np.where(t <= 1., t / (1. + t), .25 * (1. + t))
 
 
-def nits_to_j(nits, reference=203.):
-    """Normalized (J/100) neutral lightness, without response offsets."""
-    fl, _ = viewing(reference)
-    p = fl**.42
-    white = p/(27.13+p)
-    p = (fl*np.maximum(0., np.asarray(nits, dtype=np.float64))/reference)**.42
-    return ((p/(27.13+p))/white)**GAMMA
+def _height(response):
+    return np.sign(response) * (np.abs(response) / spec.WHITE_RESPONSE)**spec.GAMMA
 
 
-def _opponent_gain(ab):
-    return (1204. / spec.AW) * eccentricity(np.arctan2(ab[..., 1], ab[..., 0]))
+def nits_to_j(nits):
+    """Signed neutral J/100 in the 203 nit reference convention."""
+    return _height(_response(np.asarray(nits, dtype=np.float64) / spec.REFERENCE))
 
 
-def raw_opponents(ab):
-    ab = np.asarray(ab, dtype=np.float64)
-    return ab / _opponent_gain(ab)[..., None]
+def encode_cones(cones):
+    """Convert signed adapted cones to (J, M cos h, M sin h)."""
+    r, g, b = np.moveaxis(_response(np.asarray(cones, dtype=np.float64)), -1, 0)
+    x, z = r - g, b - g
+    j = 100. * _height(g + (2. * x + .05 * z) / 3.05)
+    a = spec.OPPONENT_GAIN * (x + z / 11.)
+    b = (spec.OPPONENT_GAIN / 9.) * (x - 2. * z)
+    return np.stack((j, a, b), axis=-1)
 
 
 def _saturate(points, settings, inverse):
-    """Contrast at a fixed raw C/|J_A| pivot, followed by saturation in stops."""
+    """Contrast at a fixed M/|J| pivot, followed by saturation in stops."""
     if settings.saturation_contrast == 1. and settings.saturation_stops == 0.:
         return points
     gain = 2.**settings.saturation_stops
@@ -229,7 +228,7 @@ _REGION_SLOPE = (1. - .8 * _REGION_PEAK) / (_REGION_LIMIT - _REGION_PEAK * _REGI
 
 
 def regional_position(h):
-    """Map unsigned H–K brightness to the regional lightness coordinate."""
+    """Map unsigned J to the regional lightness coordinate."""
     t = np.minimum(h, spec.REGIONAL_PEAK) / 100.
     shoulder = .5 * (t - 1. + np.hypot(t - 1., .15)) - _REGION_OFFSET
     return .8 * t + _REGION_SLOPE * (shoulder - t * _REGION_KNEE)
@@ -249,29 +248,27 @@ def regional_fade(position):
 
 
 def regional_gain(position, settings, *, inverse=False):
-    """Gain of raw C/|J_A| at the post-Tone H–K lightness coordinate."""
+    """Gain of M at the post-Tone lightness coordinate."""
     position = np.asarray(position)
     stops = np.where(position < spec.SATURATION[2], settings.shadow_saturation, settings.highlight_saturation)
     return np.exp2(regional_fade(position) * (-stops if inverse else stops))
 
 
 def _regional(points, settings, *, inverse=False):
-    """Adjust raw saturation on the constant-brightness ray before Black Level."""
+    """Adjust M at fixed J, including the chromatic J = 0 plane."""
     if settings.shadow_saturation == settings.highlight_saturation == 0.:
         return points
-    h = brightness(points)
-    gain = regional_gain(regional_position(h), settings, inverse=inverse)
-    active = (points[..., 0] != 0.) & np.any(points[..., 1:] != 0., axis=-1) & (gain != 1.)
+    gain = regional_gain(regional_position(np.abs(points[..., 0])), settings, inverse=inverse)
     moved = points.copy()
     moved[..., 1:] *= gain[..., None]
-    return np.where(active[..., None], ray(moved, h), points)
+    return moved
 
 
 def black_level(j, lift, *, inverse=False):
     """Rational positive branch and tangent-matched cubic for negative values."""
     if lift == 0.:
         return j
-    endpoint = spec.BLACK_ENDPOINT
+    endpoint = spec.black_endpoint(lift)
     b = lift / endpoint
     k = 2.-b
     t = np.clip(j / endpoint, -1., 1.)
@@ -303,13 +300,10 @@ class PreparedTone:
 
     reference = spec.REFERENCE
     peak = spec.DESTINATIONS['highlights']
-    fl = spec.FL
-    aw = spec.AW
-    gamma = spec.GAMMA
 
     @property
     def active(self):
-        return (any(self.settings.input_ev) or self.settings.shadow_contrast != 0.
+        return (any(self.settings.input_ev)
                 or self.settings.midtone_contrast != 0. or self.settings.white_contrast != 0.)
 
     def _curve(self, h, inverse):
@@ -339,7 +333,20 @@ class PreparedTone:
     def apply(self, points, *, inverse=False):
         if not self.active:
             return points
-        return ray(points, self._curve(brightness(points), inverse))
+        h = np.abs(np.asarray(points[..., 0], dtype=np.float64))
+        # The limiting slope also acts on M when J is exactly zero.
+        limit = 1. / self.slopes[0] if inverse else self.slopes[0]
+        gain = np.divide(self._curve(h, inverse), h, out=np.full_like(h, limit), where=h > 0.)
+        return points * gain[..., None]
+
+
+def toe_tangent(x, m):
+    """Slope at the low input x for Midtones input m, both in native J."""
+    y, middle = spec.TONE_J[:2]
+    u, u0 = np.asarray(x) / m, y / middle
+    f = (1. / (1. - u0) - .875 * u0) * (.125 + u0) / (.125 + u)
+    boost = np.maximum(0., (u0 - u) / (u0 + u))
+    return (middle - y) / m * (f * (1. + boost**2) + .875 * u)
 
 
 def prepare_tone(settings=ToneSettings()):
@@ -353,11 +360,13 @@ def prepare_tone(settings=ToneSettings()):
             source[index] = spec.neutral(nits)
     widths = np.diff(source)
     rates = np.diff(target)/widths
-    a, b = widths[:2], widths[1:3]
-    derivatives = 3.*(a+b) / ((a+2.*b)/rates[:2] + (2.*a+b)/rates[1:3])
-    derivatives *= np.exp2((settings.shadow_contrast, settings.midtone_contrast))
+    x, m = source[1:3]
+    # Use the proportional neutral chord here so Toe never moves the
+    # Midtones tangent or the upper intervals.
+    left, right = (1. - a / b) * m, 100. - m
+    mid = 3. * (left + right) / ((left + 2. * right) / (b / m) + (2. * left + right) / rates[2])
     white = math.sqrt(rates[2] * rates[3]) * 2.**settings.white_contrast
-    slopes = np.r_[rates[0], derivatives, white, rates[-1]]
+    slopes = np.r_[rates[0], toe_tangent(x, m), mid * 2.**settings.midtone_contrast, white, rates[-1]]
     return PreparedTone(settings, readonly(source/100.), readonly(target/100.),
                         readonly(rates), readonly(slopes))
 
@@ -388,12 +397,9 @@ class PreparedGrade:
     def from_cones(self): return self.linear.from_cones
     @property
     def linear_to_cones(self): return self.linear.linear_to_cones
-    @property
-    def fl(self): return self.tone.fl
-    @property
-    def aw(self): return self.tone.aw
-    @property
-    def gamma(self): return self.tone.gamma
+
+    fl = spec.FL
+    _encode_open_cones = staticmethod(encode_cones)
 
     @staticmethod
     def _validate_rgba(rgba):
@@ -402,59 +408,39 @@ class PreparedGrade:
             raise ValueError('RGBA input must contain finite four-channel pixels')
         return pixels
 
-    def _chart_from_response(self, response):
-        red, green, blue = np.moveaxis(response, -1, 0)
-        ca = (red - green) + (blue - green) / 11.
-        cb = ((red - blue) + (green - blue)) / 9.
-        factor = (1204. / self.aw) * eccentricity(np.arctan2(cb, ca))
-        ja = 100. * signed_power((2. * red + green + .05 * blue) / self.aw, self.gamma)
-        return np.stack((ja, ca * factor, cb * factor), axis=-1)
-
     def _encode(self, rgb):
-        cones = np.asarray(rgb, dtype=np.float64) @ self.linear.linear_to_cones.T
-        return self._encode_open_cones(cones)
+        return encode_cones(np.asarray(rgb, dtype=np.float64) @ self.linear.linear_to_cones.T)
 
-    def _encode_open_cones(self, cones):
-        power = self.fl ** .42 * np.abs(cones) ** .42
-        denominator = power + 27.13
-        # The DCTL opens a response above 200 as 40000 / (400 - response).
-        # In terms of cone power the same branch is linear and has no pole.
-        magnitude = np.where(power <= 27.13, 400. * power / denominator,
-                             (40000. / 10852.) * denominator)
-        return self._chart_from_response(np.sign(cones) * magnitude)
-
-    def _responses(self, q):
-        ja, a, b = np.moveaxis(q, -1, 0)
-        achromatic = self.aw * signed_power(ja / 100., 1. / self.gamma)
-        scale = self.aw / (1204. * eccentricity(np.arctan2(b, a)))
-        return np.stack((achromatic, a * scale, b * scale), axis=-1) @ INVERSE.T
-
-    def _decode_cones(self, q):
-        """Expand opened responses directly, avoiding cancellation against 400."""
-        response = self._responses(q)
+    @staticmethod
+    def _decode_cones(q):
+        """Expand signed JMh responses, continuing linearly above one half."""
+        j = q[..., :1]
+        achromatic = spec.WHITE_RESPONSE * np.sign(j) * (np.abs(j) / 100.)**(1. / spec.GAMMA)
+        response = achromatic + q[..., 1:] @ _AB_TO_RESPONSE.T
         r = np.abs(response)
-        p = np.where(r <= 200., 27.13*r/(400.-np.minimum(r, 200.)), 27.13*(.01*r-1.))
-        cones = np.sign(response) * p**(1./.42) / self.fl
+        t = np.where(r <= .5, r / np.maximum(1. - r, .5), 4. * r - 1.)
+        cones = np.sign(response) * (27.13 * t)**(1. / .42) / spec.FL
         if not np.isfinite(cones).all():
             raise ValueError('Grade produced nonfinite cones')
         return cones
 
     def _decode(self, q):
-        return self._decode_cones(q) @ self.linear.from_cones.T
+        cones = self._decode_cones(q)
+        gray = cones[..., 1:2]
+        return gray + (cones - gray) @ self.linear.from_cones.T
 
     def _toning(self, q, *, inverse=False):
         if not any(any(row) for row in self.toning.targets):
             return q
         heights = np.r_[0., spec.TONING_J]
-        pairs = np.vstack((np.zeros(2), raw_opponents(self.toning.targets)))
+        pairs = np.vstack((np.zeros(2), self.toning.targets))
         h = np.abs(q[..., 0])
         i = np.searchsorted(heights[1:-1], h, side='right')
         u = (h-heights[i])/(heights[i+1]-heights[i])
         u = np.where(i == 0, u*u*(3.-2.*u), u)
         offset = pairs[i] + (pairs[i+1]-pairs[i])*u[..., None]
-        opponents = raw_opponents(q[..., 1:]) + (-offset if inverse else offset)
         out = q.copy()
-        out[..., 1:] = opponents * _opponent_gain(opponents)[..., None]
+        out[..., 1:] += (-offset if inverse else offset)
         return out
 
     def _black(self, q, *, inverse=False):
@@ -501,11 +487,9 @@ class PreparedGrade:
     def appearance_from_rgb(self, rgba):
         """Encode already-final working RGB in the appearance chart."""
         pixels = self._validate_rgba(rgba)
-        cones = pixels[..., :3] @ self.linear.to_cones.T
-        encoded = encode_cones(cones, constants=(self.tone.fl, self.tone.aw))
-        result = np.concatenate((encoded.ja[..., None], encoded.q[..., 1:],
-                                 pixels[..., 3, None]), axis=-1)
-        return result
+        gray = pixels[..., 1:2]
+        cones = gray + (pixels[..., :3] - gray) @ self.linear.to_cones.T
+        return np.concatenate((encode_cones(cones), pixels[..., 3:]), axis=-1)
 
     def analyze_rgb(self, rgba):
         """Evaluate the final RGB and appearance state in one pipeline pass."""

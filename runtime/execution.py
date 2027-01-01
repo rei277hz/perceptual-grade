@@ -28,64 +28,11 @@ class HelperError(RuntimeError):
     pass
 
 
-@dataclass(frozen=True)
-class _Action:
-    kind: str
-    job_id: Optional[int] = None
-    error: Optional[str] = None
-    stage: Optional[str] = None
-
-
-def _actions_for(effects):
-    """Translate scalar policy authorizations in their established order."""
-    actions = []
-    if effects.clear_deadline:
-        actions.append(_Action("clear_deadline"))
-    if effects.deadline_stage is not None:
-        actions.append(_Action("deadline", stage=effects.deadline_stage))
-    if effects.launch:
-        actions.append(_Action("launch"))
-    if effects.accept:
-        actions.append(_Action("accept"))
-    if effects.pump:
-        actions.append(_Action("pump"))
-
-    publish_kinds = {
-        "preview": "publish_preview",
-        "result": "publish_result",
-        "failure": "publish_failure",
-        "cancelled": "publish_cancelled",
-    }
-    if effects.publish_kind is not None:
-        actions.append(_Action(
-            publish_kinds[effects.publish_kind], effects.publish_id,
-            effects.publish_error,
-        ))
-    if effects.dispatch_id is not None:
-        actions.append(_Action("dispatch", effects.dispatch_id))
-    if effects.send_cancel_id is not None:
-        actions.append(_Action("send_cancel", effects.send_cancel_id))
-    if effects.send_shutdown:
-        actions.append(_Action("send_shutdown"))
-    if effects.terminate:
-        actions.append(_Action("terminate"))
-    if effects.kill:
-        actions.append(_Action("kill"))
-    if effects.queue_kind == "fail":
-        actions.append(_Action("fail_queued", error=effects.queue_error))
-    elif effects.queue_kind == "cancel":
-        actions.append(_Action("cancel_queued"))
-    if effects.cleanup:
-        actions.append(_Action("cleanup"))
-    return tuple(actions)
-
-
 @dataclass
 class _Job:
     identity: int
     operation: str
     inputs: object
-    probe: bool
     profile: bool = False
     timings: tuple = ()
     state: str = "queued"
@@ -191,7 +138,7 @@ class HelperRuntime:
             return self._probe
         if self.state.phase != "stopped":
             raise HelperError("A failed helper runtime cannot be restarted")
-        job = self._new_job("gpu_probe", {}, probe=True)
+        job = self._new_job("gpu_probe", {})
         self._probe = JobHandle(self, job)
         self._queue.append(job.identity)
         self._transition(helper_policy.Event("launch", job_id=job.identity))
@@ -203,7 +150,7 @@ class HelperRuntime:
             raise HelperError("Helper must pass its startup probe before work")
         if not isinstance(operation, str) or not operation:
             raise TypeError("Helper operation name must be a nonempty string")
-        job = self._new_job(operation, inputs, probe=False, profile=profile)
+        job = self._new_job(operation, inputs, profile=profile)
         self._queue.append(job.identity)
         self._transition(helper_policy.Event("submit", job_id=job.identity))
         return JobHandle(self, job)
@@ -214,18 +161,18 @@ class HelperRuntime:
         job = handle._job
         if job.state == "finished":
             return False
-        if job.identity != self.state.active_id and job.state != "queued":
+        if job.identity != helper_policy.active_id(self.state) and job.state != "queued":
             return False
         self._transition(helper_policy.Event(
             "cancel", job_id=job.identity,
             transport=self._transport(),
         ))
-        return (job.state == "finished" or job.identity == self.state.active_id
-                or job.identity == self.state.probe_id and self.state.close_requested)
+        return (job.state == "finished" or job.identity == helper_policy.active_id(self.state)
+                or job.identity == self.state.owner_id and self.state.close_requested)
 
-    def _new_job(self, operation, inputs, *, probe, profile=False):
+    def _new_job(self, operation, inputs, *, profile=False):
         identity = next(self._serial)
-        job = _Job(identity, operation, inputs, probe, profile)
+        job = _Job(identity, operation, inputs, profile)
         self._jobs[identity] = job
         return job
 
@@ -236,7 +183,7 @@ class HelperRuntime:
 
     def _transition(self, event):
         self.state, effects = helper_policy.step(self.state, event)
-        for action in _actions_for(effects):
+        for action in effects.actions:
             self._apply(action)
 
     def _apply(self, action):
@@ -401,11 +348,12 @@ class HelperRuntime:
             ))
 
     def _next_queued(self):
+        active = helper_policy.active_id(self.state)
         selected = None
         for identity in self._queue:
             job = self._jobs.get(identity)
             selected = helper_policy.successor(
-                self.state.active_id, selected, identity, job is not None and job.state == "queued")
+                active, selected, identity, job is not None and job.state == "queued")
         return selected
 
     def _transport(self):
@@ -450,7 +398,8 @@ class HelperRuntime:
 
         identity = message.get("job")
         job = self._jobs.get(identity)
-        if job is None or identity != self.state.active_id:
+        owner = self.state
+        if job is None or identity != helper_policy.active_id(owner):
             self._release_message(message)
             return
         files = tuple(message.get("files", ()))
@@ -467,7 +416,7 @@ class HelperRuntime:
                                *message.get("timings", ()))
             job.pending_value = value
             job.pending_files = files
-            if job.probe:
+            if owner.owner_role == "active_probe":
                 expected_backend = {
                     "bake": {"NODE_TREE"},
                     "gpu": {"GPU"},
@@ -562,7 +511,7 @@ class HelperRuntime:
             self._publish_failure(identity, error)
 
     def _cancel_queued(self):
-        active_id = self.state.active_id
+        active_id = helper_policy.active_id(self.state)
         for identity in tuple(self._queue):
             if identity != active_id:
                 self._publish_cancelled(identity)

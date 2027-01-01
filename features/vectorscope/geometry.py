@@ -7,11 +7,11 @@ domains cannot drift apart when the editor is resized or scaled.
 from functools import lru_cache
 import math
 
-from ...kernel.prepare import prepare_tone
-from ...kernel.pg01_spec import LIMITS
+from ...kernel.prepare import black_level, prepare_tone
+from ...kernel.pg014_spec import LIMITS
 from ...kernel.warp6 import FIELD_RANGES
 from ...kernel.settings import OUTPUT_LIMITS
-from . import output_scope
+from . import output_geometry, output_scope
 from .tone_scope import peak_j as tone_peak_j
 from .analysis import CHROMA_LIMIT, color_bar_targets
 
@@ -71,8 +71,12 @@ def curve_point(rect, source, target, peak_j):
 
 
 def tone_anchor_levels(model):
-    # The graph shows all four landmarks, including fixed White.
-    return model.source[1:], model.target[1:]
+    # The Toe cue sits on the editable arc. The low knot itself can be
+    # indistinguishable from black at the default zoom.
+    source = model.source[1:].copy()
+    source[0] = .45 * source[1]
+    target = black_level(model.remap(100. * source), model.settings.merged_black_level)
+    return source, target / 100.
 
 
 def layout(stage, width, height, scale=1.0, position=(24.0, 24.0), size=None):
@@ -114,9 +118,9 @@ def layout(stage, width, height, scale=1.0, position=(24.0, 24.0), size=None):
     header_height = 32.0 * scale
     inner_x = px + 12 * scale
     inner_width = panel_width - 24 * scale
-    # Reserve the full wordmark when it fits. On narrow panels keep all
+    # Reserve the full wordmark and preview clock when they fit. On narrow panels keep all
     # four tabs clear of the close button and let the wordmark shorten.
-    tab_x = px + min(132 * scale, panel_width - 235 * scale)
+    tab_x = px + min(148 * scale, panel_width - 235 * scale)
     result = {
         "rect": _rect(px, py, panel_width, panel_height),
         "bounds": _rect(12 * scale, 12 * scale, available_width, available_height),
@@ -156,19 +160,11 @@ def layout(stage, width, height, scale=1.0, position=(24.0, 24.0), size=None):
         else:
             controls_x = scope_x + side + 12 * scale
             controls_width = max(0., px + panel_width - 12 * scale - controls_x)
-            selector = _rect(controls_x, scope_y + side - 28 * scale,
-                             controls_width, 22 * scale)
-            selector_gap = 2 * scale
-            selector_width = max(0., (controls_width - 5 * selector_gap) / 6.)
-            row_top = selector[1] - 18 * scale
+            row_top = scope_y + side - 18 * scale
             rows = len(FIELD_RANGES) + 1
             row_height = min(36 * scale, (row_top - py - 27 * scale) / rows)
             result.update({
                 "warp_controls": _rect(controls_x, scope_y, controls_width, side),
-                "warp_tones": tuple(_rect(
-                    controls_x + index * (selector_width + selector_gap), selector[1],
-                    selector_width, selector[3],
-                ) for index in range(6)),
                 "warp_anchor_title": _rect(controls_x, row_top, controls_width, 14 * scale),
                 "warp_sliders": {
                     field: _rect(controls_x, row_top - (index + 1) * row_height,
@@ -194,7 +190,7 @@ def layout(stage, width, height, scale=1.0, position=(24.0, 24.0), size=None):
                    chart_height / output_scope.Y_MAX)
         plot_width = unit * output_scope.X_MAX
         plot_height = unit * output_scope.Y_MAX
-        button_width = (inner_width - 6 * scale) * .5
+        button_width = (inner_width - 12 * scale) / 3
         column_x = inner_x + inner_width - column_width
         row_height = min(44 * scale, (panel_height - 132 * scale) / len(OUTPUT_LIMITS))
         row_top = py + panel_height - 66 * scale
@@ -209,9 +205,9 @@ def layout(stage, width, height, scale=1.0, position=(24.0, 24.0), size=None):
                              column_width, row_height)
                 for index, field in enumerate(OUTPUT_LIMITS)
             },
-            "clip_negative": _rect(inner_x, py + 28 * scale, button_width, 22 * scale),
-            "affected_only": _rect(inner_x + button_width + 6 * scale,
-                                  py + 28 * scale, button_width, 22 * scale),
+            **{name: _rect(inner_x + index * (button_width + 6 * scale),
+                           py + 28 * scale, button_width, 22 * scale)
+               for index, name in enumerate(output_geometry.BUTTONS)},
         })
     else:
         # Keep the outer Saturation Contrast cap clear of the curve's y-axis labels.

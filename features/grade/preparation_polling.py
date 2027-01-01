@@ -29,18 +29,23 @@ def observe_orphaned_work(runtime, scheduler):
                 or scheduler.resources(_RETIREMENT_TASK) != resources):
             scheduler.submit(
                 _RETIREMENT_TASK,
-                "lifecycle",
-                lambda: _advance_orphaned_work(runtime),
+                "retirement" if polling.reserve_gpu else "lifecycle",
+                lambda: _advance_orphaned_work(runtime, scheduler),
                 resources=resources,
             )
     elif scheduler.has(_RETIREMENT_TASK):
         scheduler.withdraw(_RETIREMENT_TASK)
 
 
-def _advance_orphaned_work(runtime):
+def _advance_orphaned_work(runtime, scheduler):
     runtime.poll_orphaned_host_work()
-    delay = runtime.host_retirement().delay_ms
-    return None if delay is None else delay / 1000.0
+    polling = runtime.host_retirement()
+    if polling.delay_ms is None:
+        return None
+    # A failed close changes this into an exclusive failure-recovery task.
+    if polling.reserve_gpu != ("gpu" in scheduler.resources(_RETIREMENT_TASK)):
+        observe_orphaned_work(runtime, scheduler)
+    return polling.delay_ms / 1000.0
 
 
 __all__ = (

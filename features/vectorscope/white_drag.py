@@ -4,8 +4,9 @@ from dataclasses import dataclass, replace
 
 import numpy as np
 
+from ...kernel.output import output_rgb
 from ...kernel.prepare import PreparedGrade, prepare, prepare_linear, project_source_white, project_source_white_component
-from ...kernel.settings import Settings
+from ...kernel.settings import OutputSettings, Settings
 from .analysis import _project, linear_to_rec709
 from .white_target import WhiteTarget
 
@@ -22,9 +23,10 @@ class WhiteDrag:
     _target: WhiteTarget
     _grade: PreparedGrade
     _to_rec709: np.ndarray
+    _output_settings: OutputSettings
 
     @classmethod
-    def from_target(cls, target: WhiteTarget | None, settings):
+    def from_target(cls, target: WhiteTarget | None, settings, output_settings: OutputSettings):
         """Freeze the cohort already selected by the matching Linear analysis."""
         if not isinstance(settings, Settings) or target is None or settings.linear.matrix is not None:
             return None
@@ -32,7 +34,7 @@ class WhiteDrag:
         try:
             to_rec709 = linear_to_rec709(settings.space)
             to_rec709.setflags(write=False)
-            drag = cls(target, prepare(settings), to_rec709)
+            drag = cls(target, prepare(settings), to_rec709, output_settings)
             xy = np.asarray(project_source_white(settings.linear.source_xy))
             return drag if drag._inverse_response(xy) is not None else None
         except (ValueError, np.linalg.LinAlgError):
@@ -45,7 +47,7 @@ class WhiteDrag:
         prepared = replace(self._grade, linear=linear)
         rgba = np.concatenate((self._target.rgb,
                                np.ones((len(self._target.rgb), 1))), axis=1)
-        result = prepared.forward_rgb(rgba)
+        result = output_rgb(prepared.forward_rgb(rgba), self._output_settings, prepared.space)
         cb, cr = _project(result[..., :3], np.eye(3), self._to_rec709)
         return self._target.weights @ np.column_stack((cb, cr))
 

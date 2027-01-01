@@ -1,4 +1,4 @@
-"""Handle geometry on the modCAM16 saturation disk."""
+"""Handle geometry on the JMh saturation disk."""
 
 from dataclasses import dataclass
 from functools import lru_cache
@@ -6,7 +6,7 @@ import math
 
 import numpy as np
 
-from ...kernel.pg01_spec import TONING_J
+from ...kernel.pg014_spec import TONING_J
 from ...kernel.warp6 import ANCHOR_DEGREES, FIELD_RANGES, project, project_pair
 from .appearance_scope import saturation_coordinates, saturation_position, saturation_value
 
@@ -34,30 +34,27 @@ def radial_point(warp, index):
     """Project the radial guide tip. Exposure scales J and a/b equally."""
     if type(index) is not int or index not in range(6):
         raise ValueError("Warp anchor index must be an integer from 0 through 5")
-    return np.array(_spoke_point(index, warp.radial_density[index], warp.radial_hue_offset[index]))
+    saturation = _REFERENCE_RAW_SATURATION * (1. + .01 * warp.radial_density[index])
+    return _point(ANCHOR_DEGREES[index] + warp.radial_hue_offset[index], float(saturation_position(saturation)))
 
 
-def _spoke_point(index, spread, hue):
-    angle = math.radians(ANCHOR_DEGREES[index] + hue)
-    saturation = _REFERENCE_RAW_SATURATION * (1. + .01 * spread)
-    radius = float(saturation_position(saturation))
-    return -radius * math.sin(angle), radius * math.cos(angle)
+def _point(degrees, radius):
+    angle = math.radians(degrees)
+    return np.array((-radius * math.sin(angle), radius * math.cos(angle)))
 
 
 def _interval(warp, index):
     other = (index + 1) % 6
     angle = ANCHOR_DEGREES[index] + warp.radial_hue_offset[index]
     gap = (60. + warp.radial_hue_offset[other] - warp.radial_hue_offset[index]) % 360.
-    gain = math.sqrt((1. + .01 * warp.radial_density[index])
-                     * (1. + .01 * warp.radial_density[other]))
-    return angle, gap, gain
+    return angle, gap
 
 
 def midpoint_point(warp, index):
-    angle, gap, gain = _interval(warp, index)
+    angle, gap = _interval(warp, index)
     angle += gap * (.5 + .005 * warp.midpoint_hue[index])
-    gain *= 2. ** warp.midpoint_density[index]
-    return np.array(_spoke_point(index, 100. * (gain - 1.), angle - ANCHOR_DEGREES[index]))
+    # Show the trim in stops, independent of the neighboring primary gains.
+    return _point(angle, _REFERENCE_SATURATION * (.5 + .25 * warp.midpoint_density[index]))
 
 
 @lru_cache(maxsize=16)
@@ -66,9 +63,8 @@ def web(warp, toning):
     corners = np.array([radial_point(warp, i) for i in range(6)])
     midpoints = np.array([midpoint_point(warp, i) for i in range(6)])
     centers = saturation_coordinates(np.asarray(TONING_J), toning.targets)
-    spokes = np.stack((np.zeros_like(corners), corners), axis=1)
-    path = np.stack((corners, midpoints), axis=1).reshape(-1, 2)
-    edges = np.stack((path, np.roll(path, -1, axis=0)), axis=1)
+    spokes = np.stack((np.zeros_like(midpoints), midpoints), axis=1)
+    edges = np.stack((corners, np.roll(corners, -1, axis=0)), axis=1)
     for array in (corners, midpoints, centers, spokes, edges):
         array.setflags(write=False)
     return WarpWeb(corners, midpoints, centers, spokes, edges, _REFERENCE)
@@ -102,12 +98,12 @@ def project_handle(warp, index, point, *, midpoint=False):
         return warp
     if midpoint:
         fields = ("midpoint_density", "midpoint_hue")
-        angle, gap, gain = _interval(warp, index)
-        saturation, direction = _opponent_direction(point)
-        density, hue = -1., warp.midpoint_hue[index]
-        if saturation > 0.:
-            density = math.log2(saturation / (_REFERENCE_RAW_SATURATION * gain))
-            pointer = math.degrees(math.atan2(direction[1], direction[0]))
+        angle, gap = _interval(warp, index)
+        radius = math.hypot(*point)
+        density = 4. * radius / _REFERENCE_SATURATION - 2.
+        hue = warp.midpoint_hue[index]
+        if radius > 0.:
+            pointer = math.degrees(math.atan2(-point[0], point[1]))
             hue = 200. * math.remainder(pointer - angle - .5 * gap, 360.) / gap
         requested = (density, hue)
     else:
@@ -128,21 +124,32 @@ def center_values(index, point):
     return tuple(direction * distance)
 
 
-def handle_at(rect, warp, tone_index, point, scale, *, toning):
-    if tone_index is not None and (
-            type(tone_index) is not int or tone_index not in range(5)):
-        raise ValueError("tone_index must be an integer from 0 through 4 or None")
+def ring_radii(side, scale):
+    """Toning outlines from Shadows to Highlights, in screen pixels."""
+    step = min(6. * scale, .03 * side)
+    return tuple(step * i for i in range(len(TONING_J), 0, -1))
+
+
+def handle_at(rect, warp, point, scale, *, toning):
     x, y, width, height = rect
-    origin = np.array((x + width / 2., y + height / 2.))
-    extent = np.array((width / 2., height / 2.))
-    geometry = web(warp, toning)
-    handles = []
-    if tone_index is not None:
-        handles.append(("center", tone_index, geometry.centers[tone_index]))
-    handles.extend(("radial", index, value) for index, value in enumerate(geometry.corners))
-    handles.extend(("midpoint", index, value) for index, value in enumerate(geometry.midpoints))
+    view = web(warp, toning)
+
+    def distance_to(value):
+        return math.dist(point, (x + width * .5 * (1. + value[0]), y + height * .5 * (1. + value[1])))
+
     distance, family, index = min(
-        ((math.dist(point, origin + extent * value), family, index)
-         for family, index, value in handles), key=lambda hit: hit[0],
+        ((distance_to(value), kind, i)
+         for kind, points in (("radial", view.corners), ("midpoint", view.midpoints))
+         for i, value in enumerate(points)), key=lambda hit: hit[0],
     )
+    # Keep the visible markers reachable. In their wider hit padding a
+    # nearby outline takes priority, with ties going to the smaller ring.
+    if distance <= 4. * scale:
+        return family, index
+    gap, _, band = min(
+        (abs(distance_to(center) - radius), radius, i)
+        for i, (center, radius) in enumerate(zip(view.centers, ring_radii(width, scale), strict=True))
+    )
+    if gap <= 3. * scale:
+        return "center", band
     return (family, index) if distance <= 8. * scale else None

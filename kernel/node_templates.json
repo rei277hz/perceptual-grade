@@ -1,12 +1,12 @@
 {
-  "blend_sha256": "d035dd3f180553bda3de494abcf2db42ab71b198eb34b1e05f3f915c80bfdcd4",
+  "blend_sha256": "922864cb1038b5437a341b5db7f54dd88361aac82594bccfc8f45891be5957de",
   "blender_version": [
     5,
     2,
     6
   ],
-  "schema": 21,
-  "shader_sha256": "b11be548c694dbce321604902e6e92d445f9ad3479d70021babb8d82e0b87a1d",
+  "schema": 25,
+  "shader_sha256": "8ec0c53b675f9f1390195c4b1292e94270a2c930db30e6a9ec1426825eecca70",
   "variants": {
     "fallback:error:CompositorNodeTree:0": {
       "kind": "fallback",
@@ -17,7 +17,7 @@
       "size": null,
       "slots": {},
       "space": null,
-      "structure_sha256": "1113045c20867c5b06ab18b5495abed866e9e67aa322d06525c1e8db6bd30974",
+      "structure_sha256": "ee9dd21b7075f93900423d828bdd458ba74e7f4b7f0b5cb7a00e81ed9851331d",
       "tree_type": "CompositorNodeTree",
       "vector": false
     },
@@ -30,7 +30,7 @@
       "size": null,
       "slots": {},
       "space": null,
-      "structure_sha256": "46008f1b1923920d6cf1472623263676b06e12540c867aa730df9ed5a90bfebe",
+      "structure_sha256": "b9c7e307d782395fd76e1ff70934f59f5fbec12b5260781fb07fa73065ad04c8",
       "tree_type": "ShaderNodeTree",
       "vector": false
     },
@@ -43,7 +43,7 @@
       "size": null,
       "slots": {},
       "space": null,
-      "structure_sha256": "0d91ece2f9489422825fd19880cd3a56874899efa2ef253e9ed05a556c97d505",
+      "structure_sha256": "2c80b4d69834e58d6543954acbb5a33e1e8c357660b06056968e399a6565dd5c",
       "tree_type": "ShaderNodeTree",
       "vector": true
     },
@@ -56,7 +56,7 @@
       "size": null,
       "slots": {},
       "space": null,
-      "structure_sha256": "25cf03d5eed6e5c93a948abe091d93e2f36cc22a38bb605d67fce066e3eb8dd4",
+      "structure_sha256": "a57acb3e982407a46f4b1ee3bf91e215164db6167b28483c2b3df1592028e120",
       "tree_type": "CompositorNodeTree",
       "vector": false
     },
@@ -69,7 +69,7 @@
       "size": null,
       "slots": {},
       "space": null,
-      "structure_sha256": "d0e3c3c0b16b89469d2a4631cfbe30fa7f6c1ddddb461dac4930461f68d7011e",
+      "structure_sha256": "68e33e24c19ed7f6d45af932a128d0bcd96625040f1b2ba85d6d8eae4c1c0f7c",
       "tree_type": "ShaderNodeTree",
       "vector": false
     },
@@ -82,16 +82,16 @@
       "size": null,
       "slots": {},
       "space": null,
-      "structure_sha256": "468c78ecfabfd1a0e2d91601dc695cedf24142ce183ef431196491763a3d4790",
+      "structure_sha256": "016a3971e8146317d9b681b6689934f6ec41772dcc2ad9ec2e51a142d4ffc99f",
       "tree_type": "ShaderNodeTree",
       "vector": true
     },
     "grade:CompositorNodeTree": {
       "kind": "grade",
-      "link_count": 1311,
+      "link_count": 992,
       "mode": null,
       "name": "PG Template Grade Compositor",
-      "node_count": 811,
+      "node_count": 620,
       "size": null,
       "slots": {
         "capacity": [
@@ -105,16 +105,16 @@
         ]
       },
       "space": null,
-      "structure_sha256": "daf0e6a9e3aa8e4ac4ecccd53eabc5d293347e75bb728bb697a2616cdbbdc07f",
+      "structure_sha256": "e51c9f126a493c0d2925e10c71f5e6176c4778bbfc7b6a8339f875940551050a",
       "tree_type": "CompositorNodeTree",
       "vector": null
     },
     "grade:ShaderNodeTree": {
       "kind": "grade",
-      "link_count": 1382,
+      "link_count": 1068,
       "mode": null,
       "name": "PG Template Grade Shader",
-      "node_count": 839,
+      "node_count": 647,
       "size": null,
       "slots": {
         "capacity": [
@@ -123,13 +123,7 @@
           "Image Texture.038",
           "Image Texture.039",
           "Image Texture.040",
-          "Image Texture.041",
-          "Image Texture.042",
-          "Image Texture.043",
-          "Image Texture.044",
-          "Image Texture.045",
-          "Image Texture.046",
-          "Image Texture.047"
+          "Image Texture.041"
         ],
         "parameter:0": [
           "Image Texture",
@@ -173,16 +167,16 @@
         ]
       },
       "space": null,
-      "structure_sha256": "ce4f854142a153f9107ed529fe9a555d531a850c7469d75ed426a10cbc3d21a9",
+      "structure_sha256": "790c01bce83c9008137763b0f6fa4e7f5f5e0f3d73794a1b7bf37ed07c6279e4",
       "tree_type": "ShaderNodeTree",
       "vector": null
     },
     "stack:CompositorNodeTree": {
       "kind": "stack",
-      "link_count": 947,
+      "link_count": 858,
       "mode": null,
       "name": "PG Template Stack Compositor",
-      "node_count": 605,
+      "node_count": 556,
       "size": null,
       "slots": {
         "basis": [
@@ -199,16 +193,16 @@
         ]
       },
       "space": null,
-      "structure_sha256": "3e1197f810355baeb0f60f0fbf46f94799daa072282ca58838f14a75d155511b",
+      "structure_sha256": "f5a30075c44672ec8290374c8238fbcc4c9c9ffdfa670363e910f039f08f16b2",
       "tree_type": "CompositorNodeTree",
       "vector": null
     },
     "stack:ShaderNodeTree": {
       "kind": "stack",
-      "link_count": 887,
+      "link_count": 798,
       "mode": null,
       "name": "PG Template Stack Shader",
-      "node_count": 568,
+      "node_count": 519,
       "size": null,
       "slots": {
         "basis": [
@@ -244,7 +238,7 @@
         ]
       },
       "space": null,
-      "structure_sha256": "cb688271584feb484a2d0a9f217512d410a9bb63e68b34145443d349444593f9",
+      "structure_sha256": "12a431a7581478fffd65edf15f79eaa95a695a337039e7a80c6ddf79fc2d09c1",
       "tree_type": "ShaderNodeTree",
       "vector": null
     },
@@ -264,7 +258,7 @@
         ]
       },
       "space": null,
-      "structure_sha256": "87ed0f32ca8385dc77cfbe37baf2ac4568e3a7dc282a6a5134023108f53300d6",
+      "structure_sha256": "c9e282902294565e245cc9ffadd8fffe2b15bb917946881fe0535e32fb1e76a1",
       "tree_type": "CompositorNodeTree",
       "vector": null
     },
@@ -284,7 +278,7 @@
         ]
       },
       "space": null,
-      "structure_sha256": "5a13d15008bd55d0c0cb6644b39cfd5500c49bb683457ffe586faa0a858fee02",
+      "structure_sha256": "04185a9da63fc02f640b6d5a1e4a6356581d112759ab81246bd63906b400e10a",
       "tree_type": "ShaderNodeTree",
       "vector": null
     }

@@ -9,7 +9,7 @@ from typing import TYPE_CHECKING
 
 import bpy
 
-from ...kernel.pg01_spec import LIMITS
+from ...kernel.pg014_spec import LIMITS
 from ...kernel.settings import AppearanceSettings, D65, OUTPUT_LIMITS, OutputSettings
 from ...kernel.tone_ui import TONE_DEFAULTS, TONE_LEVEL_FIELDS
 from ...kernel.warp6 import FIELD_RANGES as WARP_FIELD_RANGES, Warp6Settings
@@ -27,7 +27,7 @@ _POINTER_BUTTONS = {"LEFTMOUSE", "MIDDLEMOUSE", "RIGHTMOUSE", "BUTTON4MOUSE",
                     "BUTTON5MOUSE", "BUTTON6MOUSE", "BUTTON7MOUSE", "PEN", "ERASER"}
 _POINTER_MOVES = {"MOUSEMOVE", "INBETWEEN_MOUSEMOVE"}
 _TABS = ("linear_tab", "warp_tab", "tone_tab", "output_tab")
-_OUTPUT_BUTTONS = ("clip_negative", "affected_only")
+_OUTPUT_BUTTONS = output_geometry.BUTTONS
 _BUTTONS = {"close", "reset_page", *_TABS, *_OUTPUT_BUTTONS}
 _TONE_CONTROLS = tone_geometry.FIELDS | distribution_geometry.FIELDS.keys()
 _WARP_FAMILIES = {
@@ -101,13 +101,12 @@ def _tone_hit(box, tone, appearance, selected, point):
 
 
 def _vertical_control(stage, mode):
-    return (mode.startswith("balance_") or mode == "white_contrast"
+    return (mode.startswith("balance_") or mode in {"white_contrast", "toe_lift_ev", "merged_black_level"}
             or (mode == "exposure" and stage == "LINEAR"))
 
 
 def _control_cursor(stage, mode):
-    if (mode in _BUTTONS
-            or mode.startswith("warp_tone_")):
+    if mode in _BUTTONS:
         return "HAND_POINT"
     if mode in {"warp_field", "warp_neutral_protection"} or mode in OUTPUT_LIMITS:
         return "SCROLL_X"
@@ -182,7 +181,10 @@ class Interaction:
             return None
         return control.mode
 
-    def active_output_control(self, key, box, space):
+    def active_output_control(self, key, box, output):
+        space, settings, _ = output
+        if not settings.compression_enabled:
+            return None
         drag = self.drags.get(key[0])
         if drag is not None:
             return drag.mode if drag.key == key and drag.output_space == space else None
@@ -190,6 +192,27 @@ class Interaction:
         if point is not None:
             return output_geometry.control_at(box, point)
         return None
+
+    def held_ring(self, key, window, node):
+        # Show the slice from press, even before crossing the edit threshold.
+        drag = self.drags.get(key[0])
+        if (drag is not None and drag.key == key and drag.mode == "warp_center"
+                and self._drag_is_current(drag, window, node)):
+            return int(drag.fields[0].rsplit("_", 1)[1])
+        return None
+
+    def toning_feedback(self, key, window, node, box, warp, toning):
+        """Derive the highlighted band and slice directly from the pointer owner."""
+        held = self.held_ring(key, window, node)
+        if held is not None:
+            return held, True
+        if key[0] not in self.drags:
+            point = self.hover_point(key)
+            if point is not None and geometry.contains(box["scope"], point):
+                hit = warp_geometry.handle_at(box["scope"], warp, point, box["scale"], toning=toning)
+                if hit is not None and hit[0] == "center":
+                    return hit[1], False
+        return None, False
 
     def release(self, key):
         drag = self.drags.get(key[0])
@@ -303,14 +326,16 @@ class Interaction:
         same_frame = editor.frame_key(window.scene) == drag.frame
         space = None
         white_current = drag.white is None
+        compression_enabled = False
         if same_target and drag.output_space is not None:
-            space, _, _ = self.callbacks.output_settings(node)
+            space, settings, _ = self.callbacks.output_settings(node)
+            compression_enabled = settings.compression_enabled
         if same_target and same_stage and same_frame and drag.white is not None:
             white_current = self.runtime.white_drag_current(
                 drag.white.receipt, node, frame=drag.frame, stage=drag.stage,
             )
         return policy.drag_binding(same_target, same_stage, same_frame, white_current,
-                                   drag.output_space, space)
+                                   drag.output_space, space, compression_enabled)
 
     def frame_change_pre(self, scene_pointer):
         """Cancel same-scene drags before animation evaluates the destination frame."""
@@ -359,12 +384,10 @@ class Interaction:
         if geometry.contains(box["header"], point):
             return _ControlHit("header")
         if "output" in box:
-            field = output_geometry.control_at(box, point)
+            enabled = self.callbacks.output_settings(node)[1].compression_enabled
+            field = output_geometry.control_at(box, point) if enabled else None
             return _ControlHit("body") if field is None else _ControlHit(field, (field,))
         if "warp_controls" in box:
-            for index, rect in enumerate(box["warp_tones"]):
-                if geometry.contains(rect, point):
-                    return _ControlHit(f"warp_tone_{index}")
             preferences = self.editors[key]
             if preferences.warp_anchor is not None:
                 for field, rect in box["warp_sliders"].items():
@@ -374,9 +397,8 @@ class Interaction:
                 return _ControlHit("warp_neutral_protection", ("warp_neutral_protection",))
             if geometry.contains(box["scope"], point):
                 hit = warp_geometry.handle_at(
-                    box["scope"], self.callbacks.warp_settings(node),
-                    None if preferences.warp_tone == 5 else preferences.warp_tone,
-                    point, box["scale"], toning=self.callbacks.toning_settings(node),
+                    box["scope"], self.callbacks.warp_settings(node), point, box["scale"],
+                    toning=self.callbacks.toning_settings(node),
                 )
                 if hit is not None:
                     family, index = hit
@@ -414,8 +436,8 @@ class Interaction:
         inputs = self.runtime.begin_white_drag(key, node, frame=frame)
         if inputs is None:
             return None
-        receipt, target, settings = inputs
-        model = WhiteDrag.from_target(target, settings)
+        receipt, target, settings, output = inputs
+        model = WhiteDrag.from_target(target, settings, output)
         return None if model is None else _WhiteControl(receipt, model, settings.linear.source_xy)
 
     def _press_control(self, key, node, box, point, origin, frame):
@@ -447,8 +469,6 @@ class Interaction:
         elif mode == "warp_field":
             field = fields[0].removeprefix("warp_").rsplit("_", 1)[0]
             rect = box["warp_sliders"][field]
-        elif mode.startswith("warp_tone_"):
-            rect = box["warp_tones"][int(mode.rsplit("_", 1)[1])]
         elif mode.startswith("balance_"):
             linear = self.callbacks.linear_settings(node)
             positions = geometry.handle_positions(box["scope"], linear, box["scale"])
@@ -495,7 +515,7 @@ class Interaction:
     def _control_feedback(self, window, key, area, point, mode):
         stage = self.editors[key].stage
         self._set_hover_cursor(window, _control_cursor(stage, mode))
-        if mode in OUTPUT_LIMITS or (stage == "TONE" and mode in _TONE_CONTROLS):
+        if mode == "warp_center" or mode in OUTPUT_LIMITS or (stage == "TONE" and mode in _TONE_CONTROLS):
             self._set_control_hover(key[0], area, point)
         else:
             self._set_control_hover(key[0])
@@ -563,6 +583,8 @@ class Interaction:
             point = (drag.chart_origin[0] + 2. * dx / drag.rect[2],
                      drag.chart_origin[1] + 2. * dy / drag.rect[3])
             if drag.mode == "warp_center":
+                if dx == dy == 0.:
+                    return drag.values
                 index = int(drag.fields[0].rsplit("_", 1)[1])
                 return warp_geometry.center_values(index, point)
             return point
@@ -662,14 +684,12 @@ class Interaction:
         drag.last = None
 
     def _release_button(self, drag, area, region, click, node):
-        if drag.mode not in _BUTTONS and not drag.mode.startswith("warp_tone_"):
+        if drag.mode not in _BUTTONS:
             return
         point = click[0] - region.x, click[1] - region.y
         if not geometry.contains(drag.rect, point):
             return
-        if drag.mode.startswith("warp_tone_"):
-            self.editors[drag.key].warp_tone = int(drag.mode.rsplit("_", 1)[1])
-        elif drag.mode == "close":
+        if drag.mode == "close":
             self.close_editor(drag.key)
         elif drag.mode == "reset_page":
             self.callbacks.reset_page(drag.key[0], node, drag.stage)
@@ -738,13 +758,15 @@ class Interaction:
                 if drag.token is not None or distance >= 3 * drag.scale:
                     self._edit_drag(drag, node, self._drag_values(drag, node, mouse),
                                     handle_point=drag.mode in {"warp_radial", "warp_midpoint"})
-                    if drag.output_space is not None or "curve" in box:
+                    if drag.output_space is not None or "curve" in box or drag.chart_origin is not None:
                         area.tag_redraw()
             if releasing:
                 action = policy.drag_action("release", self.drags.get(window_key) is drag, drag.token)
                 if action is None:
                     return True
                 del self.drags[window_key]
+                if drag.mode == "warp_center":
+                    area.tag_redraw()
                 recording = _white_recording(drag)
                 if recording is not None:
                     recording.emit("white_drag_release", gesture_token=drag.token, pointer=mouse)

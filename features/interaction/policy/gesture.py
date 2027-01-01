@@ -201,6 +201,29 @@ def resolve(current: int, token: Optional[int],
     return Resolution(cancellation)
 
 
+def edit_conflict(same_owner: bool, same_window: bool, exclusive: bool,
+                  restoring: bool) -> bool:
+    """Native widgets can share participation, but cannot take a recovery baseline."""
+    return same_owner and not same_window and (exclusive or restoring)
+
+
+def reset_action(current: bool, same_frame: bool,
+                 phase: Literal["begin", "written", "notified"],
+                 verified: bool) -> Optional[str]:
+    """One gesture owns the entire batch through the final readback."""
+    if not current:
+        return None
+    if not same_frame:
+        return "discard"
+    if not verified:
+        return "cancel"
+    if phase == "begin":
+        return "write"
+    if phase == "written":
+        return "notify"
+    return "confirm"
+
+
 def frame_matches(epoch: int, current_epoch: int, same_position: bool,
                   before_evaluation: bool) -> bool:
     return epoch == current_epoch and (same_position or before_evaluation)
@@ -228,13 +251,25 @@ def insert_channel(same_binding: bool, live_value_matches: bool, curve_count: in
                    locked: bool = False, driven: bool = False, has_nla: bool = False,
                    tweaking: bool = False) -> Literal["native", "recorded", "error"]:
     """Never insert the destination frame's evaluated value at the press frame."""
-    if not same_binding or curve_count not in (0, 1):
+    if not same_binding or curve_count not in (0, 1) or locked or driven:
         return "error"
     if live_value_matches:
         return "native"
-    if curve_count == 1 and not locked and not driven and not has_nla and not tweaking:
+    if curve_count == 1 and not has_nla and not tweaking:
         return "recorded"
     return "error"
+
+
+def keyframe_receipt(same_tree: bool, same_binding: bool, created: bool,
+                     native: bool, verified: bool) -> Optional[str]:
+    """Only verified native creation may establish a new Action and slot."""
+    if not same_tree or not verified:
+        return None
+    if same_binding:
+        return "continue"
+    if native and created:
+        return "adopt"
+    return None
 
 
 def keyframe_allowed(confirmed: bool, live: bool, changed: bool, auto_key: bool) -> bool:

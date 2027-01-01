@@ -108,7 +108,10 @@ class StackLUTBaker:
         target_cones = targets @ self._target_cones.T
         chart = grade._encode_open_cones(target_cones)
         cones = grade._decode_cones(grade.inverse_chart(chart))
-        result = cones @ inverse_linear.T
+        # Measure the vertex used by the next Grade and the published LUT.
+        # A signed inverse can lose significant detail when stored in float32.
+        with np.errstate(over="raise", invalid="raise"):
+            result = (cones @ inverse_linear.T).astype(np.float32)
         error = np.max(np.abs(self._forward(result, grade) - targets), axis=1)
         tolerance = np.maximum(3e-5, 1e-4 * np.max(np.abs(targets), axis=1))
         residual = error / tolerance
@@ -170,7 +173,7 @@ class StackLUTBaker:
         else:
             result, residual = self._inverse(points, self._grade)
             self._inverse_approximate[start:end] |= residual > 1.
-        self._values[start:end] = result.astype(np.float32)
+        self._values[start:end] = result
         self._cursor += count
         if self._cursor == self.sample_count:
             self._cursor = 0

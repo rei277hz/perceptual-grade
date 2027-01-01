@@ -1,11 +1,11 @@
-"""Appearance Distribution controls for raw modCAM16 saturation."""
+"""Appearance Distribution controls for raw JMh saturation."""
 
 from functools import lru_cache
 import math
 
 import numpy as np
 
-from ...kernel.pg01_spec import SATURATION, SATURATION_PIVOT
+from ...kernel.pg014_spec import SATURATION, SATURATION_PIVOT
 from ...kernel.prepare import _saturate, regional_fade, regional_gain
 from ...kernel.settings import APPEARANCE_LIMITS, AppearanceSettings
 from ...kernel.tables import readonly
@@ -14,7 +14,7 @@ from .appearance_scope import saturation_position, saturation_value
 
 CONTRAST_HANDLES = ("contrast_left", "contrast_right")
 # Keep both grips away from the plot border. Their vertical coordinates
-# are in the same 1000-nit J_HK chart used by PG 0.1 regional saturation.
+# are in the same 1000-nit J chart used by PG 0.1.4 regional saturation.
 REGIONAL_HANDLES = {"shadow_saturation": .15, "highlight_saturation": .85}
 CAP_OFFSET = 9.
 FIELDS = {
@@ -97,7 +97,7 @@ def control_at(rect, appearance, point, scale):
         radius = 9. * scale
         if not center[1] - radius <= py < center[1] + radius:
             return None
-        # Keep the diamond inert even with pixel rounding on a crowded plot.
+        # Keep the reference tick inert even with pixel rounding on a crowded plot.
         if max(abs(px - center[0]), abs(py - center[1])) <= 3. * scale + .5:
             return None
         for cap, mode in zip((left, right), CONTRAST_HANDLES, strict=True):

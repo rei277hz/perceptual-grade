@@ -17,7 +17,7 @@ TONING_FIELDS = tuple(
 )
 WARP_TONING_FIELDS = TONING_FIELDS + ("warp_neutral_protection",) + WARP_ANCHOR_FIELDS
 APPEARANCE_FIELDS = tuple(APPEARANCE_LIMITS)
-OUTPUT_FIELDS = (*OUTPUT_LIMITS, "clip_negative")
+OUTPUT_FIELDS = ("compression_enabled", *OUTPUT_LIMITS, "clip_negative")
 GRADE_FIELDS = WARP_TONING_FIELDS + APPEARANCE_FIELDS
 WARP_TONING_DEFAULTS = {
     **{f"warp_{field}_{anchor}": value
@@ -31,4 +31,10 @@ GRADE_DEFAULTS = {
     **{name: getattr(AppearanceSettings(), name) for name in APPEARANCE_FIELDS},
 }
 OUTPUT_DEFAULTS = {name: getattr(OutputSettings(), name) for name in OUTPUT_FIELDS}
-OUTPUT_INPUTS = {name: "Output " + name.replace("_", " ").title() for name in OUTPUT_FIELDS}
+# The private graph receives the coefficient derived from the switch and both sliders.
+OUTPUT_INPUTS = {
+    "protection": "Output Protection",
+    "compression_coefficient": "Output Compression Coefficient",
+    "compression_density": "Output Compression Density",
+    "clip_negative": "Output Clip Negative",
+}

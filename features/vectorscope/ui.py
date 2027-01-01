@@ -33,29 +33,57 @@ class PG_OT_toggle_vectorscope(bpy.types.Operator):
     bl_translation_context = localization.CONTEXT
     bl_options = {"INTERNAL"}
 
+    # A click on an inactive node can activate it before Blender executes
+    # the button. Preserve the action shown on that button at draw time.
+    show_node: bpy.props.BoolProperty(options={"SKIP_SAVE", "HIDDEN"})
+
     @classmethod
     def poll(cls, context):
         return not _shutting_down and editor.is_node_editor(context) and (
             editor.key(context.window, context.area) in _editors
+            or getattr(context, "pg_gizmo_node", None) is not None
             or editor.selected(context.space_data) is not None)
 
     def execute(self, context):
         key = editor.key(context.window, context.area)
-        if key in _editors:
+        show = key not in _editors
+        if self.properties.is_property_set("show_node"):
+            node = getattr(context, "pg_gizmo_node", None)
+            tree = context.space_data.edit_tree
+            if (node is None or tree is None or node.id_data != tree
+                    or tree.nodes.get(node.name) != node):
+                return {"CANCELLED"}
+            show = self.show_node
+            if show:
+                if key in _editors:
+                    _release(key)
+                node.select = True
+                tree.nodes.active = node
+            elif node != editor.selected(context.space_data):
+                return {"CANCELLED"}
+        if not show:
             _close(key)
         else:
-            _editors[key] = editor.Preferences()
+            _editors.setdefault(key, editor.Preferences())
             _runtime.focus(key)
             _ensure_timer()
         context.area.tag_redraw()
         return {"FINISHED"}
 
 
-def draw_toggle(layout, context, node):
-    if editor.is_node_editor(context) and node == editor.selected(context.space_data):
-        enabled = editor.key(context.window, context.area) in _editors
-        layout.operator(PG_OT_toggle_vectorscope.bl_idname, depress=enabled,
-                        icon="HIDE_OFF" if enabled else "HIDE_ON")
+def draw_toggle(layout, context, node=None):
+    if not editor.is_node_editor(context):
+        return
+    enabled = editor.key(context.window, context.area) in _editors
+    if node is None:
+        layout.operator(PG_OT_toggle_vectorscope.bl_idname, depress=enabled, icon="GREASEPENCIL")
+        return
+    button = layout.row(align=True)
+    button.context_pointer_set("pg_gizmo_node", node)
+    active = enabled and node == editor.selected(context.space_data)
+    op = button.operator(PG_OT_toggle_vectorscope.bl_idname, text="", depress=active,
+                         icon="GREASEPENCIL")
+    op.show_node = not active
 
 
 def remember_viewport(window, x, y):
@@ -129,6 +157,22 @@ def _viewport_descriptor(window, context):
     }
 
 
+def inspection_matches(key, node, identity):
+    """Observe Blender directly. Selection can change between two UI ticks."""
+    preferences = _editors.get(key)
+    if preferences is None or preferences.stage != "OUTPUT" or _shutting_down:
+        return False
+    manager = bpy.context.window_manager
+    for window in (() if manager is None else manager.windows):
+        if window.as_pointer() != key[0] or window.screen is None:
+            continue
+        for area in window.screen.areas:
+            if area.type == "NODE_EDITOR" and area.as_pointer() == key[1]:
+                return (editor.selected(area.spaces.active) == node
+                        and editor.inspection_identity(node) == identity)
+    return False
+
+
 def _change_stage(key, stage):
     preferences = _editors[key]
     if preferences.stage == "OUTPUT" and stage != "OUTPUT":
@@ -197,6 +241,7 @@ def _observe(key, window, area, region, node):
         _runtime.observe_editor(
             key, context, node, frame=editor.frame_key(context.scene),
             stage=stage, dragging=_interaction.dragging(key),
+            held_ring=_interaction.held_ring(key, window, node) if stage == "WARP" else None,
             affected_only=output is not None and bool(output[2]),
             viewport_for=(lambda: _viewport_descriptor(window, context)
                           if node.id_data.bl_idname == "ShaderNodeTree" else None),
@@ -235,6 +280,7 @@ def _tick():
 def _refresh_editors():
     _tag_redraw(())
     observed = []
+    drags = []
     manager = bpy.context.window_manager
     windows = () if manager is None else tuple(manager.windows)
     areas = {editor.key(window, area): (window, area)
@@ -263,6 +309,10 @@ def _refresh_editors():
                 previous = _readout(key, node, window.scene)
                 _observe(key, window, area, region, node)
                 observed.append((key, window, area, node, previous))
+                if _interaction.dragging(key):
+                    ticket = _runtime.demand(key)
+                    if ticket is not None:
+                        drags.append(ticket)
             elif _runtime.has_editor(key) or preferences.inspection_binding is not None:
                 _release(key)
                 area.tag_redraw()
@@ -274,6 +324,8 @@ def _refresh_editors():
         del _last_view[key]
     _interaction.reconcile_windows(live_windows)
     active = _runtime.poll()
+    if drags:
+        _runtime.dispatch_cached_drag(drags, _interaction.dragging)
     for key, window, area, node, previous in observed:
         current = _readout(key, node, window.scene)
         if _display_changed(previous, current):
@@ -305,25 +357,31 @@ def _draw():
     box = editor.layout(context.area, region, preferences)
     if box is None:
         return
-    state = _readout(key, node, context.scene)
     callbacks = _interaction.callbacks
     output_only = editor.output_only(node)
     linear = None if output_only else callbacks.linear_settings(node)
-    tone = callbacks.tone_settings(node) if not output_only and preferences.stage in {"TONE", "WARP"} else None
+    tone = callbacks.tone_settings(node) if not output_only and preferences.stage == "TONE" else None
     appearance = (callbacks.appearance_settings(node)
                   if not output_only and preferences.stage == "TONE" else None)
     warp = callbacks.warp_settings(node) if not output_only and preferences.stage == "WARP" else None
     toning = callbacks.toning_settings(node) if not output_only and preferences.stage == "WARP" else None
     output = callbacks.output_settings(node) if preferences.stage == "OUTPUT" else None
     active_control = None
+    active_ring, ring_held = None, False
     if output is not None:
-        active_control = _interaction.active_output_control(key, box, output[0])
+        active_control = _interaction.active_output_control(key, box, output)
     elif appearance is not None:
         active_control = _interaction.active_tone_feedback(key, box, tone, appearance)
+    elif warp is not None:
+        active_ring, ring_held = _interaction.toning_feedback(key, context.window, node, box, warp, toning)
+    state = _runtime.display_state(
+        key, node, frame=editor.frame_key(context.scene), stage=preferences.stage,
+        draw_drag=_interaction.dragging(key), held_ring=active_ring if ring_held else None,
+    )
     display.draw(region, box, state, key, preferences.stage, linear, tone, appearance,
                  preferences.tone_anchor, active_control, warp, toning,
-                 preferences.warp_tone, preferences.warp_anchor,
-                 preferences.warp_family, output=output, output_only=output_only)
+                 preferences.warp_anchor, preferences.warp_family,
+                 active_ring=active_ring, ring_held=ring_held, output=output, output_only=output_only)
     if (_runtime.timing is not None and state is not None
             and state.status == "current" and state.rgba is not None):
         _runtime.record_draw(key, state.rgba)

@@ -6,49 +6,16 @@ from dataclasses import dataclass, replace
 from typing import Literal, Optional
 
 
-@dataclass(frozen=True)
-class PublicationState:
-    active: bool
-    same_source: bool
-    exact: bool
-    display_newer: bool
-
-
-@dataclass(frozen=True)
-class PublicationEvent:
-    success: bool
-
-
-@dataclass(frozen=True)
-class PublicationDecision:
-    publish: bool
-    current: bool
-    fail: bool
-
-
-@dataclass(frozen=True)
-class PublicationTransition:
-    state: PublicationState
-    effects: PublicationDecision
-
-
-def publication_step(state: PublicationState,
-                     event: PublicationEvent) -> PublicationTransition:
-    """Authorize a result against the current scalar receipts."""
-    if not state.active or not state.same_source:
-        return PublicationTransition(state, PublicationDecision(False, False, False))
-    if not event.success:
-        return PublicationTransition(state, PublicationDecision(False, False, state.exact))
-    publish = state.exact or not state.display_newer
-    return PublicationTransition(state, PublicationDecision(publish, state.exact, False))
-
-
 def publication(success: bool, active: bool, same_source: bool,
-                exact: bool, display_newer: bool) -> PublicationDecision:
-    return publication_step(
-        PublicationState(active, same_source, exact, display_newer),
-        PublicationEvent(success),
-    ).effects
+                exact: bool, display_newer: bool) -> Optional[str]:
+    """The whole publication decision, evaluated against the live receipts."""
+    if not active or not same_source:
+        return None
+    if not success:
+        return "failure" if exact else None
+    if exact:
+        return "current"
+    return None if display_newer else "retained"
 
 
 def display_current(published: bool, revision_matches: bool, source_valid: bool) -> bool:
@@ -57,24 +24,22 @@ def display_current(published: bool, revision_matches: bool, source_valid: bool)
 
 @dataclass(frozen=True)
 class ScopeState:
+    # The latest generation is live exactly while a source is requested.
+    # Keep the counter across release so an old ticket cannot match a reopened scope.
     generation: int = 0
-    desired_generation: Optional[int] = None
     capture_signature: Optional[str] = None
     source_signature: Optional[str] = None
     analysis_signature: Optional[str] = None
     source_generation: Optional[int] = None
-    desired_analysis_generation: Optional[int] = None
-    published_analysis_generation: Optional[int] = None
+    # A current error belongs to this revision. Unavailable sources retain
+    # their error revision even when there is no demand.
     revision: Optional[int] = None
-    queued_generation: Optional[int] = None
+    queued: bool = False
     active_generation: Optional[int] = None
     active_capture_signature: Optional[str] = None
-    active_source_generation: Optional[int] = None
     waiting: bool = False
     published_capture_generation: Optional[int] = None
-    published_current_generation: Optional[int] = None
-    published_source_generation: Optional[int] = None
-    failure_revision: Optional[int] = None
+    published_for_demand: bool = False
     failure_error: Optional[str] = None
 
 
@@ -104,11 +69,15 @@ class PlaybackDecision:
     error: Optional[str] = None
 
 
+def belongs_to_source(ticket: Optional[int], source: Optional[int]) -> bool:
+    """A new source starts at a fresh ticket, including after release or reset."""
+    return source is not None and ticket is not None and ticket >= source
+
+
 def _capture_owner(scope: ScopeState, worker_generation: Optional[int]) -> bool:
     return (
         worker_generation is not None and worker_generation == scope.active_generation
-        and scope.desired_generation is not None and scope.source_generation is not None
-        and scope.active_source_generation == scope.source_generation
+        and belongs_to_source(scope.active_generation, scope.source_generation)
         and scope.capture_signature is not None
         and scope.active_capture_signature == scope.capture_signature
     )
@@ -123,7 +92,7 @@ def playback_admission(scope: ScopeState, cached: bool = False,
     failure = error if error is not None else scope.failure_error
     if failure is not None:
         return PlaybackDecision(release=True, error=failure)
-    if scope.desired_generation is None or scope.capture_signature is None:
+    if scope.source_generation is None or scope.capture_signature is None:
         return PlaybackDecision(release=True)
     if cached or _capture_owner(scope, worker_generation):
         return PlaybackDecision(pin_signature=scope.capture_signature)
@@ -131,7 +100,7 @@ def playback_admission(scope: ScopeState, cached: bool = False,
         # A queued request for the newer frame must not run against this pin
         # before the first observation of the frozen input.
         return PlaybackDecision(release=True, pin_signature=previous_signature)
-    if can_offer and scope.queued_generation == scope.desired_generation and not scope.waiting:
+    if can_offer and scope.queued and not scope.waiting:
         return PlaybackDecision(offer_capture=True)
     return PlaybackDecision(release=True)
 
@@ -183,22 +152,32 @@ def accept_pixels(scope: ScopeState, generation: int, epoch: int, live_epoch: Op
 def appearance_generation(scope: ScopeState, generation: int, capture: str, source: str,
                           source_generation: int, analysis: str) -> Optional[int]:
     """Correlate the two Tone plots, including coalesced edits of identical settings."""
-    if (scope.desired_generation is None or scope.desired_generation < generation
+    if (scope.source_generation is None or scope.generation < generation
             or scope.capture_signature != capture or scope.source_signature != source
             or scope.source_generation != source_generation):
         return None
     if scope.analysis_signature == analysis:
-        return scope.desired_generation
+        return scope.generation
     return generation
+
+
+def warp_drag(dragging: bool, warmed: bool, playback: bool) -> bool:
+    """Only reduce coverage while we can already show every ring on press."""
+    return dragging and warmed and not playback
+
+
+def warp_trace(same_source: bool, held: Optional[int], band: Optional[int]) -> bool:
+    """Every drag carries the disk. A slice belongs to exactly one ring."""
+    return same_source and (held is None or held == band)
 
 
 def drag_binding(same_target: bool, same_stage: bool, same_frame: bool,
                  white_current: bool, output_space: Optional[str],
-                 current_space: Optional[str]) -> bool:
-    """Output drags also require the original working space."""
+                 current_space: Optional[str], compression_enabled: bool) -> bool:
+    """Only active compression sliders can drag, in their original working space."""
     if not (same_target and same_stage and same_frame and white_current):
         return False
-    return output_space is None or current_space == output_space
+    return output_space is None or (compression_enabled and current_space == output_space)
 
 
 def drag_action(kind: Literal["edit", "began", "release", "cancel"], owner: bool,
@@ -223,7 +202,7 @@ def drag_action(kind: Literal["edit", "began", "release", "cancel"], owner: bool
 @dataclass(frozen=True)
 class SchedulerEvent:
     kind: Literal[
-        "reconcile", "ready", "poll", "analysis_started", "pause_capture",
+        "reconcile", "ready", "poll", "collect_cached", "analysis_started", "pause_capture",
         "playback_capture",
     ]
     task_present: bool = False
@@ -240,6 +219,7 @@ class SchedulerEvent:
     ticket_generation: Optional[int] = None
     worker_matches: bool = False
     worker_is_analysis: bool = False
+    analysis_done: bool = False
     playback_active: Optional[bool] = None
     playback_requested: bool = False
 
@@ -263,10 +243,7 @@ def scheduler_decision(scope: ScopeState, event: SchedulerEvent) -> SchedulerDec
     """Authorize one coordinator operation from the current scope receipts."""
     if event.kind == "reconcile":
         active = scope.active_generation is not None
-        queued = (
-            scope.desired_generation is not None
-            and scope.queued_generation == scope.desired_generation
-        )
+        queued = scope.queued and scope.source_generation is not None
         needed = active or queued and event.phase_admitted
         register = needed and (
             not event.task_present or not event.task_configured or event.renew
@@ -305,11 +282,7 @@ def scheduler_decision(scope: ScopeState, event: SchedulerEvent) -> SchedulerDec
         # owner to poll and retire it.
         if (event.worker_matches and not owner) or event.worker_is_analysis:
             return SchedulerDecision()
-        queued = (
-            scope.desired_generation is not None
-            and scope.queued_generation == scope.desired_generation
-            and not scope.waiting
-        )
+        queued = scope.queued and scope.source_generation is not None and not scope.waiting
         return SchedulerDecision(ready=(
             queued and event.phase_admitted
             and (not event.gpu_required or event.gpu_reserved)
@@ -317,6 +290,12 @@ def scheduler_decision(scope: ScopeState, event: SchedulerEvent) -> SchedulerDec
         ))
     if event.kind == "poll":
         return SchedulerDecision(poll_worker=owner)
+    if event.kind == "collect_cached":
+        return SchedulerDecision(poll_worker=(
+            event.worker_matches and event.cached_samples and event.analysis_done
+            and event.playback_active == False
+            and _capture_owner(scope, event.worker_generation)
+        ))
     if event.kind == "analysis_started":
         return SchedulerDecision(release_gpu=owner and event.gpu_reserved)
     if event.kind == "pause_capture":
@@ -329,8 +308,8 @@ def scheduler_decision(scope: ScopeState, event: SchedulerEvent) -> SchedulerDec
             event.playback_requested
             and event.phase_admitted
             and event.task_present and event.task_configured
-            and scope.desired_generation is not None
-            and scope.queued_generation == scope.desired_generation
+            and scope.source_generation is not None
+            and scope.queued
             and not scope.waiting
             and event.worker_generation is None
             # An offer still goes through the scheduler's fallible ready check.
@@ -343,15 +322,12 @@ def scheduler_decision(scope: ScopeState, event: SchedulerEvent) -> SchedulerDec
 @dataclass(frozen=True)
 class Event:
     kind: Literal[
-        "request", "schedule", "started", "deferred", "capture_result",
-        "derived_request", "derived_result",
+        "request", "schedule", "schedule_cached", "started", "deferred", "capture_result",
         "release", "unavailable", "reset", "playback_end",
     ]
     capture_signature: Optional[str] = None
     source_signature: Optional[str] = None
     analysis_signature: Optional[str] = None
-    source_generation: Optional[int] = None
-    analysis_generation: Optional[int] = None
     cache_available: bool = False
     ticket_generation: Optional[int] = None
     success: bool = False
@@ -362,6 +338,8 @@ class Event:
     resume: bool = False
     playback_active: bool = False
     offered_generation: Optional[int] = None
+    dragging: bool = False
+    provisional: bool = False
 
 
 @dataclass(frozen=True)
@@ -370,10 +348,10 @@ class Effects:
     remove_queue: bool = False
     start: bool = False
     publish: bool = False
+    retain_preview: bool = False
     retain_samples: bool = False
     clear: bool = False
     cancel: bool = False
-    evaluate_derived: bool = False
     release_playback: bool = False
 
 
@@ -405,22 +383,11 @@ def initial_state() -> State:
     return State(ScopeState(), SchedulerState())
 
 
-def new_publication() -> PublicationState:
-    return PublicationState(False, False, False, False)
-
-
-def _clear_demand(state: ScopeState) -> ScopeState:
-    return replace(
-        state,
-        desired_generation=None,
-        capture_signature=None,
-        source_signature=None,
-        analysis_signature=None,
-        source_generation=None,
-        desired_analysis_generation=None,
-        revision=None,
-        queued_generation=None,
-        waiting=False,
+def cached_drag_matches(scope: ScopeState, event: Event) -> bool:
+    return (
+        event.dragging and event.ready and event.cache_available and not event.playback_active
+        and scope.revision == event.revision and scope.generation == event.ticket_generation
+        and scope.capture_signature is not None and scope.capture_signature == event.capture_signature
     )
 
 
@@ -431,7 +398,7 @@ def step(state: State, event: Event) -> Transition:
 
     if event.kind == "request":
         same_demand = (
-            scope.desired_generation is not None
+            scope.source_generation is not None
             and scope.capture_signature == event.capture_signature
             and scope.source_signature == event.source_signature
             and scope.analysis_signature == event.analysis_signature
@@ -452,195 +419,46 @@ def step(state: State, event: Event) -> Transition:
             else generation
         )
         active_same_capture = (
-            scope.active_generation is not None
-            and scope.active_source_generation == source_generation
+            belongs_to_source(scope.active_generation, source_generation)
             and scope.active_capture_signature == event.capture_signature
         )
-        remove_queue = scope.queued_generation is not None
-        enqueue = False
-        queued_generation = scope.queued_generation
-        published_capture_generation = scope.published_capture_generation
-        published_current_generation = scope.published_current_generation
-        published_source_generation = scope.published_source_generation
-        publish = False
-
-        if event.cache_available:
-            queued_generation = None
-            published_capture_generation = generation
-            published_current_generation = generation
-            published_source_generation = source_generation
-            publish = True
-        elif active_same_capture:
-            queued_generation = None
-        else:
-            queued_generation = generation
-            enqueue = True
-
-        scope = replace(
+        enqueue = not (event.cache_available or active_same_capture)
+        updated = replace(
             scope,
             generation=generation,
-            desired_generation=generation,
             capture_signature=event.capture_signature,
             source_signature=event.source_signature,
             analysis_signature=event.analysis_signature,
             source_generation=source_generation,
             revision=event.revision,
-            queued_generation=queued_generation,
+            queued=enqueue,
             waiting=not event.ready,
-            published_capture_generation=published_capture_generation,
-            published_current_generation=published_current_generation,
-            published_source_generation=published_source_generation,
-            failure_revision=None,
+            published_capture_generation=(
+                generation if event.cache_available else scope.published_capture_generation
+            ),
+            published_for_demand=event.cache_available,
             failure_error=None,
         )
         return Transition(
-            State(scope, scheduler),
+            State(updated, scheduler),
             Effects(
                 enqueue=enqueue,
-                remove_queue=remove_queue and (event.cache_available or active_same_capture),
-                publish=publish,
+                remove_queue=scope.queued and not enqueue,
+                publish=event.cache_available,
             ),
         )
 
-    if event.kind == "derived_request":
-        same_demand = (
-            scope.desired_generation is not None
-            and scope.capture_signature == event.capture_signature
-            and scope.source_signature == event.source_signature
-            and scope.analysis_signature == event.analysis_signature
-            and (event.source_generation is None
-                 or scope.source_generation == event.source_generation)
-            and (event.analysis_generation is None
-                 or scope.desired_analysis_generation == event.analysis_generation)
-            and scope.revision == event.revision
-        )
-        if same_demand:
-            was_waiting = scope.waiting
-            scope = replace(scope, waiting=not event.ready)
-            return Transition(
-                State(scope, scheduler),
-                Effects(
-                    evaluate_derived=was_waiting and event.ready,
-                ),
-            )
-
-        generation = scope.generation + 1
-        same_source = (
-            scope.source_signature is not None
-            and scope.source_signature == event.source_signature
-            and (event.source_generation is None
-                 or scope.source_generation == event.source_generation)
-        )
-        source_generation = event.source_generation
-        if source_generation is None:
-            source_generation = (
-                scope.source_generation
-                if same_source and scope.source_generation is not None
-                else generation
-            )
-        analysis_generation = (
-            generation if event.analysis_generation is None else event.analysis_generation
-        )
-        scope = replace(
-            scope,
-            generation=generation,
-            desired_generation=generation,
-            capture_signature=event.capture_signature,
-            source_signature=event.source_signature,
-            analysis_signature=event.analysis_signature,
-            source_generation=source_generation,
-            desired_analysis_generation=analysis_generation,
-            revision=event.revision,
-            queued_generation=None,
-            waiting=not event.ready,
-            failure_revision=None,
-            failure_error=None,
-        )
-        return Transition(
-            State(scope, scheduler),
-            Effects(evaluate_derived=event.ready),
-        )
-
-    if event.kind == "derived_result":
-        request_matches = (
-            event.ticket_generation is not None
-            and scope.desired_generation == event.ticket_generation
-            and scope.capture_signature == event.capture_signature
-            and scope.source_signature == event.source_signature
-            and scope.revision == event.revision
-        )
-        source_matches = (
-            event.source_generation is None
-            or scope.source_generation == event.source_generation
-        )
-        analysis_generation = (
-            scope.desired_analysis_generation
-            if event.analysis_generation is None else event.analysis_generation
-        )
-        generation_matches = (
-            analysis_generation is not None
-            and scope.desired_analysis_generation is not None
-            and analysis_generation <= scope.desired_analysis_generation
-        )
-        display_is_newer = (
-            scope.published_analysis_generation is not None
-            and analysis_generation is not None
-            and scope.published_analysis_generation > analysis_generation
-        )
-        current_result = (
-            generation_matches
-            and analysis_generation == scope.desired_analysis_generation
-            and scope.analysis_signature == event.analysis_signature
-        )
-        if (not request_matches or not source_matches or not generation_matches
-                or display_is_newer or not (event.success or current_result)):
-            return Transition(state, Effects())
-        failure_revision = scope.failure_revision
-        failure_error = scope.failure_error
-        if event.success:
-            failure_revision = None
-            failure_error = None
-            scope = replace(
-                scope,
-                published_capture_generation=event.ticket_generation,
-                published_current_generation=(
-                    event.ticket_generation if current_result else None
-                ),
-                published_source_generation=scope.source_generation,
-                published_analysis_generation=analysis_generation,
-                waiting=False if current_result else scope.waiting,
-                failure_revision=None,
-                failure_error=None,
-            )
-        else:
-            failure_revision = event.revision
-            failure_error = (event.error if event.error is not None
-                             else "Appearance evaluation failed")
-            scope = replace(
-                scope,
-                waiting=False,
-                failure_revision=failure_revision,
-                failure_error=failure_error,
-            )
-        return Transition(
-            State(scope, scheduler),
-            Effects(publish=event.success),
-        )
-
-    if event.kind == "schedule":
+    if event.kind in ("schedule", "schedule_cached"):
         if scheduler.busy or scope.waiting:
             return Transition(state, Effects())
-        matching_queue = (
-            event.ticket_generation is not None
-            and scope.queued_generation == event.ticket_generation
-            and scope.desired_generation == event.ticket_generation
-        )
-        if not matching_queue:
-            remove_queue = (
-                scope.queued_generation is not None
-                and event.ticket_generation != scope.queued_generation
-            )
-            return Transition(state, Effects(remove_queue=remove_queue))
+        if not scope.queued or scope.source_generation is None:
+            return Transition(state, Effects())
+        # A refresh offers the observed ticket once. A replacement keeps
+        # its queue position and must earn its own admission.
+        if event.kind == "schedule_cached" and not cached_drag_matches(scope, event):
+            return Transition(state, Effects())
+        if event.ticket_generation != scope.generation:
+            return Transition(state, Effects(remove_queue=True))
         if event.playback_active:
             opening = event.offered_generation == event.ticket_generation
             frozen = (event.cache_available and event.capture_signature is not None
@@ -651,7 +469,6 @@ def step(state: State, event: Event) -> Transition:
             scope,
             active_generation=event.ticket_generation,
             active_capture_signature=scope.capture_signature,
-            active_source_generation=scope.source_generation,
         )
         scheduler = replace(scheduler, busy=True)
         return Transition(State(scope, scheduler), Effects(start=True))
@@ -659,9 +476,9 @@ def step(state: State, event: Event) -> Transition:
     if event.kind == "started":
         if event.ticket_generation is None or scope.active_generation != event.ticket_generation:
             return Transition(state, Effects())
-        remove_queue = scope.queued_generation == event.ticket_generation
+        remove_queue = scope.queued and scope.generation == event.ticket_generation
         if remove_queue:
-            scope = replace(scope, queued_generation=None)
+            scope = replace(scope, queued=False)
         # The host can release the editor inside helper creation. At that
         # point no job existed for the original cancellation effect to reach.
         return Transition(State(scope, scheduler), Effects(
@@ -675,71 +492,63 @@ def step(state: State, event: Event) -> Transition:
         # Playback can finish a capture it already owns, but cannot replace
         # that capture once it retires without frozen pixels.
         release = (event.playback_active and not event.cache_available
-                   and scope.desired_generation is not None)
-        resume = (event.resume and not release and scope.desired_generation is not None
-                  and scope.queued_generation is None
-                  and scope.published_current_generation != scope.desired_generation)
+                   and scope.source_generation is not None)
+        resume = (event.resume and not release and scope.source_generation is not None
+                  and not scope.queued and not scope.published_for_demand)
         scope = replace(
             scope,
             active_generation=None,
             active_capture_signature=None,
-            active_source_generation=None,
-            queued_generation=scope.desired_generation if resume else scope.queued_generation,
+            queued=resume or scope.queued,
         )
         scheduler = replace(scheduler, busy=False)
         return Transition(State(scope, scheduler),
                           Effects(enqueue=resume, release_playback=release))
 
     if event.kind == "capture_result":
-        if event.ticket_generation is None or scope.active_generation != event.ticket_generation:
-            return Transition(state, Effects())
+        active = event.ticket_generation is not None and scope.active_generation == event.ticket_generation
         exact = (
-            scope.desired_generation is not None
+            scope.source_generation is not None
             and scope.capture_signature == scope.active_capture_signature
             and scope.revision == event.revision
             and (event.analysis_signature is None or event.analysis_signature == scope.analysis_signature)
         )
         same_source = (
-            scope.desired_generation is not None
-            and scope.source_generation == scope.active_source_generation
+            belongs_to_source(scope.active_generation, scope.source_generation)
             and (exact or event.allow_lagging)
         )
         display_newer = (
             scope.published_capture_generation is not None
+            and event.ticket_generation is not None
             and scope.published_capture_generation > event.ticket_generation
         )
-        decision = publication_step(
-            PublicationState(True, same_source, exact, display_newer),
-            PublicationEvent(event.success),
-        ).effects
+        decision = publication(event.success, active, same_source, exact, display_newer)
+        if not active:
+            return Transition(state, Effects())
+        publish = decision in ("current", "retained") and not event.provisional
+        retain_preview = (
+            decision in ("current", "retained") and event.provisional and not display_newer
+            and not event.playback_active and not scope.published_for_demand
+            and scope.active_capture_signature == scope.capture_signature
+        )
         published_capture_generation = scope.published_capture_generation
-        published_current_generation = scope.published_current_generation
-        published_source_generation = scope.published_source_generation
-        if decision.publish:
+        if publish or retain_preview:
             published_capture_generation = event.ticket_generation
-            published_source_generation = scope.active_source_generation
-            published_current_generation = (
-                scope.desired_generation if decision.current else None
-            )
-        failure_revision = scope.failure_revision
         failure_error = scope.failure_error
-        if decision.fail:
-            failure_revision = event.revision
+        if decision == "failure":
             failure_error = event.error if event.error is not None else "Vectorscope capture failed"
-        remove_queue = scope.queued_generation == event.ticket_generation
+        remove_queue = scope.queued and scope.generation == event.ticket_generation
         # Requests for another analysis of the same pixels coalesce while the
         # worker runs. Its samples are valid even if the old reducer failed.
         resume = (
-            scope.desired_generation is not None
-            and scope.desired_generation != event.ticket_generation
-            and scope.published_current_generation != scope.desired_generation
-            and scope.queued_generation is None
-            and scope.source_generation == scope.active_source_generation
+            scope.generation != event.ticket_generation
+            and not scope.published_for_demand
+            and not scope.queued
+            and belongs_to_source(scope.active_generation, scope.source_generation)
             and scope.capture_signature == scope.active_capture_signature
             and event.analysis_signature is not None
             and event.analysis_signature != scope.analysis_signature
         )
-        queued_generation = None if remove_queue else scope.queued_generation
         retain_samples = resume or (event.success and same_source)
         # A failed helper cannot be replaced during playback. Revoke an
         # empty pin even when a newer revision suppresses its error.
@@ -751,12 +560,9 @@ def step(state: State, event: Event) -> Transition:
             scope,
             active_generation=None,
             active_capture_signature=None,
-            active_source_generation=None,
-            queued_generation=scope.desired_generation if resume else queued_generation,
+            queued=resume or (scope.queued and not remove_queue),
             published_capture_generation=published_capture_generation,
-            published_current_generation=published_current_generation,
-            published_source_generation=published_source_generation,
-            failure_revision=failure_revision,
+            published_for_demand=decision == "current" if publish else scope.published_for_demand,
             failure_error=failure_error,
         )
         scheduler = replace(scheduler, busy=False)
@@ -765,66 +571,41 @@ def step(state: State, event: Event) -> Transition:
             Effects(
                 remove_queue=remove_queue,
                 enqueue=resume,
-                publish=decision.publish,
+                publish=publish,
+                retain_preview=retain_preview,
                 retain_samples=retain_samples,
                 release_playback=release_playback,
             ),
         )
 
-    if event.kind == "release" or event.kind == "unavailable" or event.kind == "playback_end":
+    if event.kind in ("release", "unavailable", "playback_end", "reset"):
         unavailable = event.kind == "unavailable"
         keep_display = event.kind == "playback_end"
         failure_error = event.error if event.error is not None else "Vectorscope source is unavailable"
         if (
             unavailable
-            and scope.desired_generation is None
-            and scope.failure_revision == event.revision
+            and scope.source_generation is None
+            and scope.revision == event.revision
             and scope.failure_error == failure_error
         ):
             return Transition(state, Effects())
-        had_demand = scope.desired_generation is not None
-        active_generation = scope.active_generation
-        queued_generation = scope.queued_generation
-        scope = _clear_demand(scope)
-        scope = replace(
-            scope,
+        # An outstanding worker retains its slot until its own retirement receipt.
+        cleared = ScopeState(
+            generation=scope.generation,
+            active_generation=scope.active_generation,
+            active_capture_signature=scope.active_capture_signature,
             published_capture_generation=scope.published_capture_generation if keep_display else None,
-            published_current_generation=None,
-            published_source_generation=None,
-            published_analysis_generation=None,
-            failure_revision=event.revision if unavailable else None,
+            revision=event.revision if unavailable else None,
             failure_error=failure_error if unavailable else None,
-            active_generation=active_generation,
         )
         return Transition(
-            State(scope, scheduler),
+            State(cleared, scheduler),
             Effects(
-                remove_queue=queued_generation is not None,
+                remove_queue=scope.queued,
                 clear=not keep_display,
-                cancel=had_demand and active_generation is not None,
-            ),
-        )
-
-    if event.kind == "reset":
-        active_generation = scope.active_generation
-        queued_generation = scope.queued_generation
-        scope = _clear_demand(scope)
-        scope = replace(
-            scope,
-            published_capture_generation=None,
-            published_current_generation=None,
-            published_source_generation=None,
-            published_analysis_generation=None,
-            failure_revision=None,
-            failure_error=None,
-            active_generation=active_generation,
-        )
-        return Transition(
-            State(scope, scheduler),
-            Effects(
-                remove_queue=queued_generation is not None,
-                clear=True,
-                cancel=active_generation is not None,
+                cancel=scope.active_generation is not None and (
+                    event.kind == "reset" or scope.source_generation is not None
+                ),
             ),
         )
 
@@ -834,30 +615,185 @@ def step(state: State, event: Event) -> Transition:
 def result_current(state: ScopeState, ticket_generation: int) -> bool:
     return (
         state.active_generation == ticket_generation
-        and state.desired_generation is not None
-        and state.source_generation == state.active_source_generation
+        and belongs_to_source(state.active_generation, state.source_generation)
     )
+
+
+@dataclass(frozen=True)
+class AppearanceState:
+    """The Tone distribution consumes analysis receipts, never a capture slot."""
+
+    generation: int = 0
+    capture_signature: Optional[str] = None
+    analysis_signature: Optional[str] = None
+    source_generation: Optional[int] = None
+    desired_analysis_generation: Optional[int] = None
+    published_analysis_generation: Optional[int] = None
+    revision: Optional[int] = None
+    waiting: bool = False
+    display: Optional[str] = None
+    failure_error: Optional[str] = None
+
+
+@dataclass(frozen=True)
+class PreviewObservation:
+    """Live facts for one overlay draw. No receipt survives the draw."""
+
+    generation: int
+    epoch: int
+    live_epoch: Optional[int]
+    revision: int
+    appearance_revision: int
+    exact_ticket: bool
+    context_matches: bool
+    settings_match: bool
+    dragging: bool
+    cached: bool
+    admitted: bool
+    playback: bool
+    complete: bool
+    tone: bool
+
+
+def preview_allowed(scope: ScopeState, appearance: AppearanceState,
+                    draw: PreviewObservation) -> bool:
+    """Borrow a completed result without retiring its worker or publishing it."""
+    if not (
+        draw.dragging and draw.cached and draw.admitted and not draw.playback
+        and draw.complete and draw.context_matches and draw.settings_match
+        and draw.exact_ticket and draw.generation == scope.generation
+        and _capture_owner(scope, draw.generation) and draw.epoch == draw.live_epoch
+        and scope.revision == draw.revision and not scope.waiting
+        and scope.failure_error is None and not scope.published_for_demand
+        and (scope.published_capture_generation is None
+             or scope.published_capture_generation < draw.generation)
+    ):
+        return False
+    # Waiting for the histogram's worker is normal. Its distribution must
+    # satisfy the independently observed Tone request in this same draw.
+    return not draw.tone or (
+        appearance.failure_error is None and appearance.revision == draw.appearance_revision
+        and appearance.capture_signature == scope.capture_signature
+        and appearance.source_generation == scope.source_generation
+        and appearance.analysis_signature == scope.analysis_signature
+        and appearance.desired_analysis_generation == draw.generation
+        and (appearance.published_analysis_generation is None
+             or appearance.published_analysis_generation < draw.generation)
+    )
+
+
+@dataclass(frozen=True)
+class AppearanceEvent:
+    kind: Literal["request", "result", "release", "unavailable", "reset", "playback_end"]
+    capture_signature: Optional[str] = None
+    analysis_signature: Optional[str] = None
+    source_generation: Optional[int] = None
+    analysis_generation: Optional[int] = None
+    ticket_generation: Optional[int] = None
+    revision: int = 0
+    ready: bool = True
+    success: bool = False
+    error: Optional[str] = None
+
+
+@dataclass(frozen=True)
+class AppearanceEffects:
+    action: Optional[str] = None
+
+
+def new_appearance() -> AppearanceState:
+    return AppearanceState()
+
+
+def appearance_step(state: AppearanceState, event: AppearanceEvent
+                    ) -> tuple[AppearanceState, AppearanceEffects]:
+    if event.kind in ("request", "result"):
+        if (event.source_generation is None or event.analysis_generation is None
+                or event.capture_signature is None or event.analysis_signature is None):
+            return state, AppearanceEffects()
+        same_source = (
+            state.capture_signature == event.capture_signature
+            and state.source_generation == event.source_generation
+            and state.revision == event.revision
+        )
+        exact = (state.desired_analysis_generation == event.analysis_generation
+                 and state.analysis_signature == event.analysis_signature)
+        if event.kind == "request":
+            if same_source and exact:
+                evaluate = state.waiting and event.ready
+                return (replace(state, waiting=not event.ready),
+                        AppearanceEffects("evaluate" if evaluate else None))
+            requested = replace(
+                state, generation=state.generation + 1,
+                capture_signature=event.capture_signature,
+                analysis_signature=event.analysis_signature,
+                source_generation=event.source_generation,
+                desired_analysis_generation=event.analysis_generation,
+                revision=event.revision, waiting=not event.ready,
+                display="retained" if state.display is not None else None,
+                failure_error=None,
+            )
+            return requested, AppearanceEffects("evaluate" if event.ready else None)
+
+        if (not same_source or state.generation != event.ticket_generation
+                or state.desired_analysis_generation is None
+                or event.analysis_generation > state.desired_analysis_generation
+                or (state.published_analysis_generation is not None
+                    and state.published_analysis_generation > event.analysis_generation)):
+            return state, AppearanceEffects()
+        if not event.success:
+            if not exact:
+                return state, AppearanceEffects()
+            error = event.error if event.error is not None else "Appearance evaluation failed"
+            return replace(state, waiting=False, failure_error=error), AppearanceEffects()
+        published = replace(
+            state, published_analysis_generation=event.analysis_generation,
+            display="current" if exact else "retained",
+            waiting=False if exact else state.waiting, failure_error=None,
+        )
+        return published, AppearanceEffects("publish")
+
+    if event.kind == "playback_end":
+        # Keep the plot but forget its analysis order across the playback boundary.
+        return (AppearanceState(generation=state.generation,
+                                display="retained" if state.display is not None else None),
+                AppearanceEffects())
+    if event.kind == "unavailable":
+        error = event.error if event.error is not None else "Vectorscope source is unavailable"
+        if (state.source_generation is None and state.revision == event.revision
+                and state.failure_error == error):
+            return state, AppearanceEffects()
+        return (AppearanceState(generation=state.generation, revision=event.revision,
+                                failure_error=error), AppearanceEffects("clear"))
+    return AppearanceState(generation=state.generation), AppearanceEffects("clear")
+
+
+def _readout(requested: bool, waiting: bool, error: Optional[str], published: bool,
+             revision_matches: bool, source_valid: bool) -> Readout:
+    if not source_valid or waiting:
+        return Readout("updating", None, False)
+    if error is not None:
+        if not revision_matches:
+            return Readout("updating", None, False)
+        return Readout("error", error, False)
+    if not requested:
+        return Readout("idle", None, False)
+    if not revision_matches:
+        return Readout("updating", None, False)
+    if display_current(published, revision_matches, source_valid):
+        return Readout("current", None, True)
+    return Readout("updating", None, True)
 
 
 def status(state: ScopeState, revision: Optional[int], source_valid: bool) -> Readout:
-    if not source_valid or state.waiting:
-        return Readout("updating", None, False)
-    if state.failure_error is not None:
-        if revision is not None and revision != state.failure_revision:
-            return Readout("updating", None, False)
-        return Readout("error", state.failure_error, False)
-    if state.desired_generation is None:
-        return Readout("idle", None, False)
-    if revision is not None and revision != state.revision:
-        return Readout("updating", None, False)
-    current = display_current(
-        state.published_current_generation == state.desired_generation,
-        revision is None or revision == state.revision,
-        source_valid,
-    )
-    if current:
-        return Readout("current", None, True)
-    return Readout("updating", None, True)
+    return _readout(state.source_generation is not None, state.waiting, state.failure_error,
+                    state.published_for_demand, revision is None or revision == state.revision,
+                    source_valid)
+
+
+def appearance_status(state: AppearanceState, revision: Optional[int]) -> Readout:
+    return _readout(state.source_generation is not None, state.waiting, state.failure_error,
+                    state.display == "current", revision is None or revision == state.revision, True)
 
 
 def playback_readout(readout: EditorReadout) -> EditorReadout:
@@ -870,7 +806,7 @@ def playback_readout(readout: EditorReadout) -> EditorReadout:
     )
 
 
-def project(input_state: ScopeState, appearance_state: ScopeState,
+def project(input_state: ScopeState, appearance_state: AppearanceState,
             binding_matches: bool, source_valid: bool, tone: bool,
             compatible: bool, revision: Optional[int],
             appearance_revision: Optional[int]) -> EditorReadout:
@@ -885,15 +821,14 @@ def project(input_state: ScopeState, appearance_state: ScopeState,
     if not tone:
         return EditorReadout(True, input_readout.status, input_readout.error,
                              input_show_plot, "none", None, False)
-    retained_any = appearance_state.published_capture_generation is not None
+    retained_any = appearance_state.display is not None
     if not source_valid:
         return EditorReadout(True, input_readout.status, input_readout.error,
                              input_show_plot, "updating", None, retained_any)
 
-    appearance_readout = status(appearance_state, appearance_revision, True)
-    source_capture_current = (
-        input_state.published_source_generation is not None
-        and input_state.published_source_generation == input_state.source_generation
+    appearance_readout = appearance_status(appearance_state, appearance_revision)
+    source_capture_current = belongs_to_source(
+        input_state.published_capture_generation, input_state.source_generation,
     )
     if input_readout.status == "error" or appearance_readout.status == "error":
         return EditorReadout(
@@ -901,7 +836,12 @@ def project(input_state: ScopeState, appearance_state: ScopeState,
             "error", (appearance_readout.error if appearance_readout.error is not None
                       else input_readout.error), False,
         )
-    if appearance_readout.status == "current":
+    # An input publication can trigger a draw before its derived request is observed.
+    if (appearance_readout.status == "current" and input_readout.status == "current"
+            and appearance_state.source_generation == input_state.source_generation
+            and appearance_state.desired_analysis_generation == input_state.generation
+            and appearance_state.capture_signature == input_state.capture_signature
+            and appearance_state.analysis_signature == input_state.analysis_signature):
         return EditorReadout(True, input_readout.status, input_readout.error,
                              input_show_plot, "current", None, True)
     if source_capture_current:

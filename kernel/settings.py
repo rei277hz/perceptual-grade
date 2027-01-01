@@ -1,26 +1,27 @@
-"""Authoritative settings for the PG 0.1 Grade."""
+"""Authoritative settings for the PG 0.1.4 Grade."""
 from dataclasses import dataclass, field
 from numbers import Real
 
 import numpy as np
 
-from . import pg01_spec
+from . import pg014_spec
 from .warp6 import Warp6Settings, certificate as warp6_certificate
 
 D65 = (.3127, .329)
 SPACES = ('Linear Rec.709', 'Linear Rec.2020', 'ACEScg')
-TONE_INPUT_WHITE_NITS = pg01_spec.REFERENCE
-TONE_DESTINATIONS = pg01_spec.TONE_NITS
-TONE_MIN_GAP = .1
-_LIMITS = pg01_spec.LIMITS
-TONE_INPUT_LIMITS = tuple(_LIMITS[f'input_{name}_ev'] for name in pg01_spec.DESTINATIONS)
+TONE_INPUT_WHITE_NITS = pg014_spec.REFERENCE
+TONE_DESTINATIONS = pg014_spec.TONE_NITS
+TONE_MIN_GAP = pg014_spec.MIN_TONE_GAP
+_LIMITS = pg014_spec.LIMITS
+TONE_LEVEL_FIELDS = ('toe_lift_ev', 'input_midtones_ev', 'input_highlights_ev')
+TONE_INPUT_LIMITS = tuple(_LIMITS[name] for name in TONE_LEVEL_FIELDS)
 TONE_LIMITS = {name: _LIMITS[name] for name in (
-    'midtone_contrast', 'shadow_contrast', 'white_contrast', 'merged_black_level',
+    'midtone_contrast', 'white_contrast', 'merged_black_level',
 )}
 APPEARANCE_LIMITS = {name: _LIMITS[name] for name in (
     'saturation_contrast', 'saturation_stops', 'shadow_saturation', 'highlight_saturation',
 )}
-OUTPUT_LIMITS = {name: _LIMITS[name] for name in pg01_spec.OUTPUT_NAMES}
+OUTPUT_LIMITS = {name: _LIMITS[name] for name in pg014_spec.OUTPUT_NAMES}
 
 
 def _check_fields(settings, limits):
@@ -50,23 +51,27 @@ class LinearSettings:
 
 @dataclass(frozen=True)
 class ToneSettings:
-    """Source EV offsets are relative to each fixed destination in nits."""
+    """Toe Lift, Midtones input and Highlights input in public slider order."""
     input_ev: tuple = (0., 0., 0.)
     midtone_contrast: float = 0.
-    shadow_contrast: float = 0.
     white_contrast: float = 0.
     merged_black_level: float = 0.
 
     @property
+    def toe_lift_ev(self):
+        return self.input_ev[0]
+
+    @property
     def input_nits(self):
-        return tuple(nits * 2.**ev for nits, ev in zip(TONE_DESTINATIONS, self.input_ev))
+        toe, mid, peak = self.input_ev
+        return tuple(nits * 2.**ev for nits, ev in zip(TONE_DESTINATIONS, (-toe, mid, peak)))
 
     def __post_init__(self):
         object.__setattr__(self, 'input_ev', tuple(map(float, self.input_ev)))
         if (len(self.input_ev) != 3
                 or any(not low <= value <= high
                        for value, (low, high) in zip(self.input_ev, TONE_INPUT_LIMITS))
-                or pg01_spec.neutral(self.input_nits[1]) < pg01_spec.neutral(self.input_nits[0]) + TONE_MIN_GAP):
+                or pg014_spec.neutral(self.input_nits[1]) < pg014_spec.neutral(self.input_nits[0]) + TONE_MIN_GAP):
             raise ValueError('Tone input levels must be strictly increasing and within their EV ranges')
         _check_fields(self, TONE_LIMITS)
 
@@ -98,17 +103,26 @@ class AppearanceSettings:
                 or self.shadow_saturation != 0. or self.highlight_saturation != 0.)
 
 
-@dataclass(frozen=True)
+@dataclass(frozen=True, kw_only=True)
 class OutputSettings:
-    compression_strength: float = 0.
-    compression_knee: float = .65
-    compression_density: float = 0.
+    protection: float = pg014_spec.DEFAULTS["protection"]
+    compression_reach: float = pg014_spec.DEFAULTS["compression_reach"]
+    compression_density: float = pg014_spec.DEFAULTS["compression_density"]
+    compression_enabled: bool = True
     clip_negative: bool = False
 
     def __post_init__(self):
-        if not isinstance(self.clip_negative, bool):
-            raise ValueError('Clip Negative must be boolean')
+        if not isinstance(self.compression_enabled, bool) or not isinstance(self.clip_negative, bool):
+            raise ValueError('Gamut Compression and Clip Negative must be boolean')
         _check_fields(self, OUTPUT_LIMITS)
+
+    @property
+    def compression_coefficient(self):
+        """One derived scalar per node. Zero bypasses compression independently of clipping."""
+        if not self.compression_enabled or not self.compression_reach:
+            return 0.
+        w = (1. - self.protection) * (1. - self.compression_reach)
+        return 1. - (w / (w + pg014_spec.REACH_SCALE * self.compression_reach))**pg014_spec.COMPRESSION_POWER
 
 
 @dataclass(frozen=True)
@@ -135,30 +149,29 @@ class Settings:
         if self.space not in SPACES:
             raise ValueError(f'Unsupported scene RGB space: {self.space}')
 
-    def pg01_controls(self, output=OutputSettings()):
-        """Export native PG 0.1 sliders without introducing a second Grade state."""
+    def pg014_controls(self, output=OutputSettings()):
+        """Export native PG 0.1.4 sliders without introducing a second Grade state."""
         if self.linear.matrix is not None:
-            raise ValueError('A custom XYZ matrix cannot be encoded as PG 0.1 sliders')
+            raise ValueError('A custom XYZ matrix cannot be encoded as PG 0.1.4 sliders')
         controls = dict(exposure=self.linear.exposure,
                         source_x=self.linear.source_xy[0], source_y=self.linear.source_xy[1],
                         warp_neutral_protection=self.warp.neutral_protection)
         for field in ('balance', 'spread', 'heading'):
             for axis, value in zip(('cr', 'yb'), getattr(self.linear, field)):
                 controls[f'{axis}_{field}'] = value
-        for name, value in zip(pg01_spec.DESTINATIONS, self.tone.input_ev):
-            controls[f'input_{name}_ev'] = value
+        controls.update(zip(TONE_LEVEL_FIELDS, self.tone.input_ev))
         for field in TONE_LIMITS:
             controls[field] = getattr(self.tone, field)
-        for name, pair in zip(pg01_spec.TONING_NAMES, self.toning.targets):
+        for name, pair in zip(pg014_spec.TONING_NAMES, self.toning.targets):
             controls[f'toning_{name}_a'], controls[f'toning_{name}_b'] = pair
         for field in APPEARANCE_LIMITS:
             controls[field] = getattr(self.appearance, field)
-        for field in pg01_spec.WARP_FIELDS:
+        for field in pg014_spec.WARP_FIELDS:
             for i, value in enumerate(getattr(self.warp, field)):
-                controls[pg01_spec.warp_name(field, i)] = value
+                controls[pg014_spec.warp_name(field, i)] = value
         for field in OUTPUT_LIMITS:
             controls[field] = getattr(output, field)
-        return {name: controls[name] for name in pg01_spec.CONTROL_NAMES}
+        return {name: controls[name] for name in pg014_spec.CONTROL_NAMES}
 
 
 @dataclass(frozen=True)
@@ -184,10 +197,11 @@ def stack_directions(count, directions=None):
     return tuple(directions)
 
 
-def from_pg01(controls, *, space='ACEScg', clip_negative=False):
-    """Split a full lut-fit PG 0.1 slider record into Grade and node Output."""
-    if set(controls) != set(pg01_spec.CONTROL_NAMES):
-        raise ValueError('Expected all PG 0.1 controls')
+def from_pg014(controls, *, space='ACEScg', compression_enabled=OutputSettings.compression_enabled,
+               clip_negative=OutputSettings.clip_negative):
+    """Split a full lut-fit PG 0.1.4 slider record into Grade and node Output."""
+    if set(controls) != set(pg014_spec.CONTROL_NAMES):
+        raise ValueError('Expected all PG 0.1.4 controls')
     for name, (low, high) in _LIMITS.items():
         value = controls[name]
         if isinstance(value, bool) or not isinstance(value, Real) or not low <= value <= high:
@@ -201,19 +215,19 @@ def from_pg01(controls, *, space='ACEScg', clip_negative=False):
         balance=pair('balance'), spread=pair('spread'), heading=pair('heading'),
     )
     tone = ToneSettings(
-        input_ev=tuple(controls[f'input_{name}_ev'] for name in pg01_spec.DESTINATIONS),
+        input_ev=tuple(controls[name] for name in TONE_LEVEL_FIELDS),
         **{name: controls[name] for name in TONE_LIMITS},
     )
     warp = Warp6Settings(
         neutral_protection=controls['warp_neutral_protection'],
-        **{field: tuple(controls[pg01_spec.warp_name(field, i)] for i in range(len(pg01_spec.HUES)))
-           for field in pg01_spec.WARP_FIELDS},
+        **{field: tuple(controls[pg014_spec.warp_name(field, i)] for i in range(len(pg014_spec.HUES)))
+           for field in pg014_spec.WARP_FIELDS},
     )
     toning = ToningSettings(tuple(
-        (controls[f'toning_{name}_a'], controls[f'toning_{name}_b']) for name in pg01_spec.TONING_NAMES
+        (controls[f'toning_{name}_a'], controls[f'toning_{name}_b']) for name in pg014_spec.TONING_NAMES
     ))
     appearance = AppearanceSettings(**{name: controls[name] for name in APPEARANCE_LIMITS})
-    output = OutputSettings(clip_negative=clip_negative,
+    output = OutputSettings(compression_enabled=compression_enabled, clip_negative=clip_negative,
                             **{name: controls[name] for name in OUTPUT_LIMITS})
     return Settings(linear=linear, tone=tone, warp=warp, toning=toning,
                     appearance=appearance, space=space), output

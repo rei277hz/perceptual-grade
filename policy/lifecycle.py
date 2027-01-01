@@ -75,6 +75,47 @@ def fallback(current: bool, admitted: bool) -> Effects:
     return Effects("apply")
 
 
+def fallback_receipt(current: bool, deferred: bool, error: bool,
+                     installed: bool, asynchronous: bool) -> Effects:
+    """A scoped render or recovery pass owns its own failed attempts."""
+    if not current:
+        return Effects()
+    if deferred or not installed:
+        # A rejected pending graph is an installation failure. Its caller
+        # must fail closed instead of repeatedly attempting a preview.
+        if asynchronous and (deferred or error):
+            return Effects("retry", retry_ms=20)
+        return Effects("unconfirmed")
+    return Effects("confirmed")
+
+
+def failure_notice(failed: bool, marked: bool, verified: bool) -> Optional[str]:
+    """The graph can lag the decision in either direction during publication."""
+    if failed or marked:
+        if verified:
+            return "magenta"
+        return "unprotected"
+    return None
+
+
+def startup(current: bool, frame_pending: bool, grades_current: bool,
+            orphaned: bool, bake_checked: bool, bake_pending: bool) -> Effects:
+    """A noncurrent reader needs either a live producer or a bounded repair turn."""
+    if not current:
+        return Effects()
+    if frame_pending:
+        return Effects(retry_ms=20)
+    if not grades_current:
+        if orphaned:
+            return Effects("repair", retry_ms=200)
+        return Effects(retry_ms=20)
+    if not bake_checked:
+        return Effects("reconcile_bake")
+    if bake_pending:
+        return Effects(retry_ms=20)
+    return Effects("finish", scheduler_phase="ready")
+
+
 def next_delay_ms(state: State, generation: int, retry_ms: Optional[int]) -> Optional[int]:
     """Keep a shared timer alive if a nested change replaced its current turn."""
     if generation != state.generation:
