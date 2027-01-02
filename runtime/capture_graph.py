@@ -6,9 +6,8 @@ import json
 import math
 from pathlib import Path
 
-from ..kernel.grade_ui import OUTPUT_DEFAULTS, GRADE_FIELDS, OUTPUT_FIELDS
+from ..kernel.controls import OUTPUT_DEFAULTS, GRADE_FIELDS, OUTPUT_FIELDS, TONE_FIELDS
 from ..kernel.lut import STACK_COMPOSITION_SCHEMA, STACK_INVERSE_SCHEMA
-from ..kernel.tone_ui import TONE_FIELDS
 from . import effective_grade_graph
 from .capture_images import datablock_key, route_datablock
 from .compositor_effects import compositor_occurrences, matching_compositor_occurrences
@@ -408,7 +407,7 @@ def _absolute_path(host, path, library=None):
         return str(Path(resolved).expanduser())
 
 
-def _image_state(host, image, *, full):
+def _image_state(host, image, *, full, fingerprint=True):
     """Return stable Image metadata without reading or hashing pixel payloads."""
     source = str(image.source)
     if source in {"MOVIE", "SEQUENCE"}:
@@ -429,6 +428,8 @@ def _image_state(host, image, *, full):
         raise RouteBlocked("source_empty", "Bake source Image has no loaded pixels")
     if full and width * height * 16 > MAX_PIXEL_BYTES:
         raise RouteBlocked("dimensions", "Bake source Image exceeds the 512 MiB pixel budget")
+    if not fingerprint:
+        return None, width, height
     packed = getattr(image, "packed_file", None)
     state = (
         semantic_identity(image),
@@ -545,8 +546,11 @@ def instance_observations(inventory):
 class Walker:
     def __init__(self, host, scene, *, owner_kind, owner, full, compositor,
                  compositor_locator, dependencies=None, allow_dynamic_images=False,
-                 validate_geometry=None, inspection_for=None):
+                 validate_geometry=None, inspection_for=None, fingerprint=True):
         self.host, self.scene, self.full = host, scene, full
+        # Bake UI eligibility follows the same links, restrictions and dimensions
+        # as a passive receipt, without serializing input values or file metadata.
+        self.fingerprint = fingerprint
         self.owner = (owner_kind, datablock_key(host, owner))
         self.compositor = compositor
         self.compositor_locator = compositor_locator
@@ -575,11 +579,12 @@ class Walker:
             links = _links(socket)
         if len(links) > 1 and not getattr(socket, "is_multi_input", False):
             raise RouteBlocked("input_links", "Bake input has multiple effective sources")
-        self.graph.append(("input", tuple(semantic_identity(item) for item in parents),
-                           semantic_identity(socket.node), _socket_name(socket),
-                           None if links else _plain(getattr(socket, "default_value", None)),
-                           tuple((semantic_identity(link.from_node), _socket_name(link.from_socket))
-                                 for link in links)))
+        if self.fingerprint:
+            self.graph.append(("input", tuple(semantic_identity(item) for item in parents),
+                               semantic_identity(socket.node), _socket_name(socket),
+                               None if links else _plain(getattr(socket, "default_value", None)),
+                               tuple((semantic_identity(link.from_node), _socket_name(link.from_socket))
+                                     for link in links)))
         for link in links:
             self.output(link.from_node, link.from_socket, parents)
 
@@ -626,13 +631,13 @@ class Walker:
                 self.image_states[image_identity] = state, width, height
             else:
                 self.image_states[image_identity] = _image_state(
-                    self.host, image, full=self.full,
+                    self.host, image, full=self.full, fingerprint=self.fingerprint,
                 )
             self.add_dependency(image)
         state, width, height = self.image_states[image_identity]
         self.image_pointers.add(identity(image))
-        key = (tuple(semantic_identity(item) for item in parents),
-               semantic_identity(node), semantic_identity(image))
+        identify = semantic_identity if self.fingerprint else identity
+        key = (tuple(identify(item) for item in parents), identify(node), identify(image))
         previous = self.images.get(key)
         alpha = output.name in {"Alpha", "Baked Alpha"}
         sampler, reader_path = _baked_sampler(node, image) if baked else (node, ())
@@ -649,7 +654,7 @@ class Walker:
         if (baked and not self.compositor
                 and image.get(BAKE_DOMAIN) == "UV"):
             self.reasons.add("upstream_uv_bake")
-        if baked:
+        if baked and self.fingerprint:
             self.graph.append((key, "baked_sampling", item["interpolation"], item["extension"]))
         for socket in node.inputs:
             if socket.name != "Vector":
@@ -683,8 +688,9 @@ class Walker:
                 bypass = tuple(link.from_socket for link in node.internal_links if same(link.to_socket, output))
                 if len(bypass) != 1:
                     raise RouteBlocked("muted_output", "Bake cannot resolve this muted node output")
-                self.graph.append((semantic_identity(node), _socket_name(output),
-                                   "muted", _socket_name(bypass[0])))
+                if self.fingerprint:
+                    self.graph.append((semantic_identity(node), _socket_name(output),
+                                       "muted", _socket_name(bypass[0])))
                 self.input(bypass[0], parents)
                 return
             if kind == "ShaderNodeShaderToRGB":
@@ -693,27 +699,32 @@ class Walker:
                 inspecting = self.inspection_for is not None and self.inspection_for(node)
                 if (output.name in {"Baked Color", "Baked Alpha"}
                         or (bool(getattr(node, "pg_use_bake", False)) and not inspecting)):
-                    self.graph.append((semantic_identity(node), _socket_name(output), "baked"))
+                    if self.fingerprint:
+                        self.graph.append((semantic_identity(node), _socket_name(output), "baked"))
                     self._image(node, getattr(node, "pg_bake_image", None), output, parents, baked=True)
                     return
                 if output.name == "Alpha":
                     alpha = next((item for item in node.inputs if item.name == "Alpha"), None)
                     if alpha is not None:
-                        self.graph.append((semantic_identity(node), "Alpha", "alpha"))
+                        if self.fingerprint:
+                            self.graph.append((semantic_identity(node), "Alpha", "alpha"))
                         self.input(alpha, parents)
                     return
-                settings = grade_settings(node)
-                self._observe(node, output, parents, ("affected_only", settings) if inspecting else settings)
+                if self.fingerprint:
+                    settings = grade_settings(node)
+                    self._observe(node, output, parents, ("affected_only", settings) if inspecting else settings)
                 self.upstream_grades.setdefault(node_key, node)
                 for socket in node.inputs:
                     if socket.name in {"Color", "Alpha"}:
                         self.input(socket, parents)
                 return
             if kind in READER_TYPES:
-                self.graph.append((semantic_identity(node), _socket_name(output), "baked_reader"))
+                if self.fingerprint:
+                    self.graph.append((semantic_identity(node), _socket_name(output), "baked_reader"))
                 self._image(node, getattr(node, "pg_bake_image", None), output, parents, baked=True)
                 return
-            self._observe(node, output, parents)
+            if self.fingerprint:
+                self._observe(node, output, parents)
             if kind in {"ShaderNodeTexImage", "CompositorNodeImage"}:
                 self._image(node, getattr(node, "image", None), output, parents)
                 return
@@ -779,6 +790,27 @@ class Walker:
         selected = (None if not layer_name else tuple(
             layer for layer in getattr(scene, "view_layers", ()) if layer.name == layer_name))
         inventory = shader_scene_inventory(scene, view_layers=selected)
+        if self.validate_geometry is not None:
+            for obj in inventory.objects:
+                self.validate_geometry(obj)
+        if self.fingerprint:
+            self._observe_scene(scene, layer_name, inventory, engine_settings)
+        previous_owner = self.owner
+        try:
+            for kind, owner in inventory.owners:
+                tree = getattr(owner, "node_tree", None)
+                if tree is None or not getattr(owner, "use_nodes", True):
+                    continue
+                self.owner = (kind, datablock_key(self.host, owner))
+                for endpoint in tree.nodes:
+                    if (endpoint.bl_idname in {"ShaderNodeOutputMaterial", "ShaderNodeOutputWorld", "ShaderNodeOutputLight"}
+                            and getattr(endpoint, "is_active_output", True)):
+                        for socket in endpoint.inputs:
+                            self.input(socket, ())
+        finally:
+            self.owner = previous_owner
+
+    def _observe_scene(self, scene, layer_name, inventory, engine_settings):
         layer_overrides = tuple(
             (layer.name, bool(getattr(layer, "use", True)),
              semantic_identity(getattr(layer, "material_override", None)),
@@ -786,9 +818,6 @@ class Walker:
             for layer in inventory.view_layers
         )
         objects = inventory.objects
-        if self.validate_geometry is not None:
-            for obj in objects:
-                self.validate_geometry(obj)
         camera = getattr(scene, "camera", None)
         self.add_dependency(camera)
         summary = (semantic_identity(scene), layer_name, layer_overrides,
@@ -817,20 +846,6 @@ class Walker:
         ))
                                for _kind, owner in owners)
         self.render_observations.append(("owner_settings", owner_settings))
-        previous_owner = self.owner
-        try:
-            for kind, owner in owners:
-                tree = getattr(owner, "node_tree", None)
-                if tree is None or not getattr(owner, "use_nodes", True):
-                    continue
-                self.owner = (kind, datablock_key(self.host, owner))
-                for endpoint in tree.nodes:
-                    if (endpoint.bl_idname in {"ShaderNodeOutputMaterial", "ShaderNodeOutputWorld", "ShaderNodeOutputLight"}
-                            and getattr(endpoint, "is_active_output", True)):
-                        for socket in endpoint.inputs:
-                            self.input(socket, ())
-        finally:
-            self.owner = previous_owner
 
     def add_dependency(self, value):
         _collect_dependency(value, self.dependencies, self.dependency_identities)

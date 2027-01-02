@@ -132,6 +132,9 @@
   "property.saturation_contrast": "Saturation Contrast",
   "property.affected_only": "Affected Only",
   "scope.output.title": "CIE 1931 xy",
+  "scope.output.capacity": "Gamut Capacity · Log",
+  "scope.output.bin": "{low:.1f}–{high:.1f}%   ·   {count} samples",
+  "scope.output.last_bin": ">{low:.1f}%   ·   {count} samples   ·   {overflow} overflow",
   "scope.output.outside": "{count} samples outside the diagram",
   "tooltip.saturation_contrast": "Above 1, reduce saturation below M/|J| = 0.54 and increase it above. Apply global Saturation afterward.",
   "tooltip.enabled": "Include this Grade in the Stack.",
@@ -219,9 +222,9 @@
   "property.compression_enabled": "Gamut Compression",
   "tooltip.compression_enabled": "Compress saturated colors toward the scene gamut. Turn off to bypass compression and keep the slider values.",
   "property.protection": "Protection",
-  "tooltip.protection": "Leave colors unchanged up to this fraction of gamut capacity at the original lightness.",
+  "tooltip.protection": "Leave colors inside this fraction of the selected RGB gamut unchanged. At 0.85, compression begins 85% of the way from neutral to the boundary in square-root LMS.",
   "property.compression_reach": "Compression Reach",
-  "tooltip.compression_reach": "Zero bypasses compression. At 0.5, colors at 120% of capacity map to the boundary. At 1, all higher chroma approaches the boundary.",
+  "tooltip.compression_reach": "Zero turns compression off. At 0.5, colors at 120% of the limit land on the boundary. At 1, all colors with a positive neutral response compress into the gamut. Clip Negative works independently.",
   "property.compression_density": "Compression Density",
-  "tooltip.compression_density": "For positive lightness, lower Density to brighten compressed colors or raise it to darken them. Zero preserves lightness. Brightening can increase absolute chroma while keeping the same fraction of gamut capacity."
+  "tooltip.compression_density": "Lower Density to brighten compressed colors or raise it to darken them. Zero adds no exposure change. Density preserves linear chromaticity."
 }

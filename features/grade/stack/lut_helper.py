@@ -39,11 +39,11 @@ class StackHelperBackend:
         self.runtimes[backend] = runtime, probe
         return runtime, probe
 
-    def create_job(self, payload, progressive):
+    def create_job(self, payload, progressive, *, profile=False):
         _require_main_thread()
         _entries, _working_space, backend = _stack_payload(payload)
         runtime, probe = self._ensure_runtime(backend)
-        return HelperStackJob(self, runtime, probe, payload, progressive)
+        return HelperStackJob(self, runtime, probe, payload, progressive, profile=profile)
 
     def close(self):
         _require_main_thread()
@@ -65,12 +65,13 @@ class StackHelperBackend:
 class HelperStackJob:
     """Poll one Stack computation through preview and physical retirement."""
 
-    def __init__(self, backend, runtime, probe, payload, progressive):
+    def __init__(self, backend, runtime, probe, payload, progressive, *, profile=False):
         entries, working_space, solver = _stack_payload(payload)
         settings, directions = split_stack_entries(entries)
         self.backend = backend
         self.runtime = runtime
         self.probe = probe
+        self.profile = profile
         self.solver = solver
         self.inputs = {
             "settings": freeze_settings(settings),
@@ -91,7 +92,7 @@ class HelperStackJob:
             if not self.probe.poll():
                 return None
             self.probe.result()
-            self.handle = self.runtime.submit("stack_lut", self.inputs)
+            self.handle = self.runtime.submit("stack_lut", self.inputs, profile=self.profile)
         finished = self.handle.poll()
         if (self.inputs["progressive"] and not self.cancelled
                 and not self.preview_emitted):

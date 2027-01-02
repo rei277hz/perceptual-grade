@@ -3,9 +3,9 @@
 import numpy as np
 
 from ....kernel import lut
-from ....kernel.prepare import prepare_linear
+from ....kernel.prepare import encode_cones, prepare_linear
 from ....kernel.settings import stack_directions
-from .lut_gpu import PreparedStack, _inverse_matrix, _signature
+from .common import PreparedStack, _inverse_matrix, _signature
 
 
 DISPATCH_SAMPLES = 4096
@@ -50,11 +50,8 @@ class StackLUTBaker:
         self._empty_complete = False
         self._values = None
         self._closed = False
-        self._readback_pending = False
         self._inverse_max_residual = 0.0
         self._inverse_approximate = np.zeros(0, dtype=bool)
-        self.readback_seconds = {"preview": 0.0, "full": 0.0}
-        self.texture_allocation_seconds = {"preview": 0.0, "full": 0.0}
         self._inverse_matrices = tuple(
             _inverse_matrix(grade, from_lut, index) if direction == "INVERSE" else None
             for index, (grade, direction) in enumerate(zip(prepared, directions))
@@ -106,7 +103,7 @@ class StackLUTBaker:
         grade = self.prepared[grade_index]
         inverse_linear = self._inverse_matrices[grade_index]
         target_cones = targets @ self._target_cones.T
-        chart = grade._encode_open_cones(target_cones)
+        chart = encode_cones(target_cones)
         cones = grade._decode_cones(grade.inverse_chart(chart))
         # Measure the vertex used by the next Grade and the published LUT.
         # A signed inverse can lose significant detail when stored in float32.

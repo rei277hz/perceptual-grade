@@ -102,3 +102,20 @@ def reusable(same_capture: bool, same_source: bool, same_generation: bool,
              same_analysis: bool) -> bool:
     """A changed revision can reuse a completed analysis after a fresh route scan."""
     return same_capture and same_source and same_generation and same_analysis
+
+
+def retain_on_close(shader: bool, current: bool, cached: bool, playing: bool,
+                    verifiable: bool) -> bool:
+    return shader and current and cached and not playing and verifiable
+
+
+def discard_closed(complete: bool, dependency_changed: bool) -> bool:
+    return not complete or dependency_changed
+
+
+def reopen_epoch(epoch: int, same_capture: bool, same_domain: bool, same_watch: bool,
+                 cached: bool, playing: bool, ready: bool) -> Optional[int]:
+    """Only an uninterrupted observation can carry the raw pixel key across release."""
+    if same_capture and same_domain and same_watch and cached and not playing and ready:
+        return epoch
+    return None

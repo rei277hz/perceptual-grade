@@ -1,11 +1,10 @@
-"""LUT metadata, host-side packaging, and tetrahedral Stack lookup."""
+"""Stack LUT geometry and native image packing."""
 from dataclasses import dataclass
-import hashlib
 import math
 
 import numpy as np
 
-from ..color_core import linear as color_linear
+from . import linear as color_linear
 
 
 # Version the Stack math in generated LUTs, installed kernels, and image Bakes.
@@ -13,7 +12,6 @@ STACK_COMPOSITION_SCHEMA = 25
 STACK_INVERSE_SCHEMA = 20
 SIZE = 65
 PREVIEW_SIZE = 33
-CELLS = SIZE - 1
 MINIMUM = 0.0
 MAXIMUM = 1024.0
 KAPPA = 0.01
@@ -37,12 +35,12 @@ def basis(space="Linear Rec.709"):
 
 
 def basis_pixels(to_lut, from_lut):
-    """Pack neutral-preserving matrix terms for the runtime Stack basis image."""
+    """Pack neutral-preserving matrix terms for a six-pixel basis image."""
     matrices = tuple(np.asarray(matrix, dtype=np.float64)
                      for matrix in (to_lut, from_lut))
     if any(matrix.shape != (3, 3) or not np.isfinite(matrix).all()
            for matrix in matrices):
-        raise ValueError("Stack basis requires two finite 3 by 3 matrices")
+        raise ValueError("RGB basis requires two finite 3 by 3 matrices")
     vectors = []
     for matrix in matrices:
         vectors.extend((
@@ -54,7 +52,7 @@ def basis_pixels(to_lut, from_lut):
     pixels[0, :, :3] = np.asarray(vectors, dtype=np.float32)
     pixels[0, :, 3] = 1.0
     if not np.isfinite(pixels).all():
-        raise ValueError("Stack basis is not representable as float32")
+        raise ValueError("RGB basis is not representable as float32")
     return pixels
 
 
@@ -97,44 +95,6 @@ def pack_rgbe(rgb):
     return packed
 
 
-def unpack_rgbe(rgba):
-    rgba = np.asarray(rgba, dtype=np.float32)
-    return np.ldexp(rgba[..., :3], rgba[..., 3].astype(np.int32)[..., None])
-
-
-def _cell_coordinates(rgb, size=SIZE):
-    rgb = np.asarray(rgb, dtype=np.float64)
-    if rgb.shape[-1] != 3 or not np.isfinite(rgb).all():
-        raise ValueError("LUT input must be finite RGB")
-    bounded = np.clip(rgb, MINIMUM, MAXIMUM)
-    cells = size - 1
-    position = cells * np.log1p(bounded / KAPPA) / LOG_RANGE
-    index = np.clip(np.floor(position).astype(np.int64), 0, cells - 1)
-    grid = axis(size)
-    low, high = grid[index], grid[index + 1]
-    fraction = (rgb - low) / (high - low)
-    return index, fraction
-
-
-def _tetrahedral(cube, rgb):
-    rgb = np.asarray(rgb, dtype=np.float64)
-    shape = rgb.shape
-    flat = rgb.reshape(-1, 3)
-    index, fraction = _cell_coordinates(flat, cube.size)
-    # Stable descending sort makes ties prefer R, then G, then B.
-    order = np.argsort(-fraction, axis=-1, kind="stable")
-    result = np.empty_like(flat)
-    for row, (point, fractions, axes) in enumerate(zip(flat, fraction, order)):
-        current = index[row].copy()
-        value = cube.values[tuple(current)].astype(np.float64)
-        for axis_index in axes:
-            edge = cube.edge_values[axis_index][tuple(current)].astype(np.float64)
-            value = value + edge * fractions[axis_index]
-            current[axis_index] += 1
-        result[row] = value
-    return result.reshape(shape)
-
-
 @dataclass(frozen=True)
 class LinearCube:
     """Baked stack in fixed ACEScg coordinates with independent edge payloads."""
@@ -145,13 +105,6 @@ class LinearCube:
     to_lut: np.ndarray
     from_lut: np.ndarray
     size: int = SIZE
-
-    def apply_lut(self, rgb):
-        return _tetrahedral(self, rgb)
-
-    def apply(self, rgb):
-        rgb = np.asarray(rgb, dtype=np.float64)
-        return self.apply_lut(rgb @ self.to_lut.T) @ self.from_lut.T
 
     def pixels(self, *, encoded=False):
         """Return a four-plane atlas: base then forward R, G, and B edges.
@@ -179,32 +132,8 @@ class LinearCube:
     def compositor_pixels(self):
         return self.pixels(encoded=True)
 
-    def packed_values(self):
-        """Return the four independently RGBE-encoded payload planes."""
-        fields = np.concatenate((self.values[None, ...], self.edge_values), axis=0)
-        return np.stack([pack_rgbe(field.reshape(-1, 3)) for field in fields])
 
-
-def _stack_matrix(matrices, space):
-    stages = []
-    for matrix in matrices:
-        value = np.asarray(matrix, dtype=np.float64)
-        if value.shape != (3, 3) or not np.isfinite(value).all():
-            raise ValueError("Each Linear matrix must be finite 3x3")
-        stages.append(value)
-    composed = np.eye(3, dtype=np.float64)
-    for matrix in stages:
-        composed = matrix @ composed
-    to_lut, from_lut = basis(space)
-    lut_matrix = to_lut @ composed @ from_lut
-
-    digest = hashlib.sha256()
-    digest.update(space.encode("utf8"))
-    digest.update(np.asarray(composed, dtype="<f8").tobytes())
-    return lut_matrix, to_lut, from_lut, digest.hexdigest()
-
-
-__all__ = ("STACK_COMPOSITION_SCHEMA", "STACK_INVERSE_SCHEMA", "SIZE", "PREVIEW_SIZE", "CELLS", "MINIMUM", "MAXIMUM", "KAPPA",
+__all__ = ("STACK_COMPOSITION_SCHEMA", "STACK_INVERSE_SCHEMA", "SIZE", "PREVIEW_SIZE", "MINIMUM", "MAXIMUM", "KAPPA",
            "LOG_RANGE", "ATLAS_WIDTH", "ATLAS_HEIGHT", "LinearCube", "axis",
            "atlas_height", "basis", "basis_pixels", "stack_config_pixels",
-           "pack_rgbe", "unpack_rgbe")
+           "pack_rgbe")

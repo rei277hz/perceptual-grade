@@ -1,5 +1,7 @@
 """Isolated capture of a Grade's input."""
 
+from contextlib import contextmanager
+from functools import partial
 from pathlib import Path
 import tempfile
 from uuid import uuid4
@@ -11,6 +13,7 @@ from ...runtime.capture_host import (
 )
 from ...runtime.capture_images import route_datablock
 from ...runtime.capture_graph import identity
+from ...runtime.host_callbacks import HostCallbackRouter
 from ...runtime.publication import PublicationDeferred
 
 
@@ -354,13 +357,42 @@ def _read_image(path, expected_size=None):
         bpy.data.images.remove(image)
 
 
+@contextmanager
+def _render_timing(bpy, context):
+    """Measure only boundaries Blender actually reports, within this worker call."""
+    started = context.start_timing()
+    if started is None:
+        yield
+        return
+    router = HostCallbackRouter(bpy)
+    previous = "call"
+
+    def boundary(name, *_args):
+        nonlocal previous, started
+        context.finish_timing(f"render_{previous}_to_{name}", started)
+        previous, started = name, context.start_timing()
+
+    events = ("render_init", "render_pre", "composite_pre", "composite_post",
+              "render_post", "render_complete")
+    try:
+        router.register_handlers("capture", (
+            (getattr(bpy.app.handlers, name), partial(boundary, name.removeprefix("render_")))
+            for name in events if hasattr(bpy.app.handlers, name)
+        ))
+        yield
+    finally:
+        boundary("return")
+        router.unregister_handlers("capture")
+
+
 def _render(scene, route, context):
     import bpy
 
     context.checkpoint()
-    result = bpy.ops.render.render(write_still=False, scene=scene.name,
-                                   layer=("" if route["owner_kind"] == "compositor"
-                                          else str(route["view"]["view_layer"])))
+    with _render_timing(bpy, context):
+        result = bpy.ops.render.render(write_still=False, scene=scene.name,
+                                       layer=("" if route["owner_kind"] == "compositor"
+                                              else str(route["view"]["view_layer"])))
     context.checkpoint()
     if "FINISHED" not in result:
         raise RuntimeError("Vectorscope native capture did not finish")

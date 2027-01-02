@@ -109,6 +109,13 @@ class CaptureHelperBackend:
         )
         self.probe = self.runtime.start_probe()
 
+    def apply_idle_probe(self, effects):
+        _require_main_thread()
+        if effects.action == "start_probe":
+            self._ensure_runtime()
+        elif effects.action == "poll_probe":
+            self.probe.poll()
+
     def create_job(self, inputs, *, operation="bake", profile=False):
         _require_main_thread()
         previous = self.runtime

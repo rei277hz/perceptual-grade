@@ -5,8 +5,8 @@ from math import prod
 
 import numpy as np
 
-from ...color_core import linear as color_linear
-from ...kernel import pg014_spec as spec
+from ...kernel import linear as color_linear
+from ...kernel import spec
 from . import white_target
 
 
@@ -140,17 +140,6 @@ def _plot_samples(rgba, linear_matrix, space, size):
     return _PlotSamples(rgba, to_rec709 @ matrix, linear, code, inside, cr[inside], cb[inside], edges)
 
 
-def chroma_samples(rgba, linear_matrix, space, *, size=SIZE):
-    """Return the in-range chroma coordinates, weights, and histogram edges."""
-    plot = _plot_samples(rgba, linear_matrix, space, size)
-    return plot.cr, plot.cb, plot.weights(), plot.edges
-
-
-def accumulate(cr, cb, weights, edges):
-    """Sum alpha weights into bins indexed by Cr, then Cb."""
-    return np.histogram2d(cr, cb, bins=(edges, edges), weights=weights)[0]
-
-
 def normalize_histogram(histogram):
     """Convert raw histogram weights to immutable display density."""
     total = float(histogram.sum())
@@ -163,11 +152,6 @@ def normalize_histogram(histogram):
     result = np.asarray(brightness, dtype=np.float32)
     result.setflags(write=False)
     return result
-
-
-def density(rgba, linear_matrix, space, *, size=SIZE):
-    """Apply Linear correction and plot alpha-weighted Rec.709 chroma."""
-    return normalize_histogram(accumulate(*chroma_samples(rgba, linear_matrix, space, size=size)))
 
 
 def color_histogram(rgba, linear_matrix, space, *, size=SIZE):
@@ -231,24 +215,51 @@ def analyze(rgba, linear_matrix, space, *, size=SIZE):
     return trace_rgba(*trace_components(rgba, linear_matrix, space, size=size))
 
 
-def analyze_with_white_target(rgba, linear_matrix, space, *, sources=None, size=SIZE):
-    """Analyze the Linear trace and freeze a cohort from the same capture."""
+@dataclass(frozen=True, eq=False)
+class WhiteInputs:
+    """Only the immutable arrays the selector needs from one Linear plot."""
+
+    rgba: np.ndarray
+    linear: np.ndarray
+    inside: np.ndarray
+    bins: np.ndarray
+    mass: np.ndarray
+    transform: np.ndarray
+    sources: np.ndarray | None
+
+    def select(self, cancel=None):
+        try:
+            return white_target.select(
+                self.rgba, self.linear, self.inside, self.bins, self.mass, _GAUSSIAN_KERNEL,
+                _gaussian_normalization(len(self.mass)), self.transform, sources=self.sources,
+                cancel=cancel,
+            )
+        except (FloatingPointError, np.linalg.LinAlgError):
+            return None
+
+
+def linear_trace(rgba, linear_matrix, space, *, sources=None, size=SIZE):
+    """Make the plot once, leaving target selection to a separate worker."""
     plot = _plot_samples(rgba, linear_matrix, space, size)
     bins = plot.bins()
     mass, energy = plot.histogram(bins)
     normalization = _gaussian_normalization(size)
     mass, energy = _splat_components(mass, energy, normalization, normalization)
-    try:
-        target = white_target.select(
-            plot.rgba, plot.linear, plot.inside, bins, mass, _GAUSSIAN_KERNEL,
-            normalization, plot.transform, sources=sources,
-        )
-    except (FloatingPointError, np.linalg.LinAlgError):
-        target = None
-    return trace_rgba(mass, energy), target
+    arrays = (plot.rgba.view(), plot.linear, plot.inside, bins, mass, plot.transform,
+              None if sources is None else sources.view())
+    for array in arrays:
+        if array is not None:
+            array.setflags(write=False)
+    return trace_rgba(mass, energy), WhiteInputs(*arrays)
 
 
-__all__ = ("CHROMA_LIMIT", "SIZE", "accumulate", "analyze", "analyze_with_white_target", "bin_colors",
-           "chroma", "chroma_samples", "color_bar_targets", "color_histogram", "density",
+def analyze_with_white_target(rgba, linear_matrix, space, *, sources=None, size=SIZE):
+    """Analyze the Linear trace and freeze a cohort from the same capture."""
+    trace, inputs = linear_trace(rgba, linear_matrix, space, sources=sources, size=size)
+    return trace, inputs.select()
+
+
+__all__ = ("CHROMA_LIMIT", "SIZE", "analyze", "analyze_with_white_target", "bin_colors",
+           "chroma", "color_bar_targets", "color_histogram",
            "linear_to_rec709", "normalize_histogram", "rec709_code", "splat_components", "trace_components",
            "trace_rgba")

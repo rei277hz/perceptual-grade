@@ -8,7 +8,7 @@ from ...kernel.grade_bindings import (
     PARAMETER_ACTIVE_BANK, PARAMETER_BANK_BINDINGS, PARAMETER_GENERATION,
 )
 from ...kernel.grade_parameters import (
-    PARAMETER_ROLES, parameter_bank_images, parameter_bank_pair_images,
+    parameter_bank_pair_images,
 )
 from ...kernel.node_templates import grade_parameter_bindings_valid, validate_grade_template
 from ...policy import resources as resource_policy
@@ -55,21 +55,7 @@ class GradeResource:
     def images(self):
         if self.retiring_images is not None:
             return self.retiring_images
-        if self.banks is None:
-            return ()
-        images = []
-        for primary in self.banks:
-            try:
-                bundle = parameter_bank_images(primary)
-            except (AttributeError, ReferenceError, RuntimeError):
-                # External ID deletion also removes its role bindings. Keep
-                # the wrapper available for eviction without dereferencing it;
-                # surviving native readers protect their remaining images.
-                images.append(primary)
-                continue
-            images.extend(image for role in PARAMETER_ROLES
-                          if (image := bundle.get(role)) is not None)
-        return tuple(images)
+        return self.banks or ()
 
     @property
     def image(self):
@@ -342,7 +328,7 @@ class GradeResources:
         return tuple(failures)
 
     def invalidate(self):
-        """Fence pre-load/undo banks from adoption while keeping every role pinned."""
+        """Fence pre-load/undo banks from adoption while keeping both images pinned."""
         for resource in self._resources.values():
             for image in resource.images:
                 self._lifecycle_images[id(image)] = image

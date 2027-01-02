@@ -1,6 +1,6 @@
 """Read-only Grade graph ABI shared by Bake and scope capture."""
 
-from ..kernel.grade_ui import OUTPUT_INPUTS
+from ..kernel.controls import OUTPUT_INPUTS
 
 WRAPPER = "_pg_bake_wrapper"
 LIVE = "_pg_bake_live"

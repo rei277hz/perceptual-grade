@@ -1,7 +1,6 @@
 """Small nonblocking JSON frames for the private Blender helper socket."""
 
 import json
-import socket
 import struct
 
 

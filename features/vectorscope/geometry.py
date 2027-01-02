@@ -8,10 +8,10 @@ from functools import lru_cache
 import math
 
 from ...kernel.prepare import black_level, prepare_tone
-from ...kernel.pg014_spec import LIMITS
+from ...kernel.spec import LIMITS
 from ...kernel.warp6 import FIELD_RANGES
 from ...kernel.settings import OUTPUT_LIMITS
-from . import output_geometry, output_scope
+from . import output_scope
 from .tone_scope import peak_j as tone_peak_j
 from .analysis import CHROMA_LIMIT, color_bar_targets
 
@@ -178,36 +178,49 @@ def layout(stage, width, height, scale=1.0, position=(24.0, 24.0), size=None):
         # Reserve a permanent control column and keep the chromaticity axes
         # at one physical scale. The same layout contracts down to the panel
         # minimum without letting the table cover the diagram.
-        column_width = min(210 * scale, max(122 * scale, inner_width * .38))
+        column_width = min(320 * scale, max(122 * scale, inner_width * .38))
         column_gap = 12 * scale
         left_width = inner_width - column_width - column_gap
         chart_left = inner_x + 24 * scale
         chart_width = max(0., left_width - 26 * scale)
-        chart_bottom = py + 72 * scale
-        chart_top = py + panel_height - 74 * scale
+        chart_bottom = py + 43 * scale
+        chart_top = py + panel_height - 68 * scale
         chart_height = max(0., chart_top - chart_bottom)
         unit = min(chart_width / output_scope.X_MAX,
                    chart_height / output_scope.Y_MAX)
         plot_width = unit * output_scope.X_MAX
         plot_height = unit * output_scope.Y_MAX
-        button_width = (inner_width - 12 * scale) / 3
         column_x = inner_x + inner_width - column_width
-        row_height = min(44 * scale, (panel_height - 132 * scale) / len(OUTPUT_LIMITS))
-        row_top = py + panel_height - 66 * scale
+        # Shrink the controls together on short panels. Reserve room below the
+        # histogram for its tick labels and below both columns for the readout.
+        stretch = min(1., (panel_height / scale - MIN_TONE_SIZE[1]) / 228.)
+        gap = (2 + 6 * stretch) * scale
+        button_height = (16 + 8 * stretch) * scale
+        row_height = (20 + 24 * stretch) * scale
+        sliders_height = len(OUTPUT_LIMITS) * row_height
+        top = py + panel_height - 56 * scale
+        controls_height = 3 * button_height + sliders_height + 4 * gap + 12 * scale
+        histogram_height = min(1.25 * column_width, top - py - 26 * scale - controls_height)
+        histogram_y = top - histogram_height
+        compression_y = histogram_y - 12 * scale - gap - button_height
+        row_top = compression_y - gap
+        clip_y = row_top - sliders_height - gap - button_height
         result.update({
             "output": _rect(chart_left + (chart_width - plot_width) * .5,
                             chart_bottom + (chart_height - plot_height) * .5,
                             plot_width, plot_height),
             "output_title": _rect(inner_x, py + panel_height - 53 * scale,
-                                  inner_width, 18 * scale),
+                                  left_width, 18 * scale),
+            "output_histogram": _rect(column_x, histogram_y, column_width, histogram_height),
+            "compression_enabled": _rect(column_x, compression_y, column_width, button_height),
             "output_sliders": {
                 field: _rect(column_x, row_top - (index + 1) * row_height,
                              column_width, row_height)
                 for index, field in enumerate(OUTPUT_LIMITS)
             },
-            **{name: _rect(inner_x + index * (button_width + 6 * scale),
-                           py + 28 * scale, button_width, 22 * scale)
-               for index, name in enumerate(output_geometry.BUTTONS)},
+            "clip_negative": _rect(column_x, clip_y, column_width, button_height),
+            "affected_only": _rect(column_x, clip_y - button_height - gap,
+                                   column_width, button_height),
         })
     else:
         # Keep the outer Saturation Contrast cap clear of the curve's y-axis labels.

@@ -1,11 +1,11 @@
-"""PG 0.1.4 hue spline, twelve density knots and independent final-hue exposure."""
+"""Hue spline, twelve density knots and independent final-hue exposure."""
 
 from dataclasses import dataclass, replace
 from functools import lru_cache
 import math
 import numpy as np
 
-from . import pg014_spec as spec
+from . import spec
 
 
 ANCHOR_DEGREES = spec.HUE_ANGLES
@@ -47,10 +47,6 @@ class Warp6Settings:
         if name not in FIELD_RANGES:
             raise ValueError(f'Unknown Warp6 field {name}')
         return getattr(self, name)
-
-    def replace_field(self, name, values):
-        self.field(name)
-        return replace(self, **{name: tuple(values)})
 
 
 def _gaps(offsets):

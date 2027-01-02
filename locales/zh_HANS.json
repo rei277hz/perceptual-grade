@@ -132,6 +132,9 @@
   "property.saturation_contrast": "饱和度对比度",
   "property.affected_only": "仅显示受影响的像素",
   "scope.output.title": "CIE 1931 xy",
+  "scope.output.capacity": "色域容量 · 对数",
+  "scope.output.bin": "{low:.1f}–{high:.1f}%   ·   {count} 个样本",
+  "scope.output.last_bin": ">{low:.1f}%   ·   {count} 个样本   ·   其中 {overflow} 个溢出",
   "scope.output.outside": "图表范围外有 {count} 个样本",
   "tooltip.saturation_contrast": "大于 1 时，降低 M/|J| 小于 0.54 的颜色的饱和度，提高大于 0.54 的颜色的饱和度。随后应用全局饱和度。",
   "tooltip.enabled": "在调色栈中包含此调色。",
@@ -219,9 +222,9 @@
   "property.compression_enabled": "色域压缩",
   "tooltip.compression_enabled": "将高饱和度颜色向场景色域内压缩。关闭后保留滑块设置。",
   "property.protection": "彩度保护",
-  "tooltip.protection": "保留原始明度下彩度不超过该比例的颜色。比例相对于色域边界计算。",
+  "tooltip.protection": "按中性点到所选 RGB 色域边界的距离设置保护范围。设为 0.85 时，在 LMS 平方根空间中从这段距离的 85% 处开始压缩。",
   "property.compression_reach": "压缩范围",
-  "tooltip.compression_reach": "设为 0 时不压缩。设为 0.5 时，将彩度达到色域上限 120% 的颜色映射到边界。设为 1 时，彩度越高，结果越接近边界。",
+  "tooltip.compression_reach": "设为 0 时关闭压缩。设为 0.5 时，距离为上限 120% 的颜色落在色域边界上。设为 1 时，中性响应为正的颜色均压至色域内。裁切负值可独立启用。",
   "property.compression_density": "压缩密度",
-  "tooltip.compression_density": "对于明度为正的受压缩颜色，降低密度使其变亮，提高密度使其变暗，设为 0 时保持明度不变。提亮时绝对彩度可能会增加，但彩度占色域彩度上限的比例保持不变。"
+  "tooltip.compression_density": "降低密度可提亮受压缩的颜色，提高密度可使其变暗。设为 0 时不额外调整曝光。密度调整保持色度坐标不变。"
 }

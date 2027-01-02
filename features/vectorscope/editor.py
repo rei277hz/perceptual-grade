@@ -4,7 +4,7 @@ from dataclasses import dataclass, field
 
 import bpy
 
-from ...kernel.tone_ui import TONE_LEVEL_FIELDS
+from ...kernel.controls import TONE_LEVEL_FIELDS
 from ...runtime.capture_graph import STACK_TYPES
 from . import geometry
 

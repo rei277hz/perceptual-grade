@@ -52,112 +52,60 @@ class GradePreparer:
         self._closed = False
         self.on_timing = on_timing
 
-    @staticmethod
-    def _run(component, prepare):
-        started = time.perf_counter()
-        try:
-            value = prepare()
-        except Exception as error:
-            return component, None, error, started, time.perf_counter()
-        return component, value, None, started, time.perf_counter()
-
-    def _trace(self, signature, component, started, finished):
-        if self.on_timing is not None:
-            self.on_timing(signature, component, started, finished)
-
     async def prepare(self, settings: Settings) -> PreparedGrade:
-        """Launch every required component before awaiting any one of them."""
+        """Submit one complete snapshot and keep the slot until the worker retires."""
         signature = preparation_signature(settings)
-        started = time.perf_counter()
-        loop = asyncio.get_running_loop()
+        started = time.perf_counter_ns()
         recording, request_signature = timing_recording.current_preparation()
+        stages = []
 
-        def observe(stage, start_ns, end_ns):
-            recording.emit(stage, start_ns=start_ns, end_ns=end_ns,
-                           preparation_signature=request_signature, numerical_signature=signature)
+        def measure(stage, operation, value):
+            start = time.perf_counter_ns()
+            try:
+                return operation(value)
+            finally:
+                stages.append((stage, start, time.perf_counter_ns()))
 
-        components = (
-            ("grade", lambda: prepare(settings)),
-        )
-        component_stages = {"grade": "prepare_grade"}
+        def snapshot():
+            grade = measure("prepare_grade", prepare, settings)
+            parameters = measure("prepare_parameter_image", prepare_parameters, grade)
+            return replace(grade, parameters=parameters)
+
         with self._lock:
             if self._closed:
                 raise RuntimeError("Grade preparer is closed")
-            children = tuple(
-                loop.run_in_executor(self._executor, self._run, name, prepare)
-                for name, prepare in components
-            )
+            job = asyncio.get_running_loop().run_in_executor(self._executor, snapshot)
 
-        # Process receipts as each child retires. The group below retains the
-        # aggregate slot until every worker has physically returned, including
-        # when a child or a diagnostic callback fails.
-        first_error = None
-        trace_error = None
-
-        async def receive(name, child):
-            nonlocal first_error, trace_error
-            component, value, error, child_started, child_finished = await child
-            if component != name:
-                raise RuntimeError("Preparation receipt has the wrong component")
-            if error is not None and first_error is None:
-                first_error = error
-            if recording is not None:
-                observe(component_stages[name], round(child_started * 1e9),
-                        round(child_finished * 1e9))
+        # Withdrawing a request cannot interrupt its writer. Even repeated
+        # cancellation must leave the aggregate lane occupied until retirement.
+        cancelled = None
+        while not job.done():
             try:
-                self._trace(signature, name, child_started, child_finished)
-            except Exception as error:
-                if trace_error is None:
-                    trace_error = error
-            return value
+                await asyncio.shield(job)
+            except asyncio.CancelledError as error:
+                cancelled = error
+            except Exception:
+                break
 
-        group = asyncio.gather(
-            *(receive(name, child) for (name, _), child in zip(components, children)),
-            return_exceptions=True,
-        )
+        finished = time.perf_counter_ns()
+        stages.append(("prepare_total", started, finished))
         try:
-            results = await asyncio.shield(group)
-        except asyncio.CancelledError:
-            # Cancellation withdraws the caller, but cannot claim a running
-            # executor function has stopped. Keep our physical retirement fence.
-            await asyncio.shield(group)
-            raise
-        for result in results:
-            if isinstance(result, BaseException):
-                raise result
-
-        if first_error is not None:
-            finished = time.perf_counter()
-            if recording is not None:
-                observe("prepare_total", round(started * 1e9), round(finished * 1e9))
-            self._trace(signature, "join", started, finished)
-            raise first_error
-        if trace_error is not None:
-            raise trace_error
-        prepared = results[0]
-        # The parameter image assembly belongs to the complete snapshot's timing.
-        # Shield its worker just as the parallel children: cancellation must
-        # not release a scheduler slot before physical preparation retires.
-        def assemble():
-            if recording is None:
-                return prepare_parameters(prepared)
-            assembly_started = time.perf_counter_ns()
-            try:
-                return prepare_parameters(prepared)
-            finally:
-                observe("prepare_parameter_image", assembly_started, time.perf_counter_ns())
-
-        packing = loop.run_in_executor(self._executor, assemble)
-        try:
-            parameters = await asyncio.shield(packing)
-        except asyncio.CancelledError:
-            await asyncio.shield(packing)
-            raise
-        finished = time.perf_counter()
-        if recording is not None:
-            observe("prepare_total", round(started * 1e9), round(finished * 1e9))
-        self._trace(signature, "join", started, finished)
-        return replace(prepared, parameters=parameters)
+            for stage, start, end in stages:
+                if recording is not None:
+                    recording.emit(stage, start_ns=start, end_ns=end,
+                                   preparation_signature=request_signature,
+                                   numerical_signature=signature)
+                if self.on_timing is not None and stage != "prepare_parameter_image":
+                    component = "grade" if stage == "prepare_grade" else "join"
+                    self.on_timing(signature, component, start / 1e9, end / 1e9)
+        finally:
+            # Prefer the original preparation failure over a diagnostic failure.
+            if cancelled is not None:
+                if not job.cancelled():
+                    job.exception()
+                raise cancelled
+            result = job.result()
+        return result
 
     def close(self):
         """Fence new work and retire all pool writers before releasing caches."""

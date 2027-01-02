@@ -1,142 +1,168 @@
-"""PG 0.1.4 forward-only Output in the consuming node's scene gamut."""
+"""Analytic, forward-only compression in the consuming node's scene gamut."""
 from functools import lru_cache
 
 import numpy as np
 
-from . import pg014_spec as spec
-from .pg012_capacity import TABLE
-from .settings import OutputSettings, Settings
+from . import spec
+from .settings import OutputSettings
 
 
 GAMUTS = ("ACEScg", "Linear Rec.2020", "Linear Rec.709")
 
 
 @lru_cache(maxsize=3)
-def _chart(space):
-    from .prepare import prepare
-    return prepare(Settings(space=space))
+def _basis(space):
+    # Output uses the scene basis alone, independent of the Grade's Linear edits.
+    from .prepare import prepare_linear
+    basis = prepare_linear(space=space)
+    if not np.all(basis.to_cones > 0.):
+        raise ValueError("Output requires strictly positive RGB-to-LMS coefficients")
+    return basis
 
 
 @lru_cache(maxsize=3)
-def capacity_pixels(space):
-    """One immutable scene basis and cone table for Grade and Stack templates.
-
-    Each coefficient texel contains the four corners of a cell, including
-    cyclic hue wrap. Sampling explicitly avoids mipmaps and filtering across
-    unrelated coefficients. The six final columns store the scene matrices.
-    """
+def output_basis_pixels(space):
+    """Six immutable RGB vectors encode the two neutral-preserving transforms."""
     from .lut import basis_pixels
-    table = TABLE[GAMUTS.index(space)]
-    pixels = np.ones((33, 103, 4), dtype=np.float32)
-    pixels[:, 0, :3] = table[:, :3]
-    pixels[:, 1:97, 0] = table[:, 3:]
-    pixels[:, 1:97, 1] = np.roll(table[:, 3:], -1, axis=1)
-    pixels[:-1, 1:97, 2:] = pixels[1:, 1:97, :2]
-    basis = _chart(space).linear
-    pixels[0, 97:] = basis_pixels(basis.to_cones, basis.from_cones)[0]
+    basis = _basis(space)
+    pixels = basis_pixels(basis.to_cones, basis.from_cones)
     pixels.flags.writeable = False
     return pixels
 
 
-def _capacity(table, hue, height):
-    r = spec.WHITE_RESPONSE * (.01 * height)**(1. / spec.GAMMA)
-    return _capacity_at_response(table, hue, r)
+def _transform(x, matrix):
+    gray = x[:, 1:2]
+    return gray + (x - gray) @ matrix.T
 
 
-def _capacity_at_response(table, hue, r):
-    d = r / (r + .5) - .5
-    a = abs(d)
-    y = 16. + np.sign(d) * np.minimum(96.*a, np.minimum(4. + 32.*a, 8. + 16.*a))
-    j = np.minimum(y.astype(np.int32), 31)
-    w = y - j
-
-    def sample(column):
-        lo, hi = table[j, column], table[j + 1, column]
-        return lo + w * (hi - lo)
-
-    red, green, blue = (sample(k) for k in range(3))
-    h = (hue - red) % 360. + red
-    sector = (h >= green).astype(np.int32) + (h >= blue)
-    start = np.where(h < green, red, np.where(h < blue, green, blue))
-    end = np.where(h < green, green, np.where(h < blue, blue, red + 360.))
-    x = 32. * (h - start) / (end - start)
-    i = np.minimum(x.astype(np.int32), 31)
-    index = 32 * sector + i
-    left, right = sample(3 + index), sample(3 + (index + 1) % 96)
-    return r / (left + (x - i) * (right - left))
+def _distance(direction, matrix):
+    """Find the first channel to reach zero, in reciprocal ray coordinates."""
+    linear = matrix @ direction
+    quadratic = matrix @ (direction * direction)
+    disc = linear * linear - quadratic
+    roots = np.where(disc >= 0., np.sqrt(np.maximum(disc, 0.)) - linear, 0.)
+    return np.maximum(0., roots.max(axis=0))
 
 
-def _compress_chart(q, settings, space):
-    """Map chart points in place and return the mask that needs RGB decoding."""
+def _ray(cones, matrix):
+    """Keep channels contiguous through both products and the per-pixel maximum."""
+    direction = np.empty((3, len(cones)), dtype=np.float64)
+    np.abs(cones.T, out=direction)
+    np.sqrt(direction, out=direction)
+    np.copysign(direction, cones.T, out=direction)
+    r, g, blue = direction
+    neutral = g + (2. * (r - g) + .05 * (blue - g)) / 3.05
+    direction -= neutral
+    return direction, neutral, _distance(direction, matrix)
+
+
+def _usage(neutral, radius):
+    """Consume the scratch radius. Nonpositive neutrals have no physical capacity."""
+    positive = neutral > 0.
+    radius[~positive] = np.inf
+    with np.errstate(over="ignore"):
+        return np.divide(radius, neutral, out=radius, where=positive)
+
+
+def gamut_usage(rgb, space):
+    """Measure final scene RGB samples when the compressor's ray is unavailable."""
+    basis = _basis(space)
+    _, neutral, radius = _ray(_transform(rgb, basis.to_cones), basis.from_cones)
+    return _usage(neutral, radius)
+
+
+def _compress_ray(direction, neutral, radius, settings):
+    """Return changed indices, final LMS and the corresponding shoulder radii."""
+    capacity = np.abs(neutral)
+    rows = np.flatnonzero(radius > settings.protection * capacity)
+    if not rows.size:
+        return rows, direction.T[:0], radius[:0]
+    c, b = radius[rows], capacity[rows]
+    start, width = settings.protection * b, (1. - settings.protection) * b
+    excess = c - start
+    # Only the smaller / larger ratio is raised to a fractional power.
+    small = np.minimum(excess, width)
+    t = (small / np.maximum(excess, width))**spec.COMPRESSION_POWER
     coefficient = settings.compression_coefficient
-    if not coefficient:
-        return np.zeros(len(q), dtype=bool)
-    table = TABLE[GAMUTS.index(space)].astype(np.float64)
-    ja, a, b = q.T
-    c = np.hypot(a, b)
-    r = spec.WHITE_RESPONSE * (.01 * abs(ja))**(1. / spec.GAMMA)
-    # The reciprocal radius interpolates four positive table values. Even
-    # the largest entry gives a lower bound on capacity at every hue.
-    # Leave a roundoff margin and run the full shoulder near the bound.
-    upper = table[:, 3:].max() * (1. + 1.e-12)
-    candidates = np.flatnonzero(c > settings.protection * (r / upper))
-    active = np.zeros(len(q), dtype=bool)
-    if not candidates.size:
-        return active
-    hue = np.degrees(np.arctan2(b[candidates], a[candidates]))
-    base = _capacity_at_response(table, hue, r[candidates])
-    c = c[candidates]
-    start = settings.protection * base
-    excess, width = np.maximum(0., c - start), (1. - settings.protection) * base
-    # Invert the ratio outside capacity so neither fractional power sees a large argument.
-    small, large = np.minimum(excess, width), np.maximum(excess, width)
-    t = np.divide(small, large, out=np.zeros_like(c), where=large > 0.)**spec.COMPRESSION_POWER
     divisor = np.where(excess <= width, 1. + coefficient * t, t + coefficient)
-    out = start + small / divisor**(1. / spec.COMPRESSION_POWER)
+    u = start + small / divisor**(1. / spec.COMPRESSION_POWER)
     if coefficient == 1.:
-        np.minimum(out, base, out=out)
-    changed = (c > start) & (out < c)
-    indices = candidates[changed]
-    if not indices.size:
-        return active
-    active[indices] = True
-    # Zero capacity maps to black for every positive travel.
-    x, y = c[changed], out[changed]
-    gain = y / x
+        np.minimum(u, b, out=u)
+    changed = u < c
+    rows = rows[changed]
+    c, b, u = c[changed], b[changed], u[changed]
+    q = neutral[rows, None] + (u / c)[:, None] * direction.T[rows]
+    mapped = q * np.abs(q)
     if settings.compression_density:
-        limit = base[changed]
-        moved = limit > 0.
-        x, y, limit = x[moved], y[moved], limit[moved]
-        # Stable difference y/(y+limit) - x/(x+limit).
-        delta = ((y - x) / (x + limit)) * (limit / (y + limit))
-        rows = indices[moved]
-        q[rows, 0] *= np.exp2(4. * settings.compression_density * delta)
-        gain[moved] *= _capacity(table, hue[changed][moved], abs(q[rows, 0])) / limit
-    q[indices, 1:] *= gain[:, None]
-    return active
+        # At zero capacity q is black and needs no exposure change.
+        delta = ((u - c) / (c + b)) * np.divide(b, u + b, out=np.zeros_like(b), where=b > 0.)
+        mapped *= np.exp2(spec.DENSITY_EXPOSURE * settings.compression_density * delta)[:, None]
+    return rows, mapped, u
 
 
-def output_rgb(rgba, settings=OutputSettings(), space="Linear Rec.709"):
-    """Apply the shoulder once, then optionally clip negative scene channels."""
+def output_chart(chart, grade, settings, *, tint):
+    """Compute Tone and Warp directly from the Grade's adapted LMS.
+
+    Without clipping, the scene RGB conversion and its inverse cancel.
+    Only Warp needs RGB for the disk tint. Leave cached coordinates intact.
+    """
+    from .prepare import encode_cones
+    if settings.clip_negative:
+        raise ValueError("Clip Negative requires scene RGB")
+    if not settings.compression_coefficient:
+        return (grade._decode(chart) if tint else None), chart
+    cones = grade._decode_cones(chart).reshape(-1, 3)
+    rows, mapped, _ = _compress_ray(*_ray(cones, grade.from_cones), settings)
+    if rows.size:
+        cones[rows] = mapped
+        chart = chart.copy()
+        chart.reshape(-1, 3)[rows] = encode_cones(mapped)
+    rgb = _transform(cones, grade.from_cones).reshape(chart.shape) if tint else None
+    return rgb, chart
+
+
+def _output_rgb(rgba, settings, space, *, measure):
     opened = np.asarray(rgba, dtype=np.float64)
     if opened.shape[-1:] != (4,) or not np.isfinite(opened).all():
         raise ValueError("Output requires finite RGBA pixels")
     if space not in GAMUTS:
         raise ValueError(f"Unsupported scene RGB space: {space}")
-    compress = settings.compression_enabled and settings.compression_reach > 0.
+    compress = settings.compression_coefficient
     if not compress and not settings.clip_negative:
-        return opened
+        return opened, None
     result = opened.copy()
     rgb = result.reshape(-1, 4)[:, :3]
+    usage = None
     if compress:
-        chart = _chart(space)
-        q = chart._encode(rgb)
-        active = _compress_chart(q, settings, space)
-        if active.any():
-            rgb[active] = chart._decode(q[active])
+        basis = _basis(space)
+        direction, neutral, radius = _ray(_transform(rgb, basis.to_cones), basis.from_cones)
+        rows, mapped, u = _compress_ray(direction, neutral, radius, settings)
+        if rows.size:
+            rgb[rows] = _transform(mapped, basis.from_cones)
+        if measure:
+            # Density scales both radius and capacity by the same factor.
+            radius[rows] = u
+            usage = _usage(neutral, radius)
     if settings.clip_negative:
+        if usage is not None:
+            clipped = np.flatnonzero(np.any(rgb < 0., axis=1))
         np.maximum(rgb, 0., out=rgb)
-    return result
+        if usage is not None and clipped.size:
+            usage[clipped] = gamut_usage(rgb[clipped], space)
+    if not np.isfinite(rgb).all():
+        raise ValueError("Output produced nonfinite RGB")
+    return result, usage
+
+
+def output_rgb(rgba, settings=OutputSettings(), space="Linear Rec.709"):
+    """Apply the shoulder once, then optionally clip negative scene channels."""
+    return _output_rgb(rgba, settings, space, measure=False)[0]
+
+
+def scope_output_rgb(rgba, settings, space):
+    """Return final RGBA and any reusable usage measurements for the Output scope."""
+    result, usage = _output_rgb(rgba, settings, space, measure=True)
+    return result, None if usage is None else usage.reshape(result.shape[:-1])
 
 
 def inspect_output_rgb(rgba, settings=OutputSettings(), space="Linear Rec.709"):

@@ -4,7 +4,7 @@ from dataclasses import dataclass
 
 import numpy as np
 
-from ...kernel.pg014_spec import TONING_J
+from ...kernel.spec import TONING_J
 from . import analysis, appearance_scope
 
 

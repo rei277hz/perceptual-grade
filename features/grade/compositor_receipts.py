@@ -119,10 +119,6 @@ class CompositorReceipts:
                 pending = policy.awaiting(complete, pending, True, generation, sampled)
         return pending
 
-    def node_identities(self):
-        with self._lock:
-            return frozenset(node for bindings in self._bindings.values() for node in bindings)
-
     def known(self, node):
         with self._lock:
             return any(node in bindings for bindings in self._bindings.values())

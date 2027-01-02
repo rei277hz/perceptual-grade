@@ -98,6 +98,11 @@ def failure_notice(failed: bool, marked: bool, verified: bool) -> Optional[str]:
     return None
 
 
+def startup_ready(inventory_ready: bool, frame_due: bool, preparing: bool) -> bool:
+    """A lifecycle poll must not preempt its own Grade or Stack producers."""
+    return not inventory_ready or frame_due or not preparing
+
+
 def startup(current: bool, frame_pending: bool, grades_current: bool,
             orphaned: bool, bake_checked: bool, bake_pending: bool) -> Effects:
     """A noncurrent reader needs either a live producer or a bounded repair turn."""

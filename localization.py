@@ -1,7 +1,6 @@
 """Semantic JSON catalogs and Blender's interface translation bridge."""
 
 from pathlib import Path
-import gettext
 import json
 from string import Formatter
 
@@ -18,33 +17,33 @@ def _fields(text):
 
 
 def _load_catalogs(directory):
-    catalogs = {
-        path.stem: json.loads(path.read_text(encoding="utf-8"))
-        for path in sorted(Path(directory).glob("*.json"))
-    }
+    catalogs = {}
+    for path in sorted(Path(directory).glob("*.json")):
+        entries = json.loads(path.read_text(encoding="utf-8"))
+        if not isinstance(entries, dict):
+            raise RuntimeError(f"Perceptual Grade requires a JSON object in {path.name}")
+        for message_id, value in entries.items():
+            if "." not in message_id or any(char.isspace() for char in message_id):
+                raise RuntimeError(f"Invalid message ID in {path.name}: {message_id!r}")
+            if not isinstance(value, str) or not value.strip():
+                raise RuntimeError(f"Invalid {path.stem} translation: {message_id}")
+        catalogs[path.stem] = entries
     if "en" not in catalogs:
         raise RuntimeError("Perceptual Grade requires an English locale catalog")
     english = catalogs["en"]
+    fields = {key: _fields(value) for key, value in english.items()}
     for locale, entries in catalogs.items():
+        if locale == "en":
+            continue
         if entries.keys() != english.keys():
             raise RuntimeError(f"Perceptual Grade locale IDs differ: {locale}")
         for message_id, value in entries.items():
-            if not isinstance(value, str) or not value.strip():
-                raise RuntimeError(f"Invalid {locale} translation: {message_id}")
-            if _fields(english[message_id]) != _fields(value):
+            if fields[message_id] != _fields(value):
                 raise RuntimeError(f"Placeholder mismatch for {locale}:{message_id}")
     return catalogs
 
 
 CATALOGS = _load_catalogs(_DIRECTORY)
-_TRANSLATORS = {}
-for _locale, _messages in CATALOGS.items():
-    with (_DIRECTORY / _locale / "LC_MESSAGES" / "perceptual_grade.mo").open("rb") as _file:
-        _translator = gettext.GNUTranslations(_file)
-    if any(_translator.gettext(message_id) != value
-           for message_id, value in _messages.items()):
-        raise RuntimeError(f"Perceptual Grade compiled locale is stale: {_locale}")
-    _TRANSLATORS[_locale] = _translator
 _registered = False
 
 
@@ -87,9 +86,7 @@ def tooltip_language():
 
 def tr(message_id, *, locale=None, **values):
     try:
-        if message_id not in CATALOGS["en"]:
-            raise KeyError(message_id)
-        message = _TRANSLATORS[resolve_locale(locale or language())].gettext(message_id)
+        message = CATALOGS[resolve_locale(locale or language())][message_id]
     except KeyError as error:
         raise KeyError("Unknown Perceptual Grade message ID: " + str(message_id)) from error
     return message.format(**values) if values else message
@@ -102,10 +99,10 @@ def native(message_id, **values):
 
 def host_messages(locale):
     """Map semantic IDs to Blender's concrete source strings and contexts."""
-    locale = resolve_locale(locale)
+    catalog = CATALOGS[resolve_locale(locale)]
     messages = {}
     for message_id, source in CATALOGS["en"].items():
-        translated = _TRANSLATORS[locale].gettext(message_id)
+        translated = catalog[message_id]
         context_key = (CONTEXT, source)
         if context_key in messages and messages[context_key] != translated:
             raise RuntimeError(f"Conflicting Blender translation source: {source}")

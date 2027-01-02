@@ -28,12 +28,10 @@ class StackWorker:
 
     def probe(self, context):
         """Exercise the selected backend before admitting its jobs."""
-        if context.role == "cpu":
-            backend = self._backend("CPU")
-            return self._probe_cpu(backend, context)
-        if context.role != "gpu":
+        if context.role not in ("cpu", "gpu"):
             raise RuntimeError("Grade Stack helper role must be GPU or CPU")
-        backend = self._backend("GPU")
+        name = context.role.upper()
+        backend = self._backend(name)
         context.checkpoint()
         job = backend.create_prepared((), "ACEScg", False)
         try:
@@ -47,35 +45,18 @@ class StackWorker:
             for index in ((0, 0, 0), (32, 17, 8), (64, 64, 64)):
                 expected = lut.axis()[list(index)]
                 if not np.allclose(cube.values[index], expected, rtol=2e-6, atol=1e-4):
-                    raise ArithmeticError("Grade Stack GPU probe did not preserve identity")
+                    raise ArithmeticError(f"Grade Stack {name} probe did not preserve identity")
             context.checkpoint()
-            return {"conformance": True, "backend": "GPU", "worker_pid": os.getpid(),
-                    "device": backend._gpu.platform.renderer_get()}
-        finally:
-            job.close()
-
-    def _probe_cpu(self, backend, context):
-        context.checkpoint()
-        job = backend.create_prepared((), "ACEScg", False)
-        try:
-            prepared = None
-            while prepared is None:
-                context.checkpoint()
-                receipt = job.advance()
-                if receipt is not None:
-                    _quality, prepared = receipt
-            cube = prepared.cube
-            for index in ((0, 0, 0), (32, 17, 8), (64, 64, 64)):
-                expected = lut.axis()[list(index)]
-                if not np.allclose(cube.values[index], expected, rtol=2e-6, atol=1e-4):
-                    raise ArithmeticError("Grade Stack CPU probe did not preserve identity")
-            context.checkpoint()
-            return {"conformance": True, "backend": "CPU", "worker_pid": os.getpid()}
+            receipt = {"conformance": True, "backend": name, "worker_pid": os.getpid()}
+            if name == "GPU":
+                receipt["device"] = backend._gpu.platform.renderer_get()
+            return receipt
         finally:
             job.close()
 
     def bake(self, inputs, context):
-        started = time.perf_counter()
+        profile = context.timings is not None
+        started = time.perf_counter() if profile else None
         context.checkpoint()
         settings = thaw_settings(inputs["settings"])
         directions = stack_directions(len(settings), inputs.get("directions"))
@@ -85,7 +66,7 @@ class StackWorker:
             raise RuntimeError("Grade Stack solver does not match its helper role")
         backend = self._backend(backend_name)
         progressive = bool(inputs["progressive"])
-        preparation_rows = {}
+        preparation_rows = {} if profile else None
 
         def timing(signature, component, began, finished):
             row = preparation_rows.setdefault(signature, {
@@ -93,7 +74,7 @@ class StackWorker:
             })
             row["components"][component] = finished - began
 
-        self.preparer.on_timing = timing
+        self.preparer.on_timing = timing if profile else None
 
         async def prepare_all():
             results = await asyncio.gather(
@@ -107,20 +88,21 @@ class StackWorker:
                     raise result
             return tuple(results)
 
-        preparation_started = time.perf_counter()
+        preparation_started = time.perf_counter() if profile else None
         try:
             prepared_grades = asyncio.run(prepare_all())
         finally:
             self.preparer.on_timing = None
-        preparation_wall = time.perf_counter() - preparation_started
+        preparation_wall = time.perf_counter() - preparation_started if profile else None
         context.checkpoint()
-        reused = bool(getattr(backend, "_shaders", {}))
+        reused = profile and bool(getattr(backend, "_shaders", {}))
         job = backend.create_prepared(
             prepared_grades, space, progressive, settings=settings, directions=directions,
+            **({"profile": True} if profile and backend_name == "GPU" else {}),
         )
-        setup_seconds = time.perf_counter() - started
+        setup_seconds = time.perf_counter() - started if profile else None
         phase = "preview" if progressive else "full"
-        phases = {}
+        phases = {} if profile else None
 
         def phase_metrics():
             return phases.setdefault(phase, {
@@ -135,41 +117,47 @@ class StackWorker:
             previous_finished = None
             while True:
                 context.checkpoint()
-                metrics = phase_metrics()
-                step_started = time.perf_counter()
-                if previous_finished is not None:
-                    metrics["inter_step_wait_seconds"] += step_started - previous_finished
-                readback = getattr(job, "_readback_pending", False)
-                receipt = job.advance()
-                previous_finished = time.perf_counter()
-                if readback:
-                    metrics["readback_seconds"] = getattr(
-                        job, "readback_seconds", {},
-                    ).get(phase, 0.0)
+                if not profile:
+                    receipt = job.advance()
                 else:
-                    metrics["dispatch_batches"] += 1
-                    metrics["dispatch_submission_seconds"] += previous_finished - step_started
-                metrics["texture_allocation_seconds"] = getattr(
-                    job, "texture_allocation_seconds", {},
-                ).get(phase, 0.0)
+                    metrics = phase_metrics()
+                    step_started = time.perf_counter()
+                    if previous_finished is not None:
+                        metrics["inter_step_wait_seconds"] += step_started - previous_finished
+                    readback = getattr(job, "_readback_pending", False)
+                    receipt = job.advance()
+                    previous_finished = time.perf_counter()
+                    if readback:
+                        metrics["readback_seconds"] = getattr(
+                            job, "readback_seconds", {},
+                        ).get(phase, 0.0)
+                    else:
+                        metrics["dispatch_batches"] += 1
+                        metrics["dispatch_submission_seconds"] += previous_finished - step_started
+                    metrics["texture_allocation_seconds"] = getattr(
+                        job, "texture_allocation_seconds", {},
+                    ).get(phase, 0.0)
                 if receipt is None:
                     continue
                 quality, prepared = receipt
-                calculated_at = time.perf_counter()
-                diagnostics = {
-                    **(prepared.diagnostics or {}),
-                    "worker_pid": os.getpid(),
-                    "worker_started_at": started,
-                    "worker_calculated_at": calculated_at,
-                    "worker_setup_seconds": setup_seconds,
-                    "worker_program_reused": reused,
-                    "backend": backend_name,
-                    "grade_preparation": list(preparation_rows.values()),
-                    "grade_preparation_wall_seconds": preparation_wall,
-                    "phases": {name: dict(values) for name, values in phases.items()},
-                }
-                payload = freeze_prepared(prepared, diagnostics)
-                diagnostics["worker_receipt_prepared_at"] = time.perf_counter()
+                if not profile:
+                    payload = freeze_prepared(prepared)
+                else:
+                    calculated_at = time.perf_counter()
+                    diagnostics = {
+                        **(prepared.diagnostics or {}),
+                        "worker_pid": os.getpid(),
+                        "worker_started_at": started,
+                        "worker_calculated_at": calculated_at,
+                        "worker_setup_seconds": setup_seconds,
+                        "worker_program_reused": reused,
+                        "backend": backend_name,
+                        "grade_preparation": list(preparation_rows.values()),
+                        "grade_preparation_wall_seconds": preparation_wall,
+                        "phases": {name: dict(values) for name, values in phases.items()},
+                    }
+                    payload = freeze_prepared(prepared, diagnostics)
+                    diagnostics["worker_receipt_prepared_at"] = time.perf_counter()
                 context.checkpoint()
                 if quality == "full":
                     return payload

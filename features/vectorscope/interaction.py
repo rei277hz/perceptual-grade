@@ -9,14 +9,16 @@ from typing import TYPE_CHECKING
 
 import bpy
 
-from ...kernel.pg014_spec import LIMITS
+from ...kernel.spec import LIMITS
 from ...kernel.settings import AppearanceSettings, D65, OUTPUT_LIMITS, OutputSettings
-from ...kernel.tone_ui import TONE_DEFAULTS, TONE_LEVEL_FIELDS
+from ...kernel.controls import TONE_DEFAULTS, TONE_LEVEL_FIELDS
 from ...kernel.warp6 import FIELD_RANGES as WARP_FIELD_RANGES, Warp6Settings
 from ...runtime import timing_recording
 from . import distribution_geometry, editor, geometry, output_geometry, tone_geometry, warp_geometry
 from .geometry import HANDLE_AXES
 from .policy import scope as policy
+from .policy import white_selection
+from .selection import Press
 from .white_drag import WhiteDrag
 
 if TYPE_CHECKING:
@@ -58,7 +60,7 @@ class GestureCallbacks:
 class _WhiteControl:
     receipt: "WhiteDragReceipt"
     model: WhiteDrag
-    source_xy: tuple[float, float]
+    pending: Press | None = None
 
 
 @dataclass(frozen=True)
@@ -155,6 +157,11 @@ class Interaction:
         drag = self.drags.get(key[0])
         return drag is not None and drag.key == key and drag.token is not None
 
+    def controls_held(self):
+        """A click becomes a drag on the first edit, including a panel move."""
+        return any(drag.token is not None or drag.panel_position is not None and drag.last is not None
+                   for drag in self.drags.values())
+
     def hover_point(self, key):
         hover = self.control_hover.get(key[0])
         if hover is None:
@@ -238,8 +245,12 @@ class Interaction:
 
     def reconcile(self, key, window, node):
         drag = self.drags.get(key[0])
-        if drag is not None and drag.key == key and not self._drag_is_current(drag, window, node):
+        if drag is None or drag.key != key:
+            return
+        if not self._drag_is_current(drag, window, node):
             self._cancel_drag(key[0])
+        else:
+            self._adopt_white(drag, node)
 
     def _restore_hover_cursor(self, window_key):
         previous = self.hover_cursors.pop(window_key, None)
@@ -291,6 +302,8 @@ class Interaction:
                 "cancel", expected is None or expected is drag, drag.token) != "cancel":
             return
         del self.drags[window_key]
+        if drag.white is not None and drag.white.pending is not None:
+            self.runtime.white.release(drag.white.pending)
         recording = _white_recording(drag)
         if recording is not None:
             recording.emit("white_drag_cancel", gesture_token=drag.token)
@@ -384,6 +397,8 @@ class Interaction:
         if geometry.contains(box["header"], point):
             return _ControlHit("header")
         if "output" in box:
+            if geometry.contains(box["output_histogram"], point):
+                return _ControlHit("output_histogram")
             enabled = self.callbacks.output_settings(node)[1].compression_enabled
             field = output_geometry.control_at(box, point) if enabled else None
             return _ControlHit("body") if field is None else _ControlHit(field, (field,))
@@ -433,12 +448,60 @@ class Interaction:
         return _ControlHit("body")
 
     def _white_control(self, key, node, frame):
-        inputs = self.runtime.begin_white_drag(key, node, frame=frame)
+        inputs = self.runtime.begin_white_drag(key, node, frame=frame, allow_pending=True)
         if inputs is None:
             return None
         receipt, target, settings, output = inputs
-        model = WhiteDrag.from_target(target, settings, output)
-        return None if model is None else _WhiteControl(receipt, model, settings.linear.source_xy)
+        pending = target if isinstance(target, Press) else None
+        if pending is not None:
+            target = self.runtime.white.previous_target(pending)
+        reference = white_selection.reference(pending is not None, target is not None)
+        if reference is None:
+            return None
+        if reference == "center":
+            model = WhiteDrag.from_center(settings)
+        else:
+            model = WhiteDrag.from_target(target, settings, output)
+        if model is None:
+            return None
+        return _WhiteControl(receipt, model, None if reference == "current" else pending)
+
+    def _adopt_white(self, drag, node):
+        white = drag.white
+        if white is None or white.pending is None:
+            return
+        pending = None
+        if drag.token is None:
+            # A reopened capture can verify the old samples between mouse-down
+            # and the first edit. Keep waiting for the new selection in that case.
+            cached = self.runtime._cached_input_analysis(white.pending.ticket)
+            if cached is None:
+                pending = white.pending
+                target = self.runtime.white.previous_target(pending)
+                if target is None or white.model.follows(target):
+                    return
+            else:
+                target = cached.white_target
+        else:
+            self.runtime.white.collect(white.pending)
+            target = white.pending.target
+            if target is None:
+                return
+        # The gesture token still owns the original undo baseline. Change
+        # only the response to subsequent motion, even if the pointer paused.
+        payload = white.pending.payload
+        settings = replace(payload.settings, linear=self.callbacks.linear_settings(node))
+        model = WhiteDrag.from_target(target, settings, payload.output_settings)
+        if model is None and drag.token is None:
+            # A completed black plot or an unusable reference before motion
+            # has the same inert control as a fresh press.
+            drag.mode, drag.fields, drag.white = "body", (), None
+            return
+        drag.white = replace(white, pending=pending)
+        if model is not None:
+            drag.white = replace(drag.white, model=model)
+            if drag.last is not None:
+                drag.origin = drag.last
 
     def _press_control(self, key, node, box, point, origin, frame):
         hit = self._control_at(key, node, box, point)
@@ -455,7 +518,7 @@ class Interaction:
         elif mode == "header":
             values = box["rect"][0] / box["scale"], box["rect"][1] / box["scale"]
         elif white is not None:
-            values = white.source_xy
+            values = white.model.source_xy
         else:
             values = self._control_values(mode, node, fields) if fields else ()
         if mode in OUTPUT_LIMITS:
@@ -515,7 +578,8 @@ class Interaction:
     def _control_feedback(self, window, key, area, point, mode):
         stage = self.editors[key].stage
         self._set_hover_cursor(window, _control_cursor(stage, mode))
-        if mode == "warp_center" or mode in OUTPUT_LIMITS or (stage == "TONE" and mode in _TONE_CONTROLS):
+        if (mode in {"warp_center", "output_histogram"} or mode in OUTPUT_LIMITS
+                or (stage == "TONE" and mode in _TONE_CONTROLS)):
             self._set_control_hover(key[0], area, point)
         else:
             self._set_control_hover(key[0])
@@ -527,12 +591,15 @@ class Interaction:
             return False
         key, area, region, node, box, point = hit
         with bpy.context.temp_override(window=window, area=area, region=region):
+            if "scope" in box and self.editors[key].stage == "LINEAR" and geometry.contains(box["scope"], point):
+                # A first press or a rapid re-press can precede the editor timer.
+                self.observe(key, window, area, region, node)
             drag = self._press_control(key, node, box, point, origin, editor.frame_key(window.scene))
         self.drags[key[0]] = drag
         recording = _white_recording(drag)
         if recording is not None:
             recording.emit("white_drag_press", pointer=origin,
-                           source_xy=drag.white.source_xy)
+                           source_xy=drag.white.model.source_xy)
         self._control_feedback(window, key, area, point, drag.mode)
         area.tag_redraw()
         return True
@@ -566,10 +633,10 @@ class Interaction:
             white = drag.white
             recording = _white_recording(drag)
             if recording is None:
-                return white.model.move(white.source_xy, dx, dy, drag.rect[2])
+                return white.model.move(dx, dy, drag.rect[2])
             started = perf_counter_ns()
             try:
-                return white.model.move(white.source_xy, dx, dy, drag.rect[2])
+                return white.model.move(dx, dy, drag.rect[2])
             finally:
                 recording.emit("pointer_solve", start_ns=started, end_ns=perf_counter_ns(),
                                gesture_token=drag.token)
@@ -635,6 +702,12 @@ class Interaction:
         if action == "begin":
             drag.token = self.callbacks.begin(window_key, node, drag.fields)
             action = policy.drag_action("began", self.drags.get(window_key) is drag, drag.token)
+            if action == "edit":
+                # Only an actual edit may borrow or cancel a running search.
+                early = drag.white is not None and drag.white.pending is not None
+                if early:
+                    self.runtime.white.fallback(drag.white.pending)
+                self.runtime.white.sync(refresh=early)
         if action == "retire":
             self.callbacks.cancel(window_key, drag.token, True)
             return False
@@ -679,7 +752,11 @@ class Interaction:
                 index = int(drag.fields[0].rsplit("_", 1)[1])
                 drag.chart_origin = self._chart_origin(node, drag.mode, index)
             if drag.white is not None:
-                drag.white = replace(drag.white, source_xy=drag.values)
+                model = drag.white.model.rebase(drag.values)
+                if model is None:
+                    self._cancel_drag(drag.key[0], expected=drag)
+                    return
+                drag.white = replace(drag.white, model=model)
         drag.origin = mouse
         drag.last = None
 
@@ -708,6 +785,11 @@ class Interaction:
             return True
         moving = event.type in _POINTER_MOVES
         releasing = event.type == "LEFTMOUSE" and event.value == "RELEASE"
+        already_dragging = drag.token is not None
+        if releasing and already_dragging and drag.white is not None and drag.white.pending is not None:
+            # Revoke the old search before observing the editor or applying
+            # the release position. A reentrant press owns a different object.
+            self.runtime.white.release(drag.white.pending)
         resetting = (event.type == "R" and (drag.fields or drag.mode == "header"))
         if resetting and (event.value != "PRESS" or getattr(event, "is_repeat", False)):
             return True
@@ -730,6 +812,10 @@ class Interaction:
                     or not self._drag_is_current(drag, window, node)):
                 self._cancel_drag(window_key, expected=drag)
                 return True
+            self._adopt_white(drag, node)
+            if drag.panel_position is not None and moving and mouse != drag.origin and drag.last is None:
+                drag.last = mouse
+                self.runtime.white.sync()
             if resetting:
                 self._reset_drag(drag, node, mouse)
                 area.tag_redraw()
@@ -758,6 +844,8 @@ class Interaction:
                 if drag.token is not None or distance >= 3 * drag.scale:
                     self._edit_drag(drag, node, self._drag_values(drag, node, mouse),
                                     handle_point=drag.mode in {"warp_radial", "warp_midpoint"})
+                    if drag.white is not None:
+                        drag.last = mouse
                     if drag.output_space is not None or "curve" in box or drag.chart_origin is not None:
                         area.tag_redraw()
             if releasing:
@@ -765,6 +853,9 @@ class Interaction:
                 if action is None:
                     return True
                 del self.drags[window_key]
+                if not already_dragging and drag.white is not None and drag.white.pending is not None:
+                    # A release can itself be the first move over the threshold.
+                    self.runtime.white.release(drag.white.pending)
                 if drag.mode == "warp_center":
                     area.tag_redraw()
                 recording = _white_recording(drag)
@@ -774,6 +865,7 @@ class Interaction:
                     self.callbacks.finish(window_key, drag.token, node)
                 elif action == "button":
                     self._release_button(drag, area, region, mouse, node)
+                self.runtime.white.sync()
                 self._hover_plot(window, mouse)
         return True
 

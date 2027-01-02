@@ -16,7 +16,7 @@ from ...runtime import timing_recording
 
 SCHEMA = 1
 # Version the persisted digest independently of the worker route payload.
-FINGERPRINT_SCHEMA = 18
+FINGERPRINT_SCHEMA = 19
 DEFAULT_UV_SIZE = 2048
 MAX_UV_SIZE = 16384
 # These modifiers preserve loop topology and UV coordinates. Blender exposes
@@ -138,7 +138,7 @@ def _dimension(node, key):
     return int(value)
 
 
-def _describe(node, context, *, full, dependencies=None, upstream_grades=None):
+def _describe(node, context, *, full, dependencies=None, upstream_grades=None, domain_only=False):
     import bpy
     if not is_bake_target(node):
         raise RouteBlocked("target", "Bake is available only for shared Grade and Grade Stack nodes")
@@ -149,7 +149,7 @@ def _describe(node, context, *, full, dependencies=None, upstream_grades=None):
     collected_dependencies = [] if dependencies is not None else None
     walker = Walker(bpy, scene, owner_kind=kind, owner=owner, full=full, compositor=compositor,
                      compositor_locator=locator, dependencies=collected_dependencies,
-                     validate_geometry=cache_geometry)
+                     validate_geometry=cache_geometry, fingerprint=not domain_only)
     for socket in node.inputs:
         if socket.name in {"Color", "Alpha"}:
             walker.input(socket, parents)
@@ -213,6 +213,8 @@ def _describe(node, context, *, full, dependencies=None, upstream_grades=None):
     if width is not None and height is not None:
         if min(width, height) < 1 or width * height * 16 > MAX_PIXEL_BYTES or (domain == "UV" and max(width, height) > MAX_UV_SIZE):
             raise RouteBlocked("dimensions", "Bake dimensions exceed the 512 MiB pixel budget")
+    if domain_only:
+        return dict(domain=domain)
     render_engine = None if compositor else "CYCLES"
     evaluator = ({"render_layers_backends": tuple(walker.rendered.values())} if compositor
                  else {"shader_backend": "CYCLES_CPU", "cycles_device": "CPU"})
@@ -293,14 +295,23 @@ def preview(node, context=None, *, dependencies=None, upstream_grades=None):
 
 def observe(node, context=None, *, dependencies=None, upstream_grades=None,
             call_site="unclassified"):
-    """Return a passive eligibility observation suitable for node UI drawing."""
+    """Observe a passive route including the signatures needed for freshness."""
+    return _observe(node, context, call_site, dependencies=dependencies, upstream_grades=upstream_grades)
+
+
+def observe_domain(node, context, *, call_site):
+    """Check current routing and limits for the UI without building a receipt."""
+    return _observe(node, context, call_site, domain_only=True)
+
+
+def _observe(node, context, call_site, **options):
     try:
         pointer = node.as_pointer()
     except (AttributeError, ReferenceError, RuntimeError, TypeError):
         pointer = None
     with timing_recording.observe_bake_route(pointer, call_site):
         try:
-            route = preview(node, context, dependencies=dependencies, upstream_grades=upstream_grades)
+            route = _describe(node, context, full=False, **options)
             return dict(state="ready", code=None, detail=None, route=route)
         except RouteBlocked as error:
             return dict(state="blocked", code=error.code, detail=str(error), route=None)

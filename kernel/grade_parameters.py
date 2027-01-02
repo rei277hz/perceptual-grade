@@ -5,12 +5,10 @@ import hashlib
 import json
 import math
 from time import perf_counter_ns
-from types import MappingProxyType
-from typing import Optional
 
 import numpy as np
 
-from . import pg014_spec as spec
+from . import spec
 from .prepare import PreparedGrade, regional_gain, regional_position
 from .warp6 import sectors
 from .grade_bindings import PARAMETER_IMAGE, PARAMETER_ROLE
@@ -43,8 +41,6 @@ REGIONAL_SLOT = WARP_EXPOSURE_SLOTS[-1] + 1
 REGIONAL_CELLS = 384
 LAST_PARAMETER_SLOT = REGIONAL_SLOT + REGIONAL_CELLS - 1
 _REGIONAL_GRID = regional_position(np.linspace(0., spec.REGIONAL_PEAK, 3 * REGIONAL_CELLS + 1))
-PARAMETER_ROLES = ("parameter",)
-PARAMETER_ROLE_SHAPES = MappingProxyType({"parameter": PARAMETER_SHAPE})
 
 
 def _check_image(image):
@@ -116,10 +112,6 @@ class PreparedParameters:
             raise ValueError("Grade output matrix neutral gains disagree with their rows")
         object.__setattr__(self, "pixels", data)
 
-    @property
-    def roles(self):
-        return MappingProxyType({"parameter": self.pixels})
-
 
 def parameter_content_signature(pixels) -> str:
     """Identify the exact RGBA32F bytes stored in the parameter image."""
@@ -129,87 +121,55 @@ def parameter_content_signature(pixels) -> str:
     return hashlib.sha256(memoryview(data).cast("B")).hexdigest()
 
 
-def parameter_bundle_signature(role_signatures) -> str:
-    """Identify the one-image parameter bank."""
-    signatures = dict(role_signatures)
-    value = signatures.get("parameter")
-    if (set(signatures) != {"parameter"} or not isinstance(value, str)
-            or len(value) != 64
-            or any(character not in "0123456789abcdef" for character in value)):
+def parameter_bundle_signature(content) -> str:
+    """Preserve the persisted schema-31 receipt for one image."""
+    if (not isinstance(content, str) or len(content) != 64
+            or any(character not in "0123456789abcdef" for character in content)):
         raise ValueError("Grade parameter receipt requires its content signature")
     return hashlib.sha256(json.dumps(
-        (("parameter", value),), separators=(",", ":")
+        (("parameter", content),), separators=(",", ":")
     ).encode("ascii")).hexdigest()
 
 
-def parameter_bank_images(image):
-    """Return the sole parameter image in a bank."""
-    return {"parameter": image}
-
-
-def set_parameter_bundle_signature(primary, signatures):
-    """Stamp a parameter bank after validating its image and content receipt."""
-    signatures = dict(signatures)
-    receipt = parameter_bundle_signature(signatures)
-    if (not _check_image(primary)
-            or primary.get(PARAMETER_CONTENT_SIGNATURE) != signatures["parameter"]):
+def bind_parameter_bank(image, signature):
+    """Stamp a single staged image after its write and readback."""
+    receipt = parameter_bundle_signature(signature)
+    image[PARAMETER_IMAGE] = PARAMETER_SCHEMA
+    image[PARAMETER_ROLE] = "parameter"
+    image[PARAMETER_CONTENT_SIGNATURE] = signature
+    if not _check_image(image) or image.get(PARAMETER_CONTENT_SIGNATURE) != signature:
         raise ValueError("Grade parameter image does not match its content receipt")
-    primary[PARAMETER_BUNDLE_SIGNATURE] = receipt
-    return receipt
+    image[PARAMETER_BUNDLE_SIGNATURE] = receipt
+    return image
 
 
-def _validated_parameter_bundles(primaries) -> Optional[tuple[dict[str, object], ...]]:
+def parameter_bundle_receipt_matches(image) -> bool:
+    """Check metadata without requiring intact packing during load and repair."""
     try:
-        images = []
-        signatures = []
-        for primary in primaries:
-            if not _check_image(primary):
-                return None
-            content = primary.get(PARAMETER_CONTENT_SIGNATURE)
-            signature = parameter_bundle_signature({"parameter": content})
-            if primary.get(PARAMETER_BUNDLE_SIGNATURE) != signature:
-                return None
-            images.append({"parameter": primary})
-            signatures.append(primary.as_pointer())
-        if len(set(signatures)) != len(signatures):
-            return None
-        return tuple(images)
+        return (_check_image(image) and image.get(PARAMETER_BUNDLE_SIGNATURE)
+                == parameter_bundle_signature(image.get(PARAMETER_CONTENT_SIGNATURE)))
     except (AttributeError, ReferenceError, RuntimeError, TypeError, ValueError):
-        return None
+        return False
 
 
-def parameter_bundle_receipt_matches(primary) -> bool:
-    """Check one parameter bank's metadata receipt."""
-    return _validated_parameter_bundles((primary,)) is not None
-
-
-def parameter_bank_pair_images(banks) -> Optional[tuple[dict[str, object], ...]]:
-    """Resolve two banks only when their receipts match and images are distinct."""
+def parameter_bank_pair_images(banks):
+    """Accept exactly two distinct native images with intact receipts."""
     try:
-        if len(banks) != 2:
-            return None
-        return _validated_parameter_bundles(banks)
+        if (len(banks) == 2 and all(map(parameter_bundle_receipt_matches, banks))
+                and banks[0].as_pointer() != banks[1].as_pointer()):
+            return tuple(banks)
     except (AttributeError, ReferenceError, RuntimeError, TypeError, ValueError):
-        return None
+        pass
+    return None
 
 
-def bind_parameter_bank(images, signatures=None):
-    """Bind schema and receipt metadata to one freshly staged parameter image."""
-    images = dict(images)
-    if set(images) != {"parameter"} or images["parameter"] is None:
-        raise ValueError("Grade parameter banks contain one parameter image")
-    primary = images["parameter"]
-    if signatures is None:
-        signature = primary.get(PARAMETER_CONTENT_SIGNATURE)
-    else:
-        signatures = dict(signatures)
-        signature = signatures.get("parameter")
-    parameter_bundle_signature({"parameter": signature})
-    primary[PARAMETER_IMAGE] = PARAMETER_SCHEMA
-    primary[PARAMETER_ROLE] = "parameter"
-    primary[PARAMETER_CONTENT_SIGNATURE] = signature
-    set_parameter_bundle_signature(primary, {"parameter": signature})
-    return primary
+def packed_parameter_matches(image, signature):
+    try:
+        return (parameter_bundle_receipt_matches(image)
+                and image.get(PARAMETER_CONTENT_SIGNATURE) == signature
+                and not image.is_dirty and image.packed_file is not None)
+    except (AttributeError, ReferenceError, RuntimeError, TypeError, ValueError):
+        return False
 
 
 def parameter_image_matches(image, content_signature=None, *, bundle=True, on_readback=None) -> bool:

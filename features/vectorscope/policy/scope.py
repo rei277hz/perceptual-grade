@@ -37,7 +37,6 @@ class ScopeState:
     queued: bool = False
     active_generation: Optional[int] = None
     active_capture_signature: Optional[str] = None
-    waiting: bool = False
     published_capture_generation: Optional[int] = None
     published_for_demand: bool = False
     failure_error: Optional[str] = None
@@ -100,7 +99,7 @@ def playback_admission(scope: ScopeState, cached: bool = False,
         # A queued request for the newer frame must not run against this pin
         # before the first observation of the frozen input.
         return PlaybackDecision(release=True, pin_signature=previous_signature)
-    if can_offer and scope.queued and not scope.waiting:
+    if can_offer and scope.queued:
         return PlaybackDecision(offer_capture=True)
     return PlaybackDecision(release=True)
 
@@ -138,15 +137,13 @@ def handoff(scope: ScopeState, generation: int, epoch: int,
 
 
 def accept_pixels(scope: ScopeState, generation: int, epoch: int, live_epoch: Optional[int],
-                  pinned: Optional[str], allow_lagging: bool) -> bool:
+                  pinned: Optional[str]) -> bool:
     """An immutable playback pin survives frame changes, never a reopened binding."""
     if not result_current(scope, generation):
         return False
     if pinned is not None:
         return _capture_owner(scope, generation) and pinned == scope.active_capture_signature
-    return epoch == live_epoch and (
-        allow_lagging or scope.active_capture_signature == scope.capture_signature
-    )
+    return epoch == live_epoch and scope.active_capture_signature == scope.capture_signature
 
 
 def appearance_generation(scope: ScopeState, generation: int, capture: str, source: str,
@@ -162,7 +159,6 @@ def appearance_generation(scope: ScopeState, generation: int, capture: str, sour
 
 
 def warp_drag(dragging: bool, warmed: bool, playback: bool) -> bool:
-    """Only reduce coverage while we can already show every ring on press."""
     return dragging and warmed and not playback
 
 
@@ -282,7 +278,7 @@ def scheduler_decision(scope: ScopeState, event: SchedulerEvent) -> SchedulerDec
         # owner to poll and retire it.
         if (event.worker_matches and not owner) or event.worker_is_analysis:
             return SchedulerDecision()
-        queued = scope.queued and scope.source_generation is not None and not scope.waiting
+        queued = scope.queued and scope.source_generation is not None
         return SchedulerDecision(ready=(
             queued and event.phase_admitted
             and (not event.gpu_required or event.gpu_reserved)
@@ -310,7 +306,6 @@ def scheduler_decision(scope: ScopeState, event: SchedulerEvent) -> SchedulerDec
             and event.task_present and event.task_configured
             and scope.source_generation is not None
             and scope.queued
-            and not scope.waiting
             and event.worker_generation is None
             # An offer still goes through the scheduler's fallible ready check.
             and event.gpu_required and event.gpu_reserved
@@ -323,7 +318,7 @@ def scheduler_decision(scope: ScopeState, event: SchedulerEvent) -> SchedulerDec
 class Event:
     kind: Literal[
         "request", "schedule", "schedule_cached", "started", "deferred", "capture_result",
-        "release", "unavailable", "reset", "playback_end",
+        "release", "unavailable", "reset", "playback_end", "target_result",
     ]
     capture_signature: Optional[str] = None
     source_signature: Optional[str] = None
@@ -409,7 +404,6 @@ def step(state: State, event: Event) -> Transition:
             and scope.source_signature == event.source_signature
         )
         if same_demand:
-            scope = replace(scope, waiting=not event.ready)
             return Transition(State(scope, scheduler), Effects())
 
         generation = scope.generation + 1
@@ -432,7 +426,6 @@ def step(state: State, event: Event) -> Transition:
             source_generation=source_generation,
             revision=event.revision,
             queued=enqueue,
-            waiting=not event.ready,
             published_capture_generation=(
                 generation if event.cache_available else scope.published_capture_generation
             ),
@@ -449,7 +442,7 @@ def step(state: State, event: Event) -> Transition:
         )
 
     if event.kind in ("schedule", "schedule_cached"):
-        if scheduler.busy or scope.waiting:
+        if scheduler.busy:
             return Transition(state, Effects())
         if not scope.queued or scope.source_generation is None:
             return Transition(state, Effects())
@@ -578,6 +571,21 @@ def step(state: State, event: Event) -> Transition:
             ),
         )
 
+    if event.kind == "target_result":
+        # Only the retained Linear trace can acquire its separately computed target.
+        if (scope.published_for_demand or scope.failure_error is not None
+                or not belongs_to_source(event.ticket_generation, scope.source_generation)
+                or event.ticket_generation != scope.published_capture_generation
+                or event.capture_signature != scope.capture_signature
+                or event.analysis_signature != scope.analysis_signature
+                or event.revision != scope.revision):
+            return Transition(state, Effects())
+        if not event.success:
+            error = event.error if event.error is not None else "White-target selection failed"
+            return Transition(State(replace(scope, failure_error=error), scheduler), Effects())
+        return Transition(State(replace(scope, published_for_demand=True), scheduler),
+                          Effects(publish=True))
+
     if event.kind in ("release", "unavailable", "playback_end", "reset"):
         unavailable = event.kind == "unavailable"
         keep_display = event.kind == "playback_end"
@@ -663,7 +671,7 @@ def preview_allowed(scope: ScopeState, appearance: AppearanceState,
         and draw.complete and draw.context_matches and draw.settings_match
         and draw.exact_ticket and draw.generation == scope.generation
         and _capture_owner(scope, draw.generation) and draw.epoch == draw.live_epoch
-        and scope.revision == draw.revision and not scope.waiting
+        and scope.revision == draw.revision
         and scope.failure_error is None and not scope.published_for_demand
         and (scope.published_capture_generation is None
              or scope.published_capture_generation < draw.generation)
@@ -786,7 +794,7 @@ def _readout(requested: bool, waiting: bool, error: Optional[str], published: bo
 
 
 def status(state: ScopeState, revision: Optional[int], source_valid: bool) -> Readout:
-    return _readout(state.source_generation is not None, state.waiting, state.failure_error,
+    return _readout(state.source_generation is not None, False, state.failure_error,
                     state.published_for_demand, revision is None or revision == state.revision,
                     source_valid)
 

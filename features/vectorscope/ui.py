@@ -9,7 +9,7 @@ import bpy
 
 from ... import localization
 from ...runtime.publication import PublicationDeferred
-from . import display, editor
+from . import display, editor, output_geometry
 from .interaction import GestureCallbacks, Interaction
 
 
@@ -120,6 +120,22 @@ def _viewport_target(window):
     return selected
 
 
+def shader_selected():
+    """Look for an eligible editor without resolving a route or reading pixels."""
+    manager = bpy.context.window_manager
+    for window in (() if manager is None else manager.windows):
+        if window.screen is None or window.screen.is_animation_playing:
+            continue
+        for area in window.screen.areas:
+            if area.type != "NODE_EDITOR":
+                continue
+            space = area.spaces.active
+            if (space.tree_type == "ShaderNodeTree" and editor.selected(space) is not None
+                    and _viewport_target(window) is not None):
+                return True
+    return False
+
+
 def recording_viewport(window):
     selected = _viewport_target(window)
     return None if selected is None else selected[:2]
@@ -184,18 +200,18 @@ def _change_stage(key, stage):
         display.release(key, appearance_only=True)
 
 
-def _release(key):
+def _release(key, *, closing=False):
     preferences = _editors.get(key)
     if preferences is not None and preferences.stage == "OUTPUT":
         _interaction.callbacks.end_inspection(key)
         preferences.inspection_binding = None
     _interaction.release(key)
-    _runtime.release(key)
+    _runtime.release(key, closing=closing)
     display.release(key)
 
 
 def _close(key):
-    _release(key)
+    _release(key, closing=True)
     _editors.pop(key, None)
 
 
@@ -294,7 +310,8 @@ def _refresh_editors():
         try:
             area_context = areas.get(key)
             if area_context is None:
-                _close(key)
+                _release(key)
+                _editors.pop(key, None)
                 continue
             window, area = area_context
             region = next(iter(editor.view_regions(area)), None)
@@ -323,7 +340,7 @@ def _refresh_editors():
     for key in _last_view.keys() - live_windows:
         del _last_view[key]
     _interaction.reconcile_windows(live_windows)
-    active = _runtime.poll()
+    active = _runtime.sync_work(offer_white=not drags)
     if drags:
         _runtime.dispatch_cached_drag(drags, _interaction.dragging)
     for key, window, area, node, previous in observed:
@@ -367,9 +384,11 @@ def _draw():
     toning = callbacks.toning_settings(node) if not output_only and preferences.stage == "WARP" else None
     output = callbacks.output_settings(node) if preferences.stage == "OUTPUT" else None
     active_control = None
+    output_bin = None
     active_ring, ring_held = None, False
     if output is not None:
         active_control = _interaction.active_output_control(key, box, output)
+        output_bin = output_geometry.histogram_bin(box["output_histogram"], _interaction.hover_point(key))
     elif appearance is not None:
         active_control = _interaction.active_tone_feedback(key, box, tone, appearance)
     elif warp is not None:
@@ -381,10 +400,11 @@ def _draw():
     display.draw(region, box, state, key, preferences.stage, linear, tone, appearance,
                  preferences.tone_anchor, active_control, warp, toning,
                  preferences.warp_anchor, preferences.warp_family,
-                 active_ring=active_ring, ring_held=ring_held, output=output, output_only=output_only)
-    if (_runtime.timing is not None and state is not None
-            and state.status == "current" and state.rgba is not None):
-        _runtime.record_draw(key, state.rgba)
+                 active_ring=active_ring, ring_held=ring_held, output=output, output_only=output_only,
+                 output_bin=output_bin)
+    if (_runtime.timing is not None and state is not None and state.rgba is not None
+            and state.status in {"updating", "current"}):
+        _runtime.record_draw(key, state.rgba, current=state.status == "current")
 
 
 def pointer_event(window, event):
@@ -507,12 +527,12 @@ def reset(*, preserve_preferences=False):
 def register(create_runtime, *, begin, edit, finish, cancel,
              linear_settings, tone_settings, appearance_settings, warp_settings, warp_origin,
              toning_settings, timer_router,
-             output_settings, toggle_output, end_inspection, reset_page, scheduler=None):
+             output_settings, toggle_output, end_inspection, reset_page, scheduler):
     global _runtime, _interaction, _draw_handle, _shutting_down, _timer_router
     _timer_router = timer_router
     if _runtime is None:
         _runtime = create_runtime()
-        if scheduler is not None and _runtime.coordinator is not scheduler:
+        if _runtime.coordinator is not scheduler:
             raise ValueError("Vectorscope runtime must share the application scheduler")
         _runtime.on_display = _tag_redraw
         callbacks = GestureCallbacks(begin, edit, finish, cancel, linear_settings,
@@ -525,6 +545,7 @@ def register(create_runtime, *, begin, edit, finish, cancel,
                                      toggle_output=toggle_output,
                                      end_inspection=end_inspection, reset_page=reset_page)
         _interaction = Interaction(_runtime, callbacks, _editors, _close, _change_stage, _observe)
+        _runtime.white.controls_held = _interaction.controls_held
     _shutting_down = False
     if not PG_OT_toggle_vectorscope.is_registered:
         bpy.utils.register_class(PG_OT_toggle_vectorscope)

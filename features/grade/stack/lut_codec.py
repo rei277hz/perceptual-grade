@@ -10,7 +10,7 @@ from ....kernel.settings import (
     ToningSettings, AppearanceSettings, LinearSettings,
     Settings, SPACES, ToneSettings, Warp6Settings, stack_directions,
 )
-from .lut_gpu import PreparedStack
+from .common import PreparedStack
 
 
 def freeze_settings(settings):

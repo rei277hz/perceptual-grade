@@ -1,12 +1,13 @@
 """Source-white drag response for a frozen vectorscope sample cohort."""
 
-from dataclasses import dataclass, replace
+from dataclasses import dataclass, field, replace
 
 import numpy as np
 
 from ...kernel.output import output_rgb
 from ...kernel.prepare import PreparedGrade, prepare, prepare_linear, project_source_white, project_source_white_component
-from ...kernel.settings import OutputSettings, Settings
+from ...kernel.settings import LinearSettings, OutputSettings, Settings
+from ...kernel.tables import readonly
 from .analysis import _project, linear_to_rec709
 from .white_target import WhiteTarget
 
@@ -18,25 +19,67 @@ _MIN_RESPONSE = 1e-8
 
 @dataclass(frozen=True, eq=False)
 class WhiteDrag:
-    """Steer the same alpha-weighted input cohort for the entire gesture."""
+    """Steer a frozen set of samples from one pointer and source-white origin."""
 
     _target: WhiteTarget
     _grade: PreparedGrade
     _to_rec709: np.ndarray
     _output_settings: OutputSettings
+    _origin: np.ndarray = field(init=False)
+    _inverse: np.ndarray = field(init=False)
+    _baseline: np.ndarray = field(init=False)
+
+    @property
+    def source_xy(self):
+        return self._grade.linear.settings.source_xy
+
+    def follows(self, target):
+        return self._target is target
+
+    def __post_init__(self):
+        # The origin stays fixed until an explicit reset or target handoff.
+        xy = readonly(project_source_white(self.source_xy))
+        inverse = self._inverse_response(xy)
+        if inverse is None:
+            raise ValueError("The white target has no usable response")
+        object.__setattr__(self, "_origin", xy)
+        object.__setattr__(self, "_inverse", readonly(inverse))
+        object.__setattr__(self, "_baseline", readonly(self._position(xy)))
 
     @classmethod
     def from_target(cls, target: WhiteTarget | None, settings, output_settings: OutputSettings):
-        """Freeze the cohort already selected by the matching Linear analysis."""
+        """Evaluate a frozen cohort at the gesture's current Grade and Output settings."""
         if not isinstance(settings, Settings) or target is None or settings.linear.matrix is not None:
             return None
 
         try:
             to_rec709 = linear_to_rec709(settings.space)
             to_rec709.setflags(write=False)
-            drag = cls(target, prepare(settings), to_rec709, output_settings)
-            xy = np.asarray(project_source_white(settings.linear.source_xy))
-            return drag if drag._inverse_response(xy) is not None else None
+            return cls(target, prepare(settings), to_rec709, output_settings)
+        except (ValueError, np.linalg.LinAlgError):
+            return None
+
+    @classmethod
+    def from_center(cls, settings):
+        """Steer a virtual Cb=Cr=0 sample with just the live CAT16 adaptation."""
+        if settings.linear.matrix is not None:
+            return None
+        linear = LinearSettings(source_xy=settings.linear.source_xy)
+        try:
+            matrix = prepare_linear(linear, settings.space).rgb_matrix
+            # Undo the current adaptation so the starting point is neutral
+            # even on a repeat press with a non-D65 source white.
+            rgb = np.linalg.solve(matrix, np.full(3, .18))
+        except (ValueError, np.linalg.LinAlgError):
+            return None
+        target = WhiteTarget(readonly(rgb[None, :]), readonly(np.ones(1)))
+        return cls.from_target(target, Settings(space=settings.space, linear=linear), OutputSettings())
+
+    def rebase(self, xy):
+        """Recompute the response after an explicit reset within the gesture."""
+        try:
+            linear = prepare_linear(replace(self._grade.linear.settings, source_xy=xy), self._grade.space)
+            return replace(self, _grade=replace(self._grade, linear=linear))
         except (ValueError, np.linalg.LinAlgError):
             return None
 
@@ -70,34 +113,29 @@ class WhiteDrag:
         damping = 0.04 * singular[0]
         return right.T @ np.diag(singular / (np.square(singular) + damping * damping)) @ left.T
 
-    def move(self, original, dx, dy, side):
+    def move(self, dx, dy, side):
         """Return source xy for a pointer delta with positive y pointing up."""
         pointer = np.asarray((dx, dy), dtype=np.float64)
         distance = np.linalg.norm(pointer)
         if (not np.isfinite(side) or side <= 0
                 or not np.isfinite(distance) or distance == 0):
-            return original
+            return self.source_xy
         pointer /= distance
         travel = distance / side * _DRAG_GAIN
         try:
-            xy = np.asarray(project_source_white(original))
-            inverse = self._inverse_response(xy)
-            if inverse is None:
-                return original
-            step = inverse @ pointer
+            step = self._inverse @ pointer
             length = np.linalg.norm(step)
             if length < 1e-15:
-                return original
+                return self.source_xy
             step *= travel / length
-            before = self._position(xy)
             for _ in range(8):
-                trial = project_source_white(xy + step)
-                if np.linalg.norm(trial - xy) < 1e-12:
+                trial = project_source_white(self._origin + step)
+                if np.linalg.norm(trial - self._origin) < 1e-12:
                     break
-                progress = (self._position(trial) - before) @ pointer
+                progress = (self._position(trial) - self._baseline) @ pointer
                 if progress > 1e-12:
                     return trial
                 step *= 0.5
         except (ValueError, np.linalg.LinAlgError):
-            return original
-        return original
+            return self.source_xy
+        return self.source_xy

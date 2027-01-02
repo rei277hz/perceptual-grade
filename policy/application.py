@@ -85,3 +85,14 @@ def step(state: State, event: Event) -> tuple[State, Effects]:
 
 def service(phase: str, observation_failed: bool, critical: bool) -> bool:
     return phase != "closed" and (critical or not observation_failed)
+
+
+def idle_probe(state: State, idle: bool, selected: bool, pending: Optional[bool]) -> Effects:
+    """An absent helper may start once. A completed probe belongs to real jobs."""
+    if state.phase != "registered" or not idle:
+        return Effects()
+    if pending is None and selected:
+        return Effects("start_probe")
+    if pending is not None and pending:
+        return Effects("poll_probe")
+    return Effects()

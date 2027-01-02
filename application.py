@@ -1,6 +1,8 @@
 """Composition root for the Blender extension."""
 
-from .host.callbacks import HostCallbackRouter
+from time import monotonic
+
+from .runtime.host_callbacks import HostCallbackRouter
 from .runtime.scheduler import WorkScheduler
 from .policy import application as policy
 
@@ -14,6 +16,7 @@ class AddonRuntime:
         self.bake = None
         self.timing_recording = None
         self.capture_helper = None
+        self._next_probe_check = None
         self._operation = policy.new()
         self._driving = False
         self._shutdown_retry = self._retry_unregister
@@ -34,16 +37,40 @@ class AddonRuntime:
         try:
             delay = self.scheduler.advance(observation_failed=failed)
         except Exception as error:
+            failed = True
             print("Perceptual Grade scheduler failed:", error)
             delay = None
         if self.grade is not None and self.scheduler.phase == "ready":
             try:
                 self.grade.collect_viewer_receipts()
             except Exception as error:
+                failed = True
                 print("Perceptual Grade Viewer observation failed:", error)
+            if not failed and delay is None and self._next_probe_check is not None:
+                try:
+                    self._idle_probe()
+                except Exception as error:
+                    self._next_probe_check = None
+                    print("Perceptual Grade idle capture probe failed:", error)
         if self.scheduler.phase == "closed":
             return None
         return 0.02 if delay is None else max(0.005, min(0.02, delay))
+
+    def _idle_probe(self):
+        helper = self.capture_helper
+        probe = helper.probe
+        pending = None if probe is None else not probe.done()
+        if pending is False:
+            return
+        if probe is None:
+            now = monotonic()
+            if now < self._next_probe_check:
+                return
+            self._next_probe_check = now + 0.25
+        idle = self.grade.capture_idle()
+        selected = idle and probe is None and self.grade.vectorscope_ui.shader_selected()
+        effects = policy.idle_probe(self._operation, idle, selected, pending)
+        helper.apply_idle_probe(effects)
 
     def register(self):
         if (self._shutdown_phase is not None
@@ -93,6 +120,7 @@ class AddonRuntime:
             self.grade = grade
             if self.capture_helper is None:
                 self.capture_helper = CaptureHelperBackend()
+                self._next_probe_check = 0.0
             if self.scheduler.phase == "closed":
                 self.scheduler = WorkScheduler()
             grade.register(self.callbacks, scheduler=self.scheduler)
@@ -101,9 +129,9 @@ class AddonRuntime:
             self.bake = self.grade.bake_controller_handle()
             self.grade.register_bake(self.capture_helper.create_job)
         elif action == "scope":
-            self.grade.register_scope(self.capture_helper.create_job, scheduler=self.scheduler)
+            self.grade.register_scope(self.capture_helper.create_job)
         elif action == "timing":
-            from .host import timing_recording
+            from .features import timing_recording
 
             self.timing_recording = timing_recording
             timing_recording.register(self.grade, self.callbacks)
@@ -153,7 +181,7 @@ class AddonRuntime:
             errors.append(error)
         if self.bake is not None:
             try:
-                self.bake.stop_timer()
+                self.bake.withdraw_tasks()
             except Exception as error:
                 errors.append(error)
         try:

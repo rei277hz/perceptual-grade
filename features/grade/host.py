@@ -34,7 +34,6 @@ from ...kernel import (
     ANCHOR_DEGREES,
     FIELD_RANGES,
     project as project_warp,
-    prepare_linear,
     project_source_white,
     project_source_white_component,
 )
@@ -52,28 +51,20 @@ from ...kernel.node_templates import (
 from ...kernel.grade_bindings import (
     PARAMETER_IMAGE, PARAMETER_BANK_BINDINGS,
     PARAMETER_ACTIVE_BANK, PARAMETER_GENERATION, PARAMETER_SELECTOR,
-    PARAMETER_ROLE,
 )
 from ...kernel.grade_parameters import (
-    PARAMETER_SCHEMA, PARAMETER_ROLES, PARAMETER_ROLE_SHAPES,
-    prepare_parameters, parameter_bank_images, parameter_bank_pair_images,
-    bind_parameter_bank,
+    PARAMETER_SCHEMA,
+    parameter_bank_pair_images,
+    parameter_image_matches,
 )
-from ...kernel.grade_parameters import (
-    PARAMETER_CONTENT_SIGNATURE, parameter_content_signature,
-    parameter_image_matches, parameter_bundle_receipt_matches,
-    set_parameter_bundle_signature,
-)
-from .stack.lut_gpu import PreparedStack as _PreparedStack
+from .stack.common import PreparedStack as _PreparedStack
 from .stack.lut_helper import StackHelperBackend
 from ...kernel.lut import STACK_COMPOSITION_SCHEMA, STACK_INVERSE_SCHEMA
-from ...kernel.pg014_spec import HUES, TONE_SLIDER_ORDER, TONING_NAMES, LIMITS as MODEL_LIMITS
+from ...kernel.spec import HUES, TONE_SLIDER_ORDER, TONING_NAMES, LIMITS as MODEL_LIMITS
 from ...kernel.settings import D65, SPACES, StackEntrySettings, split_stack_entries, stack_directions
-from ...kernel.tone_ui import (
+from ...kernel.controls import (
     TONE_SHAPE_LIMITS, TONE_DEFAULTS, TONE_FIELDS,
     TONE_LEVEL_FIELDS, TONE_LIMITS, clamp_tone_anchor,
-)
-from ...kernel.grade_ui import (
     GRADE_DEFAULTS as _GRADE_UI_DEFAULTS,
     APPEARANCE_FIELDS as _APPEARANCE_FIELDS,
     GRADE_FIELDS as _ALL_GRADE_FIELDS,
@@ -89,29 +80,23 @@ from .delivery import publish as publish_reader
 from .policy import node as node_policy
 from ...policy import resources as resource_policy
 from ...policy import lifecycle as lifecycle_policy
-from ..interaction import runtime as gesture_policy
-from ..interaction.policy import gesture as gesture_decisions
+from . import gesture as gesture_policy
+from .policy import gesture as gesture_decisions
 from ...runtime import timing_recording
 from ...runtime.preparation import PreparationCoordinatorError, PreparationRuntime, receipt_slot
 from ...policy import preparation as preparation_policy
 from ...policy import compositor_probe as probe_policy
 from .preparation import GradePreparer
 from . import preparation_polling
-from .resources import (
-    GradeResources, SIGNATURE as PARAMETER_SIGNATURE, OWNER as PARAMETER_OWNER,
-    OWNER_NODE as PARAMETER_OWNER_NODE,
-    ensure_node_uuid, NODE_UUID,
-)
+from .resources import GradeResources, SIGNATURE as PARAMETER_SIGNATURE, ensure_node_uuid
 from ...runtime.publication import PublicationDeferred
 from ...runtime.compositor_effects import compositor_occurrences
 from .compositor_receipts import CompositorReceipts
 from ...runtime.resource_lifecycle import run_resource_lifecycle
 from .conversion import NodeAnimationConversion, run_conversion
-from .stack_observations import grade_is_referenced, stack_changed
+from .stack import grade_is_referenced, stack_changed
 from . import inventory as grade_inventory
-from ...runtime.image_publication import (
-    pack_image_for_save, write_metadata,
-)
+from ...runtime.image_publication import pack_image_for_save
 from ...runtime.capture_snapshot import freeze_snapshot
 from ...runtime.lifecycle import Changes, LifecycleCoordinator
 from .publisher import GradePublicationOperations, publish_grade_parameters
@@ -188,7 +173,7 @@ _frame_reconcile_scenes = {}
 _compositor_probe_wrapper_leases = {}
 _playback_sessions = {}
 _playback_serial = count(1)
-_KERNEL_SCHEMA = 36
+_KERNEL_SCHEMA = 37
 _KERNEL_KIND = "_perceptual_grade_kernel"
 _KERNEL_SIGNATURE = "_perceptual_grade_signature"
 _KERNEL_QUALITY = "_perceptual_grade_quality"
@@ -440,14 +425,6 @@ def _fail_bake_output(node, error):
         "installation_result", record["state"].desired_signature, str(error)))
 
 
-def _bake_tick():
-    if _bake.manager is not None and _bake.manager.closed:
-        return 0.1
-    if _lifecycle.reset_pending:
-        return 0.02
-    return _bake.tick()
-
-
 def invalidate_source(image):
     vectorscope_ui.invalidate(None, (image,))
     return _bake.invalidate_source(image)
@@ -472,25 +449,13 @@ def _prepare_bake_kernels(node, upstream_grades):
     _end_all_inspections()
     candidates = tuple({candidate.as_pointer(): candidate
                         for candidate in (node, *upstream_grades)}.values())
-    if _scheduler is not None:
-        for candidate in candidates:
-            if error := _bake_live_error(candidate):
-                raise RuntimeError(error)
-        if _consistency_keys(candidates):
-            return False
-        if not all(_effective_output_bound(item, require_normal=True) for item in candidates):
-            raise RuntimeError("Bake requires verified ordinary Grade output")
-        return True
-    failures = _refresh_nodes(candidates)
-    if failures:
-        raise RuntimeError("Bake requires current Grade kernels: "
-                           + "; ".join(str(error) for _nodes, error in failures))
-    failures = _drain_preparations(candidates)
-    if failures:
-        raise RuntimeError("Bake Grade preparation failed: "
-                           + "; ".join(str(error) for _nodes, error in failures))
-    if not _verify_bake_kernels(node, upstream_grades):
-        raise RuntimeError("Bake source Grade kernel is not current")
+    for candidate in candidates:
+        if error := _bake_live_error(candidate):
+            raise RuntimeError(error)
+    if _consistency_keys(candidates):
+        return False
+    if not all(_effective_output_bound(item, require_normal=True) for item in candidates):
+        raise RuntimeError("Bake requires verified ordinary Grade output")
     return True
 
 
@@ -537,7 +502,12 @@ def _draw_bake_controls(node, context, layout):
     image_row = box.row(align=True)
     image_row.prop(node, "pg_bake_image", text="")
     image_row.operator(PG_OT_unlink_bake_image.bl_idname, text="", icon="X")
-    status = bake_routes.observe(node, context, call_site="node_ui_status")
+    has_image = _bake.image_valid(node)
+    stored_context = _bake.stored_context(node) if has_image else None
+    separate_context = stored_context is not None and stored_context != context
+    # Only the observation used for a bound image's warning needs a receipt.
+    observe = bake_routes.observe if has_image and not separate_context else bake_routes.observe_domain
+    status = observe(node, context, call_site="node_ui_status")
     if status["state"] == "ready":
         route = status["route"]
         box.label(text=localization.tr("status.bake_route") + ": " + str(route["domain"]))
@@ -554,6 +524,7 @@ def _draw_bake_controls(node, context, layout):
         label = localization.tr("label.cancel_bake") if progress.cancellable else stage
     else:
         action.enabled = status["state"] == "ready"
+        action.context_pointer_set("pg_bake_ready" if action.enabled else "pg_bake_blocked", node)
     op = action.operator("perceptual_grade.bake", text=label,
                          icon="CANCEL" if progress is not None else "RENDER_STILL")
     op.node_pointer = str(node.as_pointer())
@@ -563,12 +534,11 @@ def _draw_bake_controls(node, context, layout):
     toggle = row.row(align=True)
     toggle.enabled = _bake.toggle_available(node)
     toggle.prop(node, "pg_use_bake", toggle=True)
-    if _bake.image_valid(node):
+    if has_image:
         if node.pg_bake_image.get(bake_controller.BAKE_SOURCE_VERIFICATION) != bake_controller.BAKE_SOURCE_VERIFICATION_VERSION:
             box.label(text=localization.tr("status.bake_legacy_source_unverified"), icon="INFO")
-        stored_context = _bake.stored_context(node)
         freshness = status
-        if stored_context is not None and stored_context != context:
+        if separate_context:
             freshness = bake_routes.observe(
                 node, stored_context, call_site="node_ui_freshness",
             )
@@ -949,11 +919,8 @@ def _scope_output_settings(node):
 
 
 def _schedule_inspections():
-    if _scheduler is not None:
-        if _scheduler.phase != "closed" and not _scheduler.has(_INSPECTION_TASK):
-            _scheduler.submit(_INSPECTION_TASK, "consistency", _retry_inspections)
-    elif not _timer_registered(_retry_inspections):
-        _register_host_timer(_retry_inspections, first_interval=0.02)
+    if _scheduler.phase != "closed" and not _scheduler.has(_INSPECTION_TASK):
+        _scheduler.submit(_INSPECTION_TASK, "consistency", _retry_inspections)
 
 
 @dataclass(frozen=True)
@@ -1017,7 +984,7 @@ def _retry_inspections():
                     record.pop("inspection_request", None)
             except Exception as error:
                 # A failed reader has its own error output. Continue restoring
-                # the other readers even if this timer will now retire.
+                # the other readers even if this task will now retire.
                 print("Perceptual Grade inspection failed:", error)
     return 0.02 if any("inspection_request" in record for record in _node_stores.values()) else None
 
@@ -1115,15 +1082,6 @@ def _scope_toning_settings(node):
     if settings is None:
         return ToningSettings()
     return _nonlinear_settings(settings)[1]
-
-
-def _kernel_signature(tree_type, settings, working_space):
-    if isinstance(settings, Settings):
-        return _signature(tree_type, _snapshot_values(settings), working_space)
-    owner = _holder(settings)
-    snapshot = (_grade_settings(owner, working_space) if owner is not None
-                else Settings(linear=_linear_settings(settings), space=working_space))
-    return _signature(tree_type, _snapshot_values(snapshot), working_space)
 
 
 def _signature(kind, values, working_space):
@@ -2029,7 +1987,6 @@ def _apply_output_binding(node, effects):
     if outcome == "retry":
         # Keep only the owner. The next attempt samples the latest RNA and policy.
         _deferred_outputs[pointer] = record
-        _ensure_timer()
     elif owned():
         _deferred_outputs.pop(pointer, None)
 
@@ -2164,7 +2121,6 @@ def _apply_output_effect(node, effects, *, retire=True):
             _deferred_fallbacks[pointer] = (record, state, effects)
             if first:
                 _redraw_node_editors()
-            _ensure_timer()
             if effects.output_mode == "pending":
                 return retry.retry_ms / 1000
         raise
@@ -2304,17 +2260,6 @@ def _record_for(node, desired_signature=None, source=None, *, preparation_signat
     return record
 
 
-def _ensure_timer():
-    if _scheduler is not None:
-        return
-    if (_preparation_runtime is not None
-            and (_deferred_fallbacks or _deferred_outputs or _reader_demand.phase == "pending"
-                 or _preparation_runtime.pending
-                 or (_grade_resources is not None and _grade_resources.pending))
-            and not _timer_registered(_preparation_tick)):
-        _register_host_timer(_preparation_tick, first_interval=0.0)
-
-
 # pg-book: technical-report/en#grade-policy.node-output
 @dataclass(frozen=True)
 class _ReaderDecision:
@@ -2393,7 +2338,7 @@ def _consume_effects(node, effects, preparation, record, defer_build=False,
                 raise PreparationCoordinatorError(_preparation_runtime.failure)
             payload = settings if lane == "grade" else (settings, working_space, backend)
             request = (signature, payload, lane, progressive, record.get("playback_session"))
-            if _scheduler is not None and recovery is None:
+            if recovery is None:
                 _schedule_preparation(source, request)
             else:
                 _scheduled_preparations.pop(source, None)
@@ -2403,11 +2348,9 @@ def _consume_effects(node, effects, preparation, record, defer_build=False,
                 queued = _grade_resources.pending.get(key)
                 if queued is not None and queued.error is not None:
                     del _grade_resources.pending[key]
-            _ensure_timer()
         except PreparationCoordinatorError as error:
             # The coordinator can fail while admitting a request. Only the
             # global failure turn may install its error output.
-            _ensure_timer()
             failures.append(error)
         except Exception as error:
             if not owner.current():
@@ -2547,7 +2490,7 @@ def _request_node(node, working_space, snapshots=None, *, frame_scene=None, reco
     if ((getattr(node, "pg_use_bake", False)
          or _bake.receipt_signature(node) is not None)
             and recovery is None
-            and (_scheduler is None or _scheduler.phase != "starting")):
+            and _scheduler.phase != "starting"):
         _bake.queue_reconcile((node,))
     return tuple(failures)
 
@@ -2868,8 +2811,6 @@ def _publish_grade_parameters(source, authorized_records, prepared, *, admitted,
         snapshot_values=_snapshot_values,
         preparation_signature=_preparation_signature,
         signature=_signature,
-        parameter_image_content_matches=_parameter_image_content_matches,
-        parameter_role_receipt_matches=_parameter_role_receipt_matches,
         write_grade_parameters=_write_grade_parameters,
         pack_grade_parameters=_pack_grade_parameters,
         parameter_kernel_structure_valid=_parameter_kernel_structure_valid,
@@ -2901,13 +2842,12 @@ def _packed_parameter_kernel_banks(kernel):
     if (type(active) is not int or active not in (resource_policy.BANK_A, resource_policy.BANK_B)
             or type(generation) is not int or generation < 0):
         return None
-    banks = tuple(kernel.get(key) for key in PARAMETER_BANK_BINDINGS)
-    role_bundles = parameter_bank_pair_images(banks)
-    if (role_bundles is None
+    banks = parameter_bank_pair_images(tuple(kernel.get(key) for key in PARAMETER_BANK_BINDINGS))
+    if (banks is None
             or any(image.is_dirty or image.packed_file is None
-                   for bundle in role_bundles for image in bundle.values())):
+                   for image in banks)):
         return None
-    return active, role_bundles
+    return active, banks
 
 
 def _parameter_kernel_structure_valid(kernel):
@@ -2918,8 +2858,8 @@ def _parameter_kernel_structure_valid(kernel):
         validated = _packed_parameter_kernel_banks(kernel)
         if validated is None:
             return False
-        active, role_bundles = validated
-        return grade_parameter_bindings_valid(kernel, active, role_bundles)
+        active, banks = validated
+        return grade_parameter_bindings_valid(kernel, active, banks)
     except (AttributeError, KeyError, ReferenceError, RuntimeError, TypeError, ValueError):
         return False
 
@@ -2932,28 +2872,7 @@ def _parameter_kernel_valid(kernel):
             return False
         active = kernel.get(PARAMETER_ACTIVE_BANK)
         image = kernel.get(PARAMETER_BANK_BINDINGS[active])
-        return _parameter_image_content_matches(image)
-    except (AttributeError, KeyError, ReferenceError, RuntimeError, TypeError, ValueError):
-        return False
-
-
-def _parameter_image_content_matches(image, *, on_readback=None):
-    if on_readback is None:
         return parameter_image_matches(image)
-    return parameter_image_matches(image, on_readback=on_readback)
-
-
-def _parameter_role_receipt_matches(image, role, content_signature):
-    try:
-        height, width, _channels = PARAMETER_ROLE_SHAPES[role]
-        receipt = image.get(PARAMETER_CONTENT_SIGNATURE)
-        return (image.as_pointer() != 0
-                and image.get(PARAMETER_IMAGE) == PARAMETER_SCHEMA
-                and image.get(PARAMETER_ROLE) == role
-                and tuple(image.size) == (width, height)
-                and not image.is_dirty and image.packed_file is not None
-                and receipt is not None
-                and receipt == content_signature)
     except (AttributeError, KeyError, ReferenceError, RuntimeError, TypeError, ValueError):
         return False
 
@@ -3171,7 +3090,7 @@ def _handle_preparation_completions(completions, sources=None, *, recovery=None)
 
 
 def _deliver_preparation_failure(runtime, *, recovery=None):
-    """One admitted pass shared by scheduler, legacy timer and file recovery."""
+    """Deliver a preparation failure during scheduled work or file recovery."""
     resources = _grade_resources
     generation = _lifecycle.generation
     failure = runtime.pending_failure
@@ -3189,9 +3108,8 @@ def _deliver_preparation_failure(runtime, *, recovery=None):
             attempt = runtime.begin_failure_delivery(admitted=current())
             if attempt is None:
                 return 0.02
-            if _scheduler is not None:
-                for source in tuple(_preparation_sources.values()):
-                    _scheduler.withdraw(_consistency_task_key(source))
+            for source in tuple(_preparation_sources.values()):
+                _scheduler.withdraw(_consistency_task_key(source))
             _scheduled_preparations.clear()
             resources.pending.clear()
             observed = _grade_inventory()
@@ -3221,53 +3139,6 @@ def _deliver_preparation_failure(runtime, *, recovery=None):
             if acknowledged:
                 print("Perceptual Grade asynchronous preparation failed:", failure)
     return 0.02 if runtime.pending_failure is not None else None
-
-
-def _preparation_tick():
-    runtime = _preparation_runtime
-    if runtime is None:
-        return None
-    if _lifecycle.reset_pending:
-        return 0.02
-    try:
-        if runtime.failure is None:
-            for source in tuple(_scheduled_preparations):
-                _start_scheduled_preparation(source)
-        runtime.pump_main_thread()
-        if runtime.failure is None:
-            for _nodes, error in _handle_preparation_completions(
-                    runtime.collect()):
-                print("Perceptual Grade asynchronous publication failed:", error)
-    except PreparationCoordinatorError:
-        # The coordinator can fail between the observation and collect().
-        pass
-    except Exception as error:
-        print("Perceptual Grade preparation polling failed:", error)
-        if runtime.failure is None and _grade_resources is not None:
-            try:
-                with _grade_resources.gate.commit():
-                    _block_nodes(_grade_inventory().nodes, error)
-            except PublicationDeferred:
-                return 0.02
-    if runtime.pending_failure is not None:
-        delay = _deliver_preparation_failure(runtime)
-        if delay is not None:
-            return delay
-    if _reader_demand.phase == "pending":
-        _advance_reader_reconciliation()
-    if _deferred_outputs:
-        _advance_outputs()
-    if _deferred_fallbacks:
-        delay = _advance_fallbacks()
-        if delay is not None:
-            return delay
-    pending = (_reader_demand.phase == "pending" or _deferred_outputs or runtime.pending
-               or bool(_grade_resources and _grade_resources.pending))
-    if not pending:
-        return None
-    if _grade_resources is not None and _grade_resources.gate.blocked():
-        return 0.02
-    return 0.0
 
 
 def _consistency_task_key(source):
@@ -3589,7 +3460,6 @@ def _refresh_nodes(nodes, working_space=None, *, defer_failure_mutations=False,
         # A new reader after acknowledgement reopens the global obligation.
         # Existing protected readers need no work on subsequent edits.
         runtime.admit_preparation(protected=all(_error_output_installed(node) for node in nodes))
-        _ensure_timer()
         return ((nodes, PreparationCoordinatorError(runtime.failure)),)
 
     try:
@@ -3874,8 +3744,6 @@ def _reader_event(kind, **observations):
     global _reader_demand
     _reader_demand, effect = reconciliation_policy.step(
         _reader_demand, reconciliation_policy.Event(kind, **observations))
-    if effect.action == "schedule":
-        _ensure_timer()
     return effect.action
 
 
@@ -4177,10 +4045,6 @@ def _gesture_token(window_key):
     return gesture_policy.current_gesture(_gesture_state, window_key)
 
 
-def _gesture_phase(window_key):
-    return gesture_policy.gesture_phase(_gesture_state, window_key)
-
-
 def _gesture_observer_token(window_key):
     return gesture_policy.current_observer(_gesture_state, window_key)
 
@@ -4437,22 +4301,10 @@ def _press_gesture(window_key, node, position, scene, *, observer=None, fields=N
     return token
 
 
-def _arm_gesture(window_key, node, position):
-    """Explicit adapter entry point."""
-    return _press_gesture(window_key, node, position, bpy.context.scene)
-
-
 def _activate_gesture(window_key, token):
     _dispatch_gesture(gesture_policy.Event("activate", window_id=window_key,
                                           gesture_token=token))
     return None
-
-
-def _begin_gesture(window_key, node):
-    """Begin an explicit adapter-owned gesture."""
-    token = _arm_gesture(window_key, node, (0, 0))
-    _activate_gesture(window_key, token)
-    return token
 
 
 def _end_gesture(window_key, token):
@@ -4517,17 +4369,6 @@ def _sidebar_warp_for(settings, name):
 def _color_gesture_entry(node):
     entry = _stack_active_entry(node) if _is_stack_node(node) else None
     return None if entry is None else (entry.key or entry.as_pointer())
-
-
-def _begin_color_gesture(window_key, node, fields):
-    """Bind one Toning a/b pair to its settings owner."""
-    fields = tuple(fields)
-    if fields not in _TONING_GESTURE_PAIRS:
-        raise ValueError("Invalid Warp gesture fields")
-    if not _is_output_node(node):
-        return None
-    owner, settings = _grade_settings_for_node(node)
-    return _begin_pair_gesture(window_key, node, owner, settings, fields)
 
 
 def _reset_gizmo_page(window_key, node, stage):
@@ -4808,10 +4649,6 @@ def _edit_gizmo_gesture(window_key, token, node, values, *, warp_point=None,
         warp_point=warp_point, rebase=rebase,
     ))
     return True
-
-
-def _edit_color_gesture(window_key, token, node, values):
-    return _edit_gizmo_gesture(window_key, token, node, values)
 
 
 def _end_color_gesture(window_key, token, node):
@@ -5478,33 +5315,16 @@ def _observe_evaluated_frame(scene, *, end_evaluation=False):
             _frame_evaluations[pointer] = depth
         else:
             _frame_evaluations.pop(pointer, None)
-    if _scheduler is None and threading.current_thread() is threading.main_thread():
-        _frame_reconcile_tick()
 
 
 @persistent
 def _frame_change_post(scene, *_args):
     _observe_evaluated_frame(scene, end_evaluation=True)
-    if (_scheduler is not None and threading.current_thread() is threading.main_thread()
+    if (threading.current_thread() is threading.main_thread()
             and scene.as_pointer() in _playback_sessions):
         # Give the scheduler the native gap before the next preview/Viewer job.
         observe_scheduled_work()
         _scheduler.service_playback_frame(_FRAME_TASK)
-    if (_scheduler is None and threading.current_thread() is threading.main_thread()
-            and scene.as_pointer() in _playback_sessions
-            and _preparation_runtime is not None and not _lifecycle.reset_pending):
-        try:
-            if _preparation_runtime.failure is not None:
-                _ensure_timer()
-                return
-            # Publish in the gap between native Viewer jobs. A timer retry
-            # can miss that gap when playback immediately starts the next job.
-            for _nodes, error in _handle_preparation_completions(
-                    _preparation_runtime.collect()):
-                print("Perceptual Grade frame publication failed:", error)
-        except Exception:
-            # The preparation timer handles runtime failures under admission.
-            _ensure_timer()
 
 
 @persistent
@@ -5528,7 +5348,7 @@ def _playback_end(scene, *_args):
         _observe_evaluated_frame(scene)
 
 
-def _frame_reconcile_tick():
+def _advance_frame_reconciliation():
     if PGShaderGrade not in _registered_classes:
         return None
     if _frame_reconcile_scenes:
@@ -5538,7 +5358,7 @@ def _frame_reconcile_tick():
             pass  # Keep the scene queued until the next admitted turn.
         except Exception as error:
             print("Perceptual Grade frame reconciliation failed:", error)
-    return 0.1
+    return 0.02 if _frame_reconcile_scenes else None
 
 
 def _ensure_all_kernels(working_space=None, *, recovery=None, nodes=None):
@@ -5585,8 +5405,6 @@ def _ensure_all_kernels(working_space=None, *, recovery=None, nodes=None):
     if recovery is not None and failures:
         raise ExceptionGroup("Could not reconcile Grade kernels", [error for _, error in failures])
     _last_working_space = working_space
-    if _preparation_runtime is not None:
-        _ensure_timer()
     for nodes, error in failures:
         names = ", ".join(getattr(node, "name", "Grade") for node in nodes)
         print(f"Perceptual Grade output failed closed for {names}: {error}")
@@ -5616,7 +5434,7 @@ def _startup_reconcile_tick():
 
     def current():
         return (generation == _lifecycle.generation and not _lifecycle.reset_pending
-                and _scheduler is not None and _scheduler.has(_STARTUP_TASK))
+                and _scheduler.has(_STARTUP_TASK))
 
     if not _startup_inventory_ready or not _output_registry_ready:
         with _restore_capture_sources():
@@ -5627,12 +5445,8 @@ def _startup_reconcile_tick():
             _ensure_all_kernels(nodes=nodes)
         if generation != _lifecycle.generation:
             return None
-        if _scheduler is not None:
-            _startup_inventory_ready = True
+        _startup_inventory_ready = True
     try:
-        if _scheduler is None:
-            _bake.reconcile()
-            return None
         if _frame_reconcile_scenes and not _frame_evaluations:
             _reconcile_pending_frames()
         for checked in (False, True):
@@ -5666,9 +5480,16 @@ def _startup_task_ready():
     if _lifecycle.reset_pending:
         return False
     try:
-        return type(bpy.data).__name__ != "_RestrictData"
+        if type(bpy.data).__name__ == "_RestrictData":
+            return False
     except (AttributeError, ReferenceError, RuntimeError):
         return False
+    return lifecycle_policy.startup_ready(
+        _startup_inventory_ready and _output_registry_ready,
+        bool(_frame_reconcile_scenes) and not _frame_evaluations,
+        any(_scheduler.has(_consistency_task_key(source))
+            for source in _preparation_sources.values()),
+    )
 
 
 def _startup_bake_pending():
@@ -5722,12 +5543,11 @@ def _begin_lifecycle_change(*, preserve_gizmo=False):
 
 
 def _discard_lifecycle_work():
-    if _scheduler is not None:
-        _scheduler.withdraw(_STARTUP_TASK)
-        _scheduler.withdraw(_LIFECYCLE_TASK)
-        _scheduler.withdraw(_FALLBACK_TASK)
-        _scheduler.withdraw(_OUTPUT_TASK)
-        _scheduler.discard_ordinary()
+    _scheduler.withdraw(_STARTUP_TASK)
+    _scheduler.withdraw(_LIFECYCLE_TASK)
+    _scheduler.withdraw(_FALLBACK_TASK)
+    _scheduler.withdraw(_OUTPUT_TASK)
+    _scheduler.discard_ordinary()
 
 
 def _invalidate_render_preflights():
@@ -5745,16 +5565,11 @@ def _undo_redo_post(*_args):
 
 
 def _set_lifecycle_phase(phase):
-    if _scheduler is not None:
-        _scheduler.set_phase(phase)
-    if phase != "recovering":
-        return
-    if _scheduler is not None:
+    _scheduler.set_phase(phase)
+    if phase == "recovering":
         if not _scheduler.has(_LIFECYCLE_TASK):
             _scheduler.submit(_LIFECYCLE_TASK, "lifecycle", _undo_redo_reconcile_tick)
-    elif not _timer_registered(_undo_redo_reconcile_tick):
-        _register_host_timer(_undo_redo_reconcile_tick, first_interval=0.0)
-    _bake.ensure_timer()
+        _bake.sync_schedule()
 
 
 _lifecycle = LifecycleCoordinator(_set_lifecycle_phase)
@@ -5932,20 +5747,16 @@ def _render_pre(scene):
     if threading.current_thread() is threading.main_thread():
         task_key = (_RENDER_TASK, "inline", id(ticket))
         try:
-            if _scheduler is None:
-                # Legacy host integration has no application scheduler.
-                _service_render_preflight(defer=False, exact=ticket)
-            else:
-                # Blender cannot return to the timer while this callback holds
-                # the render. Dispatch only this exact render-priority task.
-                _scheduler.submit(
-                    task_key, "render",
-                    lambda: _service_render_preflight(defer=False, exact=ticket),
-                )
-                if not _scheduler.dispatch_render(task_key):
-                    _scheduler.withdraw(task_key)
-                    raise PublicationDeferred(
-                        "Exact render preflight could not enter the scheduler")
+            # Blender cannot return to the timer while this callback holds
+            # the render. Dispatch only this exact render-priority task.
+            _scheduler.submit(
+                task_key, "render",
+                lambda: _service_render_preflight(defer=False, exact=ticket),
+            )
+            if not _scheduler.dispatch_render(task_key):
+                _scheduler.withdraw(task_key)
+                raise PublicationDeferred(
+                    "Exact render preflight could not enter the scheduler")
             if ticket.state.phase == "waiting":
                 _fail_render_preflight(
                     gate, ticket, RuntimeError("Exact render preflight was not serviced"))
@@ -6091,25 +5902,9 @@ def _fail_render_preflight(gate, ticket, error=None):
         print("Perceptual Grade could not install render failure output:", failure)
 
 
-def _render_preflight_tick():
-    if _grade_resources is None:
-        return None
-    try:
-        _service_render_preflight()
-    except Exception as error:
-        print("Perceptual Grade render preparation failed:", error)
-    collect_viewer_receipts()
-    return 0.02 if _grade_resources.gate.has_render_preflight else 0.1
-
-
 def _advance_render_preflight():
     _service_render_preflight()
     return 0.02 if _grade_resources.gate.has_render_preflight else None
-
-
-def _advance_frame_reconciliation():
-    _frame_reconcile_tick()
-    return 0.02 if _frame_reconcile_scenes else None
 
 
 def observe_scheduled_work():
@@ -6135,6 +5930,13 @@ def observe_scheduled_work():
         _scheduler.submit(_READER_TASK, "frame", _advance_reader_reconciliation)
     if _frame_reconcile_scenes and not _scheduler.has(_FRAME_TASK):
         _scheduler.submit(_FRAME_TASK, "frame", _advance_frame_reconciliation)
+
+
+def capture_idle():
+    return (not bpy.app.background and _grade_resources is not None
+            and not _lifecycle.changing and not _lifecycle.reset_pending
+            and not _playback_sessions and not _frame_evaluations
+            and not _grade_resources.gate.blocked())
 
 
 def collect_viewer_receipts():
@@ -6259,7 +6061,6 @@ def _drain_preparations_in_scope(nodes=None, *, defer_failure_mutations=False,
         failed_nodes = tuple(record["node"] for record in records)
         if _preparation_runtime.failure is not None:
             error = _preparation_runtime.failure
-            _ensure_timer()
         failures.append((failed_nodes, error))
         if not defer_failure_mutations:
             # Blender need not abort a render when a handler raises. Revoke
@@ -6353,8 +6154,9 @@ def _depsgraph_update_post(_scene, _depsgraph=None):
             batch_complete = False
     if (changed_ids or not batch_complete) and not _restoring_capture_sources:
         _bake.mark_sources(changed_ids, complete=batch_complete)
-    if (scope_ids or not batch_complete) and not _restoring_capture_sources:
-        vectorscope_ui.invalidate(_scene, scope_ids, complete=batch_complete,
+    scope_complete = batch_complete and _depsgraph is not None
+    if (scope_ids or not scope_complete) and not _restoring_capture_sources:
+        vectorscope_ui.invalidate(_scene, scope_ids, complete=scope_complete,
                                   geometry_pointers=scope_geometry)
     try:
         working_space = _working_space()
@@ -6853,25 +6655,29 @@ def _grade_publication_gate():
     return None if _grade_resources is None else _grade_resources.gate
 
 
-_bake = bake_controller.BakeController(
-    bpy,
-    gate=_grade_publication_gate,
-    nodes=_all_grade_nodes,
-    reader_inventory=_grade_inventory,
-    prepare_kernels=_prepare_bake_kernels,
-    verify_kernels=_verify_bake_kernels,
-    verify_blocked=_error_output_installed,
-    verify_reader=_effective_output_bound,
-    lifecycle_generation=lambda: _lifecycle.generation,
-    wrapper=_bake_wrapper,
-    ensure_wrapper=_ensure_bake_wrapper,
-    synchronize_output=_synchronize_bake_output,
-    live_error=_bake_live_error,
-    fail_output=_fail_bake_output,
-    block_nodes=_block_bake_readers,
-    timer_callback=_bake_tick,
-    redraw=_redraw_node_editors,
-)
+_bake = None
+
+
+def _make_bake_controller(scheduler):
+    return bake_controller.BakeController(
+        bpy,
+        gate=_grade_publication_gate,
+        nodes=_all_grade_nodes,
+        reader_inventory=_grade_inventory,
+        prepare_kernels=_prepare_bake_kernels,
+        verify_kernels=_verify_bake_kernels,
+        verify_blocked=_error_output_installed,
+        verify_reader=_effective_output_bound,
+        lifecycle_generation=lambda: _lifecycle.generation,
+        wrapper=_bake_wrapper,
+        ensure_wrapper=_ensure_bake_wrapper,
+        synchronize_output=_synchronize_bake_output,
+        live_error=_bake_live_error,
+        fail_output=_fail_bake_output,
+        block_nodes=_block_bake_readers,
+        scheduler=scheduler,
+        redraw=_redraw_node_editors,
+    )
 
 
 def _bake_image_poll(node, image):
@@ -6893,66 +6699,129 @@ def _bake_dimension_changed(node, context):
     _bake.dimension_changed(node, context)
 
 
+def _bake_properties():
+    return {
+        "pg_bake_image": PointerProperty(
+            type=bpy.types.Image, name=localization.native("property.bake_image"),
+            description=localization.native("tooltip.bake_image"),
+            poll=_bake_image_poll, update=_bake_image_changed, options=set(),
+        ),
+        "pg_use_bake": BoolProperty(
+            name=localization.native("property.use_bake"),
+            description=localization.native("tooltip.use_bake"),
+            default=False, update=_bake_use_changed, options=set(),
+        ),
+        "pg_bake_width": IntProperty(
+            name=localization.native("property.bake_width"),
+            description=localization.native("tooltip.bake_width"),
+            default=bake_routes.DEFAULT_UV_SIZE, min=1, max=bake_routes.MAX_UV_SIZE,
+            update=_bake_dimension_changed, options=set(),
+        ),
+        "pg_bake_height": IntProperty(
+            name=localization.native("property.bake_height"),
+            description=localization.native("tooltip.bake_height"),
+            default=bake_routes.DEFAULT_UV_SIZE, min=1, max=bake_routes.MAX_UV_SIZE,
+            update=_bake_dimension_changed, options=set(),
+        ),
+    }
+
+
+def _stack_properties():
+    return _output_properties() | {
+        "pg_stack_entries": CollectionProperty(type=PGStackEntry),
+        "pg_active_index": IntProperty(default=0, min=0, update=_stack_focus_changed),
+        "pg_stack_backend": EnumProperty(
+            name=localization.native("property.stack_backend"),
+            description=localization.native("tooltip.stack_backend"),
+            translation_context=localization.CONTEXT,
+            items=(("GPU", localization.native("enum.stack_backend.gpu"), ""),
+                   ("CPU", localization.native("enum.stack_backend.cpu"), "")),
+            default="GPU", options=set(), update=_stack_backend_changed,
+        ),
+    } | _bake_properties()
+
+
+def _shared_grade_properties():
+    return _output_properties() | {
+        "pg_linear": PointerProperty(type=PGLinearSettings),
+        "pg_tone": PointerProperty(type=PGToneSettings),
+        "pg_settings": PointerProperty(type=PGGradeSettings),
+        "pg_grade": PointerProperty(type=PGGradeData, poll=_poll_grade_data,
+                                  update=_selection_changed),
+    } | _bake_properties()
+
+
+def _node_owned_properties():
+    return (
+        _linear_setting_properties(animatable=True)
+        | _tone_setting_properties(animatable=True)
+        | _grade_setting_properties(animatable=True)
+        | _output_properties()
+    )
+
+
+def _init_stack(self, _context):
+    self["_perceptual_grade_stack"] = 1
+    _index_output_node(self)
+
+
+def _init_grade(self, _context):
+    _index_output_node(self)
+
+
+def _copy_bake_node(self, source):
+    if _bake_wrapper(source) is not None and self.node_tree == source.node_tree:
+        self.node_tree = source.node_tree.copy()
+    _reconcile_inspection(self, copied=True)
+    _index_output_node(self)
+
+
+def _copy_shared_grade(self, source):
+    ensure_node_uuid(self, fresh=True)
+    _copy_bake_node(self, source)
+
+
+def _copy_node_owned(self, _source):
+    ensure_node_uuid(self, fresh=True)
+    if _NODE_ANIMATION_ERROR in self:
+        del self[_NODE_ANIMATION_ERROR]
+    _reconcile_inspection(self, copied=True)
+    _index_output_node(self)
+
+
+def _draw_stack(self, context, layout):
+    _draw_stack_node(self, context, layout)
+    _draw_bake_controls(self, context, layout)
+
+
+def _draw_shared_grade(self, context, layout):
+    layout.context_pointer_set("pg_node", self)
+    row = layout.row(align=True)
+    row.template_ID(self, "pg_grade", new=PG_OT_new_grade.bl_idname,
+                    unlink=PG_OT_unlink_grade.bl_idname)
+    vectorscope_ui.draw_toggle(row, context, self)
+    _draw_node_status(self, layout)
+    _draw_bake_controls(self, context, layout)
+
+
+def _draw_node_owned(self, context, layout):
+    row = layout.row()
+    row.alignment = "RIGHT"
+    vectorscope_ui.draw_toggle(row, context, self)
+    _draw_node_status(self, layout)
+
+
 class PGShaderGradeStack(bpy.types.ShaderNodeCustomGroup):
     bl_idname = "PGShaderGradeStack"
     bl_label = localization.native("node.stack.title")
     bl_translation_context = localization.CONTEXT
     bl_width_default = 400
-    __annotations__ = _output_properties()
-    pg_stack_entries: CollectionProperty(type=PGStackEntry)
-    pg_active_index: IntProperty(default=0, min=0, update=_stack_focus_changed)
-    pg_stack_backend: EnumProperty(
-        name=localization.native("property.stack_backend"),
-        description=localization.native("tooltip.stack_backend"),
-        translation_context=localization.CONTEXT,
-        items=(("GPU", localization.native("enum.stack_backend.gpu"), ""),
-               ("CPU", localization.native("enum.stack_backend.cpu"), "")),
-        default="GPU", options=set(), update=_stack_backend_changed,
-    )
-    pg_bake_image: PointerProperty(
-        type=bpy.types.Image, name=localization.native("property.bake_image"),
-        description=localization.native("tooltip.bake_image"),
-        poll=_bake_image_poll, update=_bake_image_changed, options=set(),
-    )
-    pg_use_bake: BoolProperty(
-        name=localization.native("property.use_bake"),
-        description=localization.native("tooltip.use_bake"),
-        default=False, update=_bake_use_changed, options=set(),
-    )
-    pg_bake_width: IntProperty(
-        name=localization.native("property.bake_width"),
-        description=localization.native("tooltip.bake_width"),
-        default=bake_routes.DEFAULT_UV_SIZE, min=1, max=bake_routes.MAX_UV_SIZE,
-        update=_bake_dimension_changed, options=set(),
-    )
-    pg_bake_height: IntProperty(
-        name=localization.native("property.bake_height"),
-        description=localization.native("tooltip.bake_height"),
-        default=bake_routes.DEFAULT_UV_SIZE, min=1, max=bake_routes.MAX_UV_SIZE,
-        update=_bake_dimension_changed, options=set(),
-    )
-
-    def init(self, _context):
-        self["_perceptual_grade_stack"] = 1
-        _index_output_node(self)
-
-    def copy(self, _source):
-        source = _source
-        if _bake_wrapper(source) is not None and self.node_tree == source.node_tree:
-            self.node_tree = source.node_tree.copy()
-        _reconcile_inspection(self, copied=True)
-        _index_output_node(self)
-
-    def draw_buttons(self, context, layout):
-        _draw_stack_node(self, context, layout)
-        _draw_bake_controls(self, context, layout)
-
-    def draw_buttons_ext(self, context, layout):
-        _draw_stack_node(self, context, layout)
-        _draw_bake_controls(self, context, layout)
-
-    def free(self):
-        _dispose_node(self)
+    __annotations__ = _stack_properties()
+    init = _init_stack
+    copy = _copy_bake_node
+    draw_buttons = _draw_stack
+    draw_buttons_ext = _draw_stack
+    free = _dispose_node
 
 
 class PGCompositorGradeStack(bpy.types.CompositorNodeCustomGroup):
@@ -6960,183 +6829,38 @@ class PGCompositorGradeStack(bpy.types.CompositorNodeCustomGroup):
     bl_label = localization.native("node.stack.title")
     bl_translation_context = localization.CONTEXT
     bl_width_default = 400
-    __annotations__ = _output_properties()
-    pg_stack_entries: CollectionProperty(type=PGStackEntry)
-    pg_active_index: IntProperty(default=0, min=0, update=_stack_focus_changed)
-    pg_stack_backend: EnumProperty(
-        name=localization.native("property.stack_backend"),
-        description=localization.native("tooltip.stack_backend"),
-        translation_context=localization.CONTEXT,
-        items=(("GPU", localization.native("enum.stack_backend.gpu"), ""),
-               ("CPU", localization.native("enum.stack_backend.cpu"), "")),
-        default="GPU", options=set(), update=_stack_backend_changed,
-    )
-    pg_bake_image: PointerProperty(
-        type=bpy.types.Image, name=localization.native("property.bake_image"),
-        description=localization.native("tooltip.bake_image"),
-        poll=_bake_image_poll, update=_bake_image_changed, options=set(),
-    )
-    pg_use_bake: BoolProperty(
-        name=localization.native("property.use_bake"),
-        description=localization.native("tooltip.use_bake"),
-        default=False, update=_bake_use_changed, options=set(),
-    )
-    pg_bake_width: IntProperty(
-        name=localization.native("property.bake_width"),
-        description=localization.native("tooltip.bake_width"),
-        default=bake_routes.DEFAULT_UV_SIZE, min=1, max=bake_routes.MAX_UV_SIZE,
-        update=_bake_dimension_changed, options=set(),
-    )
-    pg_bake_height: IntProperty(
-        name=localization.native("property.bake_height"),
-        description=localization.native("tooltip.bake_height"),
-        default=bake_routes.DEFAULT_UV_SIZE, min=1, max=bake_routes.MAX_UV_SIZE,
-        update=_bake_dimension_changed, options=set(),
-    )
-
-    def init(self, _context):
-        self["_perceptual_grade_stack"] = 1
-        _index_output_node(self)
-
-    def copy(self, _source):
-        source = _source
-        if _bake_wrapper(source) is not None and self.node_tree == source.node_tree:
-            self.node_tree = source.node_tree.copy()
-        _reconcile_inspection(self, copied=True)
-        _index_output_node(self)
-
-    def draw_buttons(self, context, layout):
-        _draw_stack_node(self, context, layout)
-        _draw_bake_controls(self, context, layout)
-
-    def draw_buttons_ext(self, context, layout):
-        _draw_stack_node(self, context, layout)
-        _draw_bake_controls(self, context, layout)
-
-    def free(self):
-        _dispose_node(self)
+    __annotations__ = _stack_properties()
+    init = _init_stack
+    copy = _copy_bake_node
+    draw_buttons = _draw_stack
+    draw_buttons_ext = _draw_stack
+    free = _dispose_node
 
 
 class PGShaderGrade(bpy.types.ShaderNodeCustomGroup):
     bl_idname = "PGShaderGrade"
-    bl_width_default = 320
-    __annotations__ = _output_properties()
     bl_label = localization.native("node.grade.title")
     bl_translation_context = localization.CONTEXT
-    pg_linear: PointerProperty(type=PGLinearSettings)
-    pg_tone: PointerProperty(type=PGToneSettings)
-    pg_settings: PointerProperty(type=PGGradeSettings)
-    pg_grade: PointerProperty(type=PGGradeData, poll=_poll_grade_data,
-                              update=_selection_changed)
-    pg_bake_image: PointerProperty(
-        type=bpy.types.Image, name=localization.native("property.bake_image"),
-        description=localization.native("tooltip.bake_image"),
-        poll=_bake_image_poll, update=_bake_image_changed, options=set(),
-    )
-    pg_use_bake: BoolProperty(
-        name=localization.native("property.use_bake"),
-        description=localization.native("tooltip.use_bake"),
-        default=False, update=_bake_use_changed, options=set(),
-    )
-    pg_bake_width: IntProperty(
-        name=localization.native("property.bake_width"),
-        description=localization.native("tooltip.bake_width"),
-        default=bake_routes.DEFAULT_UV_SIZE, min=1, max=bake_routes.MAX_UV_SIZE,
-        update=_bake_dimension_changed, options=set(),
-    )
-    pg_bake_height: IntProperty(
-        name=localization.native("property.bake_height"),
-        description=localization.native("tooltip.bake_height"),
-        default=bake_routes.DEFAULT_UV_SIZE, min=1, max=bake_routes.MAX_UV_SIZE,
-        update=_bake_dimension_changed, options=set(),
-    )
-
-    def init(self, _context):
-        _index_output_node(self)
-
-    def copy(self, _source):
-        ensure_node_uuid(self, fresh=True)
-        source = _source
-        if _bake_wrapper(source) is not None and self.node_tree == source.node_tree:
-            self.node_tree = source.node_tree.copy()
-        _reconcile_inspection(self, copied=True)
-        _index_output_node(self)
-
-    def draw_buttons(self, context, layout):
-        layout.context_pointer_set("pg_node", self)
-        row = layout.row(align=True)
-        row.template_ID(self, "pg_grade", new=PG_OT_new_grade.bl_idname,
-                        unlink=PG_OT_unlink_grade.bl_idname)
-        vectorscope_ui.draw_toggle(row, context, self)
-        _draw_node_status(self, layout)
-        _draw_bake_controls(self, context, layout)
-
-    def draw_buttons_ext(self, context, layout):
-        self.draw_buttons(context, layout)
-
-    def free(self):
-        _dispose_node(self)
+    bl_width_default = 320
+    __annotations__ = _shared_grade_properties()
+    init = _init_grade
+    copy = _copy_shared_grade
+    draw_buttons = _draw_shared_grade
+    draw_buttons_ext = _draw_shared_grade
+    free = _dispose_node
 
 
 class PGCompositorGrade(bpy.types.CompositorNodeCustomGroup):
     bl_idname = "PGCompositorGrade"
-    bl_width_default = 320
-    __annotations__ = _output_properties()
     bl_label = localization.native("node.grade.title")
     bl_translation_context = localization.CONTEXT
-    pg_linear: PointerProperty(type=PGLinearSettings)
-    pg_tone: PointerProperty(type=PGToneSettings)
-    pg_settings: PointerProperty(type=PGGradeSettings)
-    pg_grade: PointerProperty(type=PGGradeData, poll=_poll_grade_data,
-                              update=_selection_changed)
-    pg_bake_image: PointerProperty(
-        type=bpy.types.Image, name=localization.native("property.bake_image"),
-        description=localization.native("tooltip.bake_image"),
-        poll=_bake_image_poll, update=_bake_image_changed, options=set(),
-    )
-    pg_use_bake: BoolProperty(
-        name=localization.native("property.use_bake"),
-        description=localization.native("tooltip.use_bake"),
-        default=False, update=_bake_use_changed, options=set(),
-    )
-    pg_bake_width: IntProperty(
-        name=localization.native("property.bake_width"),
-        description=localization.native("tooltip.bake_width"),
-        default=bake_routes.DEFAULT_UV_SIZE, min=1, max=bake_routes.MAX_UV_SIZE,
-        update=_bake_dimension_changed, options=set(),
-    )
-    pg_bake_height: IntProperty(
-        name=localization.native("property.bake_height"),
-        description=localization.native("tooltip.bake_height"),
-        default=bake_routes.DEFAULT_UV_SIZE, min=1, max=bake_routes.MAX_UV_SIZE,
-        update=_bake_dimension_changed, options=set(),
-    )
-
-    def init(self, _context):
-        _index_output_node(self)
-
-    def copy(self, _source):
-        ensure_node_uuid(self, fresh=True)
-        source = _source
-        if _bake_wrapper(source) is not None and self.node_tree == source.node_tree:
-            self.node_tree = source.node_tree.copy()
-        _reconcile_inspection(self, copied=True)
-        _index_output_node(self)
-
-    def draw_buttons(self, context, layout):
-        layout.context_pointer_set("pg_node", self)
-        row = layout.row(align=True)
-        row.template_ID(self, "pg_grade", new=PG_OT_new_grade.bl_idname,
-                        unlink=PG_OT_unlink_grade.bl_idname)
-        vectorscope_ui.draw_toggle(row, context, self)
-        _draw_node_status(self, layout)
-        _draw_bake_controls(self, context, layout)
-
-    def draw_buttons_ext(self, context, layout):
-        self.draw_buttons(context, layout)
-
-    def free(self):
-        _dispose_node(self)
+    bl_width_default = 320
+    __annotations__ = _shared_grade_properties()
+    init = _init_grade
+    copy = _copy_shared_grade
+    draw_buttons = _draw_shared_grade
+    draw_buttons_ext = _draw_shared_grade
+    free = _dispose_node
 
 
 class PGShaderGradePerNode(bpy.types.ShaderNodeCustomGroup):
@@ -7144,34 +6868,12 @@ class PGShaderGradePerNode(bpy.types.ShaderNodeCustomGroup):
     bl_label = localization.native("node.grade.per_node_title")
     bl_translation_context = localization.CONTEXT
     bl_width_default = 320
-    __annotations__ = (
-        _linear_setting_properties(animatable=True)
-        | _tone_setting_properties(animatable=True)
-        | _grade_setting_properties(animatable=True)
-        | _output_properties()
-    )
-
-    def init(self, _context):
-        _index_output_node(self)
-
-    def copy(self, _source):
-        ensure_node_uuid(self, fresh=True)
-        if _NODE_ANIMATION_ERROR in self:
-            del self[_NODE_ANIMATION_ERROR]
-        _reconcile_inspection(self, copied=True)
-        _index_output_node(self)
-
-    def draw_buttons(self, context, layout):
-        row = layout.row()
-        row.alignment = "RIGHT"
-        vectorscope_ui.draw_toggle(row, context, self)
-        _draw_node_status(self, layout)
-
-    def draw_buttons_ext(self, context, layout):
-        self.draw_buttons(context, layout)
-
-    def free(self):
-        _dispose_node(self)
+    __annotations__ = _node_owned_properties()
+    init = _init_grade
+    copy = _copy_node_owned
+    draw_buttons = _draw_node_owned
+    draw_buttons_ext = _draw_node_owned
+    free = _dispose_node
 
 
 class PGCompositorGradePerNode(bpy.types.CompositorNodeCustomGroup):
@@ -7179,34 +6881,12 @@ class PGCompositorGradePerNode(bpy.types.CompositorNodeCustomGroup):
     bl_label = localization.native("node.grade.per_node_title")
     bl_translation_context = localization.CONTEXT
     bl_width_default = 320
-    __annotations__ = (
-        _linear_setting_properties(animatable=True)
-        | _tone_setting_properties(animatable=True)
-        | _grade_setting_properties(animatable=True)
-        | _output_properties()
-    )
-
-    def init(self, _context):
-        _index_output_node(self)
-
-    def copy(self, _source):
-        ensure_node_uuid(self, fresh=True)
-        if _NODE_ANIMATION_ERROR in self:
-            del self[_NODE_ANIMATION_ERROR]
-        _reconcile_inspection(self, copied=True)
-        _index_output_node(self)
-
-    def draw_buttons(self, context, layout):
-        row = layout.row()
-        row.alignment = "RIGHT"
-        vectorscope_ui.draw_toggle(row, context, self)
-        _draw_node_status(self, layout)
-
-    def draw_buttons_ext(self, context, layout):
-        self.draw_buttons(context, layout)
-
-    def free(self):
-        _dispose_node(self)
+    __annotations__ = _node_owned_properties()
+    init = _init_grade
+    copy = _copy_node_owned
+    draw_buttons = _draw_node_owned
+    draw_buttons_ext = _draw_node_owned
+    free = _dispose_node
 
 
 class PG_OT_new_grade(bpy.types.Operator):
@@ -7260,10 +6940,14 @@ class PG_OT_bake(bpy.types.Operator):
         )
         if _bake.manager is None or not bake_routes.is_bake_target(node):
             return False
-        busy = _bake.busy(node)
-        if busy:
+        # A node button has already checked its own route and set action.enabled.
+        # The operator search still needs a live check. Execution always validates
+        # the full request, including the destination and current graph.
+        if _bake.busy(node) or getattr(context, "pg_bake_ready", None) == node:
             return True
-        return bake_routes.observe(
+        if getattr(context, "pg_bake_blocked", None) == node:
+            return False
+        return bake_routes.observe_domain(
             node, context, call_site="bake_operator_poll",
         )["state"] == "ready"
 
@@ -7481,7 +7165,7 @@ class PG_OT_add_stack(bpy.types.Operator):
     def execute(self, context):
         space = context.space_data
         tree = space.edit_tree
-        node = create_stack_node(tree)
+        node = create_node(tree, STACK_NODE_TYPES)
         node.location = space.cursor_location
         for item in tree.nodes:
             item.select = item == node
@@ -8068,9 +7752,9 @@ def _conversion_source_present(tree, pointer):
     return any(candidate.as_pointer() == pointer for candidate in tree.nodes)
 
 
-def create_node(tree):
+def create_node(tree, node_types=NODE_TYPES):
     try:
-        node_type = NODE_TYPES[tree.bl_idname]
+        node_type = node_types[tree.bl_idname]
     except KeyError as exc:
         raise ValueError("Grade nodes require a Shader or Compositor tree") from exc
 
@@ -8079,38 +7763,6 @@ def create_node(tree):
         failures = _refresh_nodes((node,))
         if failures:
             print("Perceptual Grade kernel initialization failed:", failures[-1][1])
-    except BaseException:
-        tree.nodes.remove(node)
-        raise
-    return node
-
-
-def create_per_node_node(tree):
-    try:
-        node_type = PER_NODE_NODE_TYPES[tree.bl_idname]
-    except KeyError as exc:
-        raise ValueError("Per-Node Grade nodes require a Shader or Compositor tree") from exc
-
-    node = tree.nodes.new(node_type)
-    try:
-        failures = _refresh_nodes((node,))
-        if failures:
-            print("Perceptual Grade kernel initialization failed:", failures[-1][1])
-    except BaseException:
-        tree.nodes.remove(node)
-        raise
-    return node
-
-
-def create_stack_node(tree):
-    try:
-        node_type = STACK_NODE_TYPES[tree.bl_idname]
-    except KeyError as exc:
-        raise ValueError("Grade Stack nodes require a Shader or Compositor tree") from exc
-
-    node = tree.nodes.new(node_type)
-    try:
-        _refresh_nodes((node,))
     except BaseException:
         tree.nodes.remove(node)
         raise
@@ -8182,13 +7834,14 @@ def _unregister_handlers():
         raise ExceptionGroup("Grade host handler teardown failed", list(errors))
 
 
-def register(callbacks, *, scheduler=None):
-    global _host_callbacks, _scheduler
-    if callbacks is None:
-        raise TypeError("Grade registration requires the callback router")
+def register(callbacks, *, scheduler):
+    global _host_callbacks, _scheduler, _bake
+    if callbacks is None or scheduler is None:
+        raise TypeError("Grade registration requires the callback router and work scheduler")
     _host_callbacks = callbacks
     _scheduler = scheduler
-    _bake.set_timer_router(callbacks)
+    if _bake is None or _bake.scheduler is not scheduler:
+        _bake = _make_bake_controller(scheduler)
     _register()
 
 
@@ -8199,12 +7852,11 @@ def bake_controller_handle():
 def register_bake(create_job):
     snapshot = partial(freeze_snapshot, bpy)
     _bake.start(freeze_snapshot=snapshot, create_job=create_job)
-    _bake.set_scheduler(_scheduler)
-    _bake.ensure_timer()
+    _bake.sync_schedule()
     return _bake
 
 
-def register_scope(create_job, *, scheduler=None):
+def register_scope(create_job):
     if _host_callbacks is None:
         raise RuntimeError("Grade services must be registered before Vectorscope")
     snapshot = partial(freeze_snapshot, bpy)
@@ -8212,7 +7864,7 @@ def register_scope(create_job, *, scheduler=None):
         snapshot, _working_space, grade_settings=_scope_grade_settings, output_settings=_output_settings,
         create_job=create_job, gate=_grade_publication_gate,
         upstream_ready=_scope_upstream_ready,
-        scheduler=scheduler, consistency_keys=_consistency_keys,
+        scheduler=_scheduler, consistency_keys=_consistency_keys,
         resource_ready=_scope_plot_resource_ready,
         observe_work=observe_scheduled_work,
     ), begin=_begin_gizmo_gesture, edit=_edit_gizmo_gesture,
@@ -8225,7 +7877,7 @@ def register_scope(create_job, *, scheduler=None):
         reset_page=_reset_gizmo_page,
         end_inspection=_end_inspection,
         timer_router=_host_callbacks,
-        scheduler=scheduler)
+        scheduler=_scheduler)
 
 
 def registration_cleanup_needed():
@@ -8365,41 +8017,24 @@ def _register():
                 menu_type.append(callback)
             _registered_menus.append(record)
     _register_handlers()
-    if _scheduler is not None and initial_registration:
+    if initial_registration:
         _scheduler.set_phase("starting")
         _scheduler.submit(
             _STARTUP_TASK, "lifecycle", _startup_reconcile_tick,
             ready=_startup_task_ready,
         )
-    elif _scheduler is None and not _timer_registered(_startup_reconcile_tick):
-        _register_host_timer(_startup_reconcile_tick, first_interval=0.1)
     _ensure_gesture_router_timer()
-    if _scheduler is None and not _timer_registered(_render_preflight_tick):
-        _register_host_timer(_render_preflight_tick, first_interval=0.02,
-                             persistent=True)
-    if _scheduler is None and not _timer_registered(_frame_reconcile_tick):
-        _register_host_timer(_frame_reconcile_tick, first_interval=0.1,
-                             persistent=True)
     _shutdown_admission = None
 
 
 def unregister():
     global _preparation_runtime, _grade_preparer, _grade_resources
-    if _scheduler is not None:
-        _scheduler.withdraw(_STARTUP_TASK)
+    _scheduler.withdraw(_STARTUP_TASK)
     errors = []
     if _preparation_runtime is not None:
         _preparation_runtime.close()
         _preparation_runtime = None
     _clear_gestures()
-    try:
-        _unregister_timer(_render_preflight_tick)
-    except Exception as exc:
-        errors.append(exc)
-    try:
-        _unregister_timer(_startup_reconcile_tick)
-    except Exception as exc:
-        errors.append(exc)
     try:
         _unregister_timer(_gesture_router_tick)
     except Exception as exc:
@@ -8409,26 +8044,10 @@ def unregister():
     except Exception as exc:
         errors.append(exc)
     try:
-        _unregister_timer(_retry_inspections)
-    except Exception as exc:
-        errors.append(exc)
-    try:
-        _unregister_timer(_frame_reconcile_tick)
-    except Exception as exc:
-        errors.append(exc)
-    try:
-        _unregister_timer(_undo_redo_reconcile_tick)
-    except Exception as exc:
-        errors.append(exc)
-    try:
         _unregister_handlers()
     except Exception as exc:
         errors.append(exc)
 
-    try:
-        _unregister_timer(_preparation_tick)
-    except Exception as exc:
-        errors.append(exc)
     if _grade_preparer is not None:
         try:
             _grade_preparer.close()

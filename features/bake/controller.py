@@ -51,7 +51,7 @@ def _progress(entry, now):
 class BakeController:
     def __init__(self, bpy, *, gate, nodes, prepare_kernels, wrapper,
                  ensure_wrapper, synchronize_output, live_error, fail_output,
-                 block_nodes, timer_callback, reader_inventory=None,
+                 block_nodes, scheduler, reader_inventory=None,
                  verify_kernels=None, verify_blocked=None, verify_reader=None,
                  lifecycle_generation=lambda: 0, redraw=None):
         self.bpy = bpy
@@ -69,11 +69,11 @@ class BakeController:
         self.live_error = live_error
         self.fail_output = fail_output
         self.block_nodes = block_nodes
-        self.timer_callback = timer_callback
+        if scheduler is None:
+            raise TypeError("Bake requires a work scheduler")
+        self.scheduler = scheduler
         self.redraw = redraw
         self._last_progress_draw = ()
-        self.timer_router = None
-        self.scheduler = None
         self._scheduler_jobs_key = ("bake", "jobs")
         self._scheduler_retry_key = ("bake", "cancel_retry")
         self._scheduler_reconcile_prefix = ("bake", "consistency")
@@ -88,21 +88,6 @@ class BakeController:
         if self.manager is None:
             self.manager = BakeManager(freeze_snapshot=freeze_snapshot, create_job=create_job)
 
-    def set_timer_router(self, timer_router):
-        self.timer_router = timer_router
-
-    def set_scheduler(self, scheduler):
-        """Attach the shared admission scheduler for foreground Bake work."""
-        previous = self.scheduler
-        if previous is not None and previous is not scheduler:
-            previous.withdraw(self._scheduler_jobs_key)
-            previous.withdraw(self._scheduler_retry_key)
-            for pointer in tuple(self.pending_invalidations | self.pending_reconciliations):
-                previous.withdraw(self._reconcile_task_key(pointer))
-        self.scheduler = scheduler
-        if scheduler is not None and self.manager is not None:
-            self.ensure_timer()
-
     def _reconcile_task_key(self, pointer):
         return (*self._scheduler_reconcile_prefix, pointer)
 
@@ -114,14 +99,11 @@ class BakeController:
         if self.manager is not None:
             self.manager.finish_shutdown()
 
-    def stop_timer(self):
-        if self.timer_router is not None:
-            self.timer_router.unregister_timer("bake", self.timer_callback)
-        if self.scheduler is not None:
-            self.scheduler.withdraw(self._scheduler_jobs_key)
-            self.scheduler.withdraw(self._scheduler_retry_key)
-            for pointer in tuple(self.pending_invalidations | self.pending_reconciliations):
-                self.scheduler.withdraw(self._reconcile_task_key(pointer))
+    def withdraw_tasks(self):
+        self.scheduler.withdraw(self._scheduler_jobs_key)
+        self.scheduler.withdraw(self._scheduler_retry_key)
+        for pointer in tuple(self.pending_invalidations | self.pending_reconciliations):
+            self.scheduler.withdraw(self._reconcile_task_key(pointer))
         self.manager = None
 
     def busy(self, node):
@@ -164,17 +146,15 @@ class BakeController:
         self.pending_reconciliations.discard(pointer)
         if self.manager is not None:
             self.manager.withdraw(pointer)
-        if self.scheduler is not None:
-            self.scheduler.withdraw(self._reconcile_task_key(pointer))
-            self._update_jobs_schedule()
+        self.scheduler.withdraw(self._reconcile_task_key(pointer))
+        self._update_jobs_schedule()
 
     def clear(self):
         if self.manager is not None:
             self.manager.reset_recoveries()
-        if self.scheduler is not None:
-            self.scheduler.withdraw(self._scheduler_jobs_key)
-            for pointer in self.pending_invalidations | self.pending_reconciliations:
-                self.scheduler.withdraw(self._reconcile_task_key(pointer))
+        self.scheduler.withdraw(self._scheduler_jobs_key)
+        for pointer in self.pending_invalidations | self.pending_reconciliations:
+            self.scheduler.withdraw(self._reconcile_task_key(pointer))
         self.sources.clear()
         self.pending_invalidations.clear()
         self.pending_reconciliations.clear()
@@ -207,27 +187,13 @@ class BakeController:
         except (AttributeError, ReferenceError, RuntimeError):
             return False
 
-    def ensure_timer(self):
-        """Keep the foreground bake queue alive after an idle timer retires."""
-        if self.manager is None:
-            return
-        if self.scheduler is not None:
+    def sync_schedule(self):
+        if self.manager is not None:
             self._update_jobs_schedule()
             self._schedule_reconciliations()
-            return
-        try:
-            if self.timer_router is not None:
-                self.timer_router.ensure_timer(
-                    "bake", self.timer_callback, first_interval=0.02,
-                    persistent=True,
-                )
-        except (AttributeError, RuntimeError, TypeError):
-            return
 
     def _update_jobs_schedule(self):
         scheduler = self.scheduler
-        if scheduler is None:
-            return
         key = self._scheduler_jobs_key
         manager = self.manager
         if manager is None or manager.closed or not manager.jobs:
@@ -245,7 +211,7 @@ class BakeController:
         manager = self.manager
         if manager is None or manager.closed or not manager.jobs:
             return None
-        manager.poll(one_phase=True)
+        manager.advance()
         self._redraw_progress()
         return 0.02 if manager.jobs else None
 
@@ -255,7 +221,7 @@ class BakeController:
         self.manager.pause()
         self._redraw_progress()
         owner = self.manager.cancellation_retry()
-        if owner is not None and self.scheduler is not None and self.scheduler.phase != "closed":
+        if owner is not None and self.scheduler.phase != "closed":
             # A replacement plot can be queued behind this very job on the
             # shared helper. Its capture turn cannot also drive our retry.
             self.scheduler.submit(
@@ -280,7 +246,7 @@ class BakeController:
 
     def _schedule_reconciliations(self):
         scheduler = self.scheduler
-        if scheduler is None or scheduler.phase not in {"ready", "recovering"}:
+        if scheduler.phase not in {"ready", "recovering"}:
             return
         targets = self.pending_invalidations | self.pending_reconciliations
         for pointer in targets:
@@ -351,7 +317,7 @@ class BakeController:
                                                  pending, True) else None)
 
     def _retire_sources(self, entry):
-        """Retirement also runs for a cancelled last job with no future timer."""
+        """Drop source tracking even when the final request is cancelled."""
         self.sources.forget(("request", entry["node_key"]))
         for pointer in entry.get("bake_tracking", ()):
             self.sources.forget(("rollback", entry["request_id"], pointer))
@@ -386,7 +352,7 @@ class BakeController:
             if admitted:
                 raise
             self.pending_reconciliations.add(pointer)
-            self.ensure_timer()
+            self.sync_schedule()
         return enabled
 
     def receipt_signature(self, node):
@@ -698,7 +664,7 @@ class BakeController:
                 expected[reader.as_pointer()] = selected, reader.get(BAKE_NODE_SIGNATURE)
                 if selected:
                     self.set_mode(reader, True, admitted=True)
-        self.ensure_timer()
+        self.sync_schedule()
         self._verify_readers(entry, expected)
         if node.get(BAKE_CONTEXT) != context or not self.image_valid(node):
             raise RuntimeError("Bake output could not be activated")
@@ -828,41 +794,6 @@ class BakeController:
             self._image_invalid(image), complete and final_complete,
             bake_policy.containment_verified(blocked, self._same_generation(entry), verified),
         )
-
-    def tick(self):
-        manager = self.manager
-        if manager is None:
-            return None
-        keep_observing = False
-        reconcile_failed = False
-        try:
-            pending = manager.poll()
-        except Exception as error:
-            print("Perceptual Grade Bake failed:", error)
-            pending = bool(manager.jobs or manager.queue or manager.active
-                           or manager.publication_queue)
-        try:
-            targets = {node.as_pointer(): node for node in self.nodes()
-                       if bake_routes.is_bake_target(node)}
-            self.pending_reconciliations.intersection_update(targets)
-            receipt_keys = {pointer for pointer, node in targets.items()
-                            if self.receipt_signature(node) is not None}
-            keep_observing = bool(receipt_keys)
-            tracked_nodes = tuple(
-                node for pointer, node in targets.items()
-                if (pointer in receipt_keys or pointer in manager.jobs
-                    or pointer in self.pending_reconciliations)
-            )
-            if tracked_nodes or self.pending_invalidations:
-                self.reconcile(tracked_nodes, inventory=targets)
-        except Exception as error:
-            print("Perceptual Grade Bake reconciliation failed:", error)
-            reconcile_failed = True
-        self._redraw_progress()
-        if (pending or reconcile_failed
-                or self.pending_reconciliations or self.pending_invalidations):
-            return 0.02
-        return 0.5 if keep_observing else None
 
     def _report_failure(self, entry, error):
         try:
@@ -1009,13 +940,7 @@ class BakeController:
         dependencies = []
         upstream_grades = []
         with self.gate().commit():
-            if self.scheduler is None:
-                self.reconcile()
             route = self._route(node, context, dependencies, upstream_grades)
-        # Scheduler-owned requests defer Grade preparation and snapshotting to
-        # the admitted Bake task. Legacy callers retain synchronous validation.
-        if self.scheduler is None:
-            self.prepare_kernels(node, upstream_grades)
         with self.gate().commit():
             if generation != self.lifecycle_generation() or node.pg_bake_image != destination:
                 raise RuntimeError("Bake owner changed during admission")
@@ -1038,13 +963,12 @@ class BakeController:
                     retire_callback=self._retire_sources,
                     publication_context=self.gate().commit,
                     prepare_kernels=lambda owner, accepted: inspect(owner, accepted, prepare=True)[1],
-                    defer_snapshot=self.scheduler is not None,
                 )
             except BaseException:
                 if pointer not in self.manager.jobs:
                     self.sources.forget(request_key)
                 raise
-        self.ensure_timer()
+        self.sync_schedule()
         self._redraw_progress()
 
     def image_changed(self, node, _context):
@@ -1131,7 +1055,7 @@ class BakeController:
                 if not self.toggle_available(node):
                     raise RuntimeError("Bound Bake Image is unavailable or Grade output has failed")
                 self.set_mode(node, True)
-                self.ensure_timer()
+                self.sync_schedule()
             else:
                 self.set_mode(node, False)
         except Exception as error:
@@ -1149,11 +1073,8 @@ class BakeController:
                 self.set_mode(node, False)
         if (getattr(node, "pg_use_bake", False)
                 or self.receipt_signature(node) is not None):
-            if self.scheduler is None:
-                self.reconcile((node,))
-            else:
-                self.queue_reconcile((node,))
-        self.ensure_timer()
+            self.queue_reconcile((node,))
+        self.sync_schedule()
 
     def invalidate(self, node):
         if not bake_routes.is_bake_target(node):
@@ -1164,10 +1085,7 @@ class BakeController:
                      or node.as_pointer() not in self.manager.jobs)
                 and node.as_pointer() not in self.pending_reconciliations):
             return
-        if self.scheduler is None:
-            self.reconcile((node,))
-        else:
-            self.queue_reconcile((node,))
+        self.queue_reconcile((node,))
 
     def mark_sources(self, dependencies, *, complete=True):
         changes = self.sources.invalidate(dependencies, complete=complete)
@@ -1181,7 +1099,7 @@ class BakeController:
         self.pending_invalidations.update(pointer for pointer, action in affected.items()
                                           if action == "persist")
         if affected:
-            self.ensure_timer()
+            self.sync_schedule()
         return affected
 
     def _persist_source_change(self, node):
@@ -1236,10 +1154,7 @@ class BakeController:
                          if node.as_pointer() in affected}
             self._consume_source_changes(generation, affected, inventory)
             nodes = tuple(inventory.values())
-            if self.scheduler is None:
-                self.reconcile(nodes)
-            else:
-                self.queue_reconcile(nodes)
+            self.queue_reconcile(nodes)
         return len(affected)
 
     def reconcile(self, nodes=None, *, inventory=None):
@@ -1269,15 +1184,13 @@ class BakeController:
                 node.as_pointer() for node in candidates
                 if bake_routes.is_bake_target(node)
             )
-            self.ensure_timer()
+            self.sync_schedule()
 
     def queue_reconcile(self, nodes):
-        if self.scheduler is None:
-            return self.reconcile(nodes)
         self.pending_reconciliations.update(
             node.as_pointer() for node in nodes if bake_routes.is_bake_target(node)
         )
-        self.ensure_timer()
+        self.sync_schedule()
 
     def flush_source_invalidations(self):
         """Persist pending provenance before Blender serializes receipts."""
@@ -1288,7 +1201,7 @@ class BakeController:
         inventory = {node.as_pointer(): node for node in self.nodes()
                      if bake_routes.is_bake_target(node)}
         self.pending_reconciliations.update(self._consume_source_changes(generation, pending, inventory))
-        self.ensure_timer()
+        self.sync_schedule()
 
     def _reader_action(self, generation, manager, pointer, job):
         return bake_policy.reader_observation(
@@ -1332,7 +1245,7 @@ class BakeController:
                 return
             if action == "retry":
                 self.pending_reconciliations.add(pointer)
-                self.ensure_timer()
+                self.sync_schedule()
                 continue
             if action == "check_request":
                 manager.invalidate(node, signature)

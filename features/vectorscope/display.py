@@ -1,14 +1,17 @@
 """GPU renderer for the Grade Gizmo."""
 
+from collections import OrderedDict
+from functools import lru_cache
+from itertools import groupby, pairwise
 import math
 
 import numpy as np
 
 from ... import localization
-from ...color_core import linear as color_linear
+from ...kernel import linear as color_linear
 from ...kernel.settings import OutputSettings
-from ...kernel.pg014_spec import HUES, LIMITS, TONING_NAMES
-from ...kernel.tone_ui import TONE_EDITABLE_KNOTS, TONE_LEVEL_FIELDS
+from ...kernel.spec import HUES, LIMITS, TONING_NAMES
+from ...kernel.controls import TONE_EDITABLE_KNOTS, TONE_LEVEL_FIELDS
 from ...kernel.warp6 import FIELD_RANGES
 from . import (appearance_scope, distribution_geometry, geometry, output_geometry,
                output_scope, tone_geometry, warp_geometry, warp_scope)
@@ -20,12 +23,12 @@ from .tone_scope import peak_j as _tone_peak_j
 
 _TEXTURES = {}
 _SHADERS = {}
-_BATCHES = {}
+_BATCHES = OrderedDict()
 _PALETTE = {
     name: tuple(int(rgb[index:index + 2], 16) / 255 for index in (0, 2, 4)) + (1.,)
     for name, rgb in {
         "panel": "3d3d3d", "header": "303030", "plot": "282828",
-        "output_plot": "000000",
+        "output_plot": "000000", "white": "ffffff",
         "outline": "575757", "grid": "404040", "text": "e6e6e6",
         "ivory": "fff6e3", "ink": "101010",
         "muted": "aaaaaa", "blue": "265787", "orange": "e87d0d",
@@ -50,24 +53,41 @@ def _fill(rect, color):
     _fill_polygon(_quad(*rect), color)
 
 
-def _fill_polygon(points, color):
-    from gpu_extras.batch import batch_for_shader
-    shader = _shader("UNIFORM_COLOR")
+def _submit(batch, shader, color=None, width=None):
     shader.bind()
-    shader.uniform_float("color", color)
+    if width is not None:
+        import gpu
+        shader.uniform_float("viewportSize", gpu.state.viewport_get()[2:])
+        shader.uniform_float("lineWidth", width)
+    if color is not None:
+        shader.uniform_float("color", color)
+    batch.draw(shader)
+
+
+def _fill_polygon(points, color):
+    shader = _shader("UNIFORM_COLOR")
     key = ("fill", points)
-    batch = _BATCHES.get(key)
+    batch = _cached_batch(key)
     if batch is None:
+        from gpu_extras.batch import batch_for_shader
         batch = batch_for_shader(shader, "TRI_FAN", {"pos": points})
         _remember_batch(key, batch)
-    batch.draw(shader)
+    _submit(batch, shader, color)
+
+
+def _cached_batch(key):
+    # Keep frequently drawn guides resident as the moving controls change.
+    batch = _BATCHES.get(key)
+    if batch is not None:
+        _BATCHES.move_to_end(key)
+    return batch
 
 
 def _remember_batch(key, batch):
     _BATCHES[key] = batch
     # Keep a full Tone draw, including the legend's small filled shapes.
     while len(_BATCHES) > 64:
-        _BATCHES.pop(next(iter(_BATCHES)))
+        _BATCHES.popitem(last=False)
 
 
 def _draw_trace(rect, data, key, *, color=None, additive=True):
@@ -93,7 +113,7 @@ def _draw_trace(rect, data, key, *, color=None, additive=True):
     shader.bind()
     shader.uniform_sampler("image", cached[1])
     batch_key = ("density", tuple(rect))
-    batch = _BATCHES.get(batch_key)
+    batch = _cached_batch(batch_key)
     if batch is None:
         batch = batch_for_shader(shader, "TRI_FAN", {
             "pos": _quad(*rect), "texCoord": _quad(0, 0, 1, 1),
@@ -114,9 +134,58 @@ _SKIN_ANGLE = math.radians(123.0)
 _PLOT_TITLE_SIZE = 10.
 
 
-def _text(label, x, y, size, color, width, *, align=0.):
+def _draw_label(label, x, y, color):
     import blf
-    blf.size(0, max(1, round(size)))
+    blf.position(0, x, y, 0)
+    blf.color(0, *color)
+    blf.draw(0, label)
+
+
+@lru_cache(maxsize=64)
+def _label_image(label, dx, dy, size, color, text_width, font):
+    """Rasterize BLF once at native pixel size, including fractional offsets."""
+    import gpu
+    from gpu_extras.batch import batch_for_shader
+    from mathutils import Matrix
+
+    width, height = math.ceil(text_width) + 2 * size + 1, 3 * size + 1
+    # Bound the whole cache to 16 MiB of texels and keep unusually large
+    # or unsupported labels on Blender's direct drawing path.
+    if width * height > 16384:
+        return None
+    try:
+        image = gpu.types.GPUTexture((width, height), format="RGBA32F")
+        image.filter_mode(False)
+        framebuffer = gpu.types.GPUFrameBuffer(color_slots=(image,))
+    except (MemoryError, RuntimeError):
+        return None
+    viewport, scissor = gpu.state.viewport_get(), gpu.state.scissor_get()
+    blend = gpu.state.blend_get()
+    try:
+        with framebuffer.bind(), gpu.matrix.push_pop_projection():
+            gpu.state.viewport_set(0, 0, width, height)
+            gpu.state.scissor_set(0, 0, width, height)
+            framebuffer.clear(color=(0., 0., 0., 0.))
+            gpu.matrix.load_projection_matrix(Matrix((
+                (2 / width, 0, 0, -1), (0, 2 / height, 0, -1),
+                (0, 0, -1, 0), (0, 0, 0, 1),
+            )))
+            _draw_label(label, size + dx, size + dy, color)
+            after = gpu.state.blend_get()
+    finally:
+        gpu.state.viewport_set(*viewport)
+        gpu.state.scissor_set(*scissor)
+        gpu.state.blend_set(blend)
+    batch = batch_for_shader(_shader("IMAGE"), "TRI_FAN", {
+        "pos": _quad(-size, -size, width, height), "texCoord": _quad(0, 0, 1, 1),
+    })
+    return image, batch, after
+
+
+def _text(label, x, y, size, color, width, *, align=0., live=False):
+    import blf
+    size = max(1, round(size))
+    blf.size(0, size)
     text_width = blf.dimensions(0, label)[0]
     if text_width > width:
         suffix = "..."
@@ -125,42 +194,67 @@ def _text(label, x, y, size, color, width, *, align=0.):
             label = label[:-1]
         label += suffix
         text_width = blf.dimensions(0, label)[0]
-    blf.position(0, x - align * text_width, y, 0)
-    blf.color(0, *color)
-    blf.draw(0, label)
+    x -= align * text_width
+    if not live:
+        import bpy
+        import gpu
+        view = bpy.context.preferences.view
+        font = (view.font_path_ui, view.text_hinting, view.use_text_antialiasing,
+                getattr(view, "use_text_render_subpixelaa", None))
+        left, bottom = math.floor(x), math.floor(y)
+        cached = _label_image(label, x - left, y - bottom, size, color, text_width, font)
+        if cached is not None:
+            image, batch, after = cached
+            shader = _shader("IMAGE")
+            shader.bind()
+            shader.uniform_sampler("image", image)
+            # BLF has already applied glyph coverage over transparent black.
+            with gpu.matrix.push_pop():
+                gpu.matrix.translate((left, bottom, 0))
+                gpu.state.blend_set("ALPHA_PREMULT")
+                batch.draw(shader)
+            gpu.state.blend_set(after)
+            return text_width
+    _draw_label(label, x, y, color)
     return text_width
 
 
 def _lines(points, color, width=1., *, cache=None):
-    import gpu
-    from gpu_extras.batch import batch_for_shader
     shader = _shader("POLYLINE_UNIFORM_COLOR")
-    shader.bind()
-    shader.uniform_float("viewportSize", gpu.state.viewport_get()[2:])
-    shader.uniform_float("lineWidth", width)
-    shader.uniform_float("color", color)
-    batch = _BATCHES.get(cache) if cache is not None else None
+    # Short control strokes already have immutable vertices. Larger paths
+    # pass a generator and a key so a hit skips vertex construction too.
+    if cache is None and isinstance(points, tuple):
+        cache = ("lines", points)
+    batch = _cached_batch(cache) if cache is not None else None
     if batch is None:
+        from gpu_extras.batch import batch_for_shader
         if isinstance(points, np.ndarray):
-            # Keep sampled curves in packed arrays all the way to the GPU.
-            positions = np.zeros((len(points), 3), dtype=np.float32)
-            positions[:, :2] = points
+            # Each row is an independent sampled curve. Expand adjacent
+            # pairs directly into the GPU layout only on a cache miss.
+            positions = np.zeros((len(points), points.shape[1] - 1, 2, 3), dtype=np.float32)
+            positions[:, :, 0, :2] = points[:, :-1]
+            positions[:, :, 1, :2] = points[:, 1:]
+            positions = positions.reshape(-1, 3)
         else:
             positions = [(*point, 0.) for point in points]
         batch = batch_for_shader(shader, "LINES", {"pos": positions})
         if cache is not None:
             _remember_batch(cache, batch)
-    batch.draw(shader)
+    _submit(batch, shader, color, width)
 
 
-def _circle(center, radius, color, width=1., *, cache=None, clip=None):
+def _circle_vertices(center, radius, clip=None):
     cx, cy = center
     step = 4 if radius <= 8 else 1
-    points = [(cx + radius * dx, cy + radius * dy) for dx, dy in _CIRCLE[::step]]
-    segments = zip(points, points[1:])
-    if clip is not None:
-        segments = ((a, b) for a, b in segments if geometry.contains(clip, a) and geometry.contains(clip, b))
-    _lines([p for segment in segments for p in segment], color, width, cache=cache)
+    points = ((cx + radius * dx, cy + radius * dy) for dx, dy in _CIRCLE[::step])
+    for a, b in pairwise(points):
+        if clip is None or (geometry.contains(clip, a) and geometry.contains(clip, b)):
+            yield a
+            yield b
+
+
+def _circle(center, radius, color, width=1., *, clip=None):
+    _lines(_circle_vertices(center, radius, clip), color, width, cache=("circle", center, radius, clip))
 
 
 def _target_corners(point, half, arm):
@@ -178,14 +272,13 @@ def _guides(rect, scale):
     targets = geometry.scope_targets(rect)
     reference = _PALETTE["reference"][:3]
     orange = (*_PALETTE["orange"][:3], .5)
-    _circle(center, radius, orange, scale, cache=("graticule", rect))
+    _circle(center, radius, orange, scale)
     skin = (center[0] + radius * math.cos(_SKIN_ANGLE),
             center[1] + radius * math.sin(_SKIN_ANGLE))
     _lines((center, skin), (*reference, .32), scale, cache=("skin", rect))
-    for label, point in targets.items():
-        px, py = point
-        _lines(_target_corners(point, 7 * scale, 3 * scale), orange, scale,
-               cache=("target", rect, scale, label))
+    corners = (p for point in targets.values() for p in _target_corners(point, 7 * scale, 3 * scale))
+    _lines(corners, orange, scale, cache=("targets", rect, scale))
+    for label, (px, py) in targets.items():
         _text(label, px + 9 * scale, py + 5 * scale, 9 * scale, orange, 16 * scale)
 
 
@@ -207,7 +300,7 @@ def _exposure_slider(rect, value, scale):
     amounts = (value - lo) / (hi - lo)
     label = localization.tr("property.exposure")
     _text(label, x + scale, y + height - 10 * scale, 9 * scale, _PALETTE["text"], width)
-    _text(f"{value:+.2f}", x + scale, y + 4 * scale, 9 * scale, _PALETTE["orange"], width)
+    _text(f"{value:+.2f}", x + scale, y + 4 * scale, 9 * scale, _PALETTE["orange"], width, live=True)
     start = x + width / 2, y + 21 * scale
     end = start[0], y + height - 20 * scale
     middle = tuple((a + b) / 2 for a, b in zip(start, end))
@@ -216,6 +309,26 @@ def _exposure_slider(rect, value, scale):
     tint = _PALETTE["orange"]
     _lines((middle, knob), tint, 3 * scale)
     _fill((knob[0] - 3 * scale, knob[1] - 3 * scale, 6 * scale, 6 * scale), tint)
+
+
+def _reset_icon(rect, scale):
+    x, y, width, height = rect
+    cx, cy = x + width * .5, y + height * .5
+    arc = [(cx + 5 * scale * math.cos(i * math.pi / 16),
+            cy + 5 * scale * math.sin(i * math.pi / 16)) for i in range(12, -15, -1)]
+    for pair in pairwise(arc):
+        yield from pair
+    ax, ay = arc[0]
+    yield from ((ax, ay + 3.5 * scale), (ax, ay), (ax, ay), (ax + 3.5 * scale, ay))
+
+
+def _resize_grips(rect, scale):
+    px, py, width, height = rect
+    grip = 7 * scale
+    for cx, cy, sx, sy in ((px, py, 1, 1), (px + width, py, -1, 1),
+                           (px, py + height, 1, -1), (px + width, py + height, -1, -1)):
+        yield cx + sx * grip, cy + sy * 2 * scale
+        yield cx + sx * 2 * scale, cy + sy * grip
 
 
 def _draw_header(box, stage, *, output_only=False, stale=False):
@@ -242,14 +355,8 @@ def _draw_header(box, stage, *, output_only=False, stale=False):
             _fill(rect, _PALETTE["blue"])
         _text(localization.tr("panel." + name), rect[0] + 4 * scale, rect[1] + 6 * scale,
               9 * scale, _PALETTE["text" if active else "muted"], rect[2] - 8 * scale)
-    x, y, width, height = box["reset_page"]
-    cx, cy = x + width * .5, y + height * .5
-    arc = [(cx + 5 * scale * math.cos(i * math.pi / 16),
-            cy + 5 * scale * math.sin(i * math.pi / 16)) for i in range(12, -15, -1)]
-    ax, ay = arc[0]
-    stroke = [p for pair in zip(arc, arc[1:]) for p in pair]
-    stroke.extend(((ax, ay + 3.5 * scale), (ax, ay), (ax, ay), (ax + 3.5 * scale, ay)))
-    _lines(stroke, _PALETTE["text"], 1.4 * scale, cache=("reset page", x, y, scale))
+    _lines(_reset_icon(box["reset_page"], scale), _PALETTE["text"], 1.4 * scale,
+           cache=("reset page", box["reset_page"], scale))
     x, y, _, _ = box["close"]
     _lines(((x + 7 * scale, y + 7 * scale), (x + 15 * scale, y + 15 * scale),
             (x + 15 * scale, y + 7 * scale), (x + 7 * scale, y + 15 * scale)),
@@ -259,11 +366,13 @@ def _draw_header(box, stage, *, output_only=False, stale=False):
             (px + width, py), (px + width, py + height),
             (px + width, py + height), (px, py + height),
             (px, py + height), (px, py)), _PALETTE["outline"], scale)
-    grip = 7 * scale
-    for cx, cy, sx, sy in ((px, py, 1, 1), (px + width, py, -1, 1),
-                           (px, py + height, 1, -1), (px + width, py + height, -1, -1)):
-        _lines(((cx + sx * grip, cy + sy * 2 * scale),
-                (cx + sx * 2 * scale, cy + sy * grip)), _PALETTE["muted"], scale)
+    _lines(_resize_grips(box["rect"], scale), _PALETTE["muted"], scale,
+           cache=("grips", box["rect"], scale))
+
+
+@lru_cache(maxsize=8)
+def _rail_layout(rect, handles, scale):
+    return geometry.balance_rails(rect, dict(handles), scale)
 
 
 def _draw_linear(box, state, key, linear):
@@ -273,7 +382,7 @@ def _draw_linear(box, state, key, linear):
         _draw_trace(rect, state.rgba, key)
     _guides(rect, scale)
     handles = geometry.handle_positions(rect, linear, scale)
-    rails = geometry.balance_rails(rect, handles, scale)
+    rails = _rail_layout(rect, tuple(handles.items()), scale)
     for label, point in handles.items():
         color = _PALETTE[label]
         _circle(point, 4.5 * scale, color, 1.6 * scale)
@@ -314,15 +423,18 @@ def _draw_tone_curve(rect, model, histogram, selected, scale, peak_j, active_con
     if histogram is not None and (maximum := histogram.max()) > 0:
         from gpu_extras.batch import batch_for_shader
         bin_width = width / histogram.size
-        points = []
-        for index in np.flatnonzero(histogram):
-            a, b, c, d = _quad(x + index * bin_width, y, bin_width,
-                                height * .72 * histogram[index] / maximum)
-            points.extend((a, b, c, a, c, d))
+        indices = np.flatnonzero(histogram)
+        left = x + indices * bin_width
+        top = y + height * .72 * histogram[indices] / maximum
+        # Two triangles per non-empty bin, in the same order as the quads.
+        points = np.empty((len(indices), 6, 2), dtype=np.float32)
+        points[:, (0, 3, 5), 0] = left[:, None]
+        points[:, (1, 2, 4), 0] = (left + bin_width)[:, None]
+        points[:, (0, 1, 3), 1] = y
+        points[:, (2, 4, 5), 1] = top[:, None]
         shader = _shader("UNIFORM_COLOR")
-        shader.bind()
-        shader.uniform_float("color", (*_PALETTE["muted"][:3], .24))
-        batch_for_shader(shader, "TRIS", {"pos": points}).draw(shader)
+        batch = batch_for_shader(shader, "TRIS", {"pos": points.reshape(-1, 2)})
+        _submit(batch, shader, (*_PALETTE["muted"][:3], .24))
 
     grid = []
     last_x_label = -math.inf
@@ -346,18 +458,14 @@ def _draw_tone_curve(rect, model, histogram, selected, scale, peak_j, active_con
     _lines(((x, top), (right, top), (right, top), (right, y),
             (right, y), (x, y), (x, y), (x, top)), _PALETTE["outline"], scale,
            cache=("curve outline", rect))
-    identity = []
-    for index in range(0, 36, 2):
-        for tick in (index, index + 1):
-            level = peak_j * tick / 36
-            identity.append(_curve_point(rect, level, level, peak_j))
-    _lines(identity, _PALETTE["reference"], scale, cache=("curve identity", rect))
+    levels = (peak_j * tick / 36 for tick in range(36))
+    identity = (_curve_point(rect, level, level, peak_j) for level in levels)
+    _lines(identity, _PALETTE["reference"], scale, cache=("curve identity", rect, peak_j))
     curves = tone_geometry.segments(rect, model.settings)
-    strokes = np.stack((curves[:, :-1], curves[:, 1:]), axis=2)
-    _lines(strokes.reshape(-1, 2), _PALETTE["orange"], 1.6 * scale)
+    _lines(curves, _PALETTE["orange"], 1.6 * scale, cache=("curve", rect, model.settings))
     floor = tone_geometry.black_point(rect, model.settings.merged_black_level)
     if active_control == "toe_lift_ev":
-        _lines(strokes[:2].reshape(-1, 2), _PALETTE["text"], 2.4 * scale)
+        _lines(curves[:2], _PALETTE["text"], 2.4 * scale, cache=("toe", rect, model.settings))
     if active_control in {"toe_lift_ev", "merged_black_level"}:
         _lines(tone_geometry.tangent(rect, floor, tone_geometry.initial_slope(model), 2. * scale),
                _PALETTE["ivory"], 1.6 * scale)
@@ -412,13 +520,10 @@ def _draw_regional_contours(rect, scale, appearance, active_control):
         dashes = ((x, bottom + height * i / (2 * count))
                   for x, _ in marks for i in range(2 * count))
         _lines(dashes, (*ivory, .40), scale, cache=("regional zero", rect, marks, count))
-        sides = curves[::2]
-        strokes = np.stack((sides[:, :-1], sides[:, 1:]), axis=2)
-        _lines(strokes.reshape(-1, 2), (*ivory, .62), 1.2 * scale, cache=("regional sides", key))
+        _lines(curves[::2], (*ivory, .62), 1.2 * scale, cache=("regional sides", key))
 
-    stroke = np.stack((curves[1, :-1], curves[1, 1:]), axis=1).reshape(-1, 2)
-    _lines(stroke, (*_PALETTE["ink"][:3], .6), 3.5 * scale, cache=("regional center", key))
-    _lines(stroke, (*ivory, .85), 1.4 * scale, cache=("regional center", key))
+    _lines(curves[1:2], (*_PALETTE["ink"][:3], .6), 3.5 * scale, cache=("regional center", key))
+    _lines(curves[1:2], (*ivory, .85), 1.4 * scale, cache=("regional center", key))
     for field, point in distribution_geometry.regional_handles(rect, appearance).items():
         active = active_control == field
         tint = _PALETTE["orange" if active else "ivory"]
@@ -477,13 +582,14 @@ def _draw_appearance(box, state, key, tone, appearance_settings, active_control)
         _draw_regional_contours(rect, scale, appearance_settings, active_control)
     finally:
         gpu.state.blend_set(blend)
-    _lines(((x, y), (x, top), (x, y), (right, y), (x, top), (right, top),
-            (right, top), (right, y)), _PALETTE["outline"], scale,
-           cache=("appearance outline", rect))
+    outline = [(x, y), (x, top), (x, y), (right, y), (x, top), (right, top),
+               (right, top), (right, y)]
+    for _, py in lightness_ticks:
+        outline.extend(((x - 2 * scale, py), (x, py)))
+    _lines(outline, _PALETTE["outline"], scale, cache=("appearance outline", rect, scale, peak_j))
 
     last_label = y
     for tick, py in lightness_ticks:
-        _lines(((x - 2 * scale, py), (x, py)), _PALETTE["outline"], scale)
         if (tick <= 1 or (py - last_label >= 9 * scale and top - py >= 8 * scale
                           and peak_j - tick >= .25)):
             _text(str(tick), x - 4 * scale, py - 3 * scale, 8 * scale,
@@ -505,11 +611,11 @@ def _draw_appearance(box, state, key, tone, appearance_settings, active_control)
         _text(localization.tr("scope.appearance." + status_id), x + width * .5,
               y + height * .5 - 3 * scale, 8 * scale,
               _PALETTE["orange" if status_id == "unavailable" else "text"],
-              width - 4 * scale, align=.5)
+              width - 4 * scale, align=.5, live=True)
         if status_id == "unavailable" and state is not None and state.appearance_error and not compact:
             _text(state.appearance_error.splitlines()[0], x + width * .5,
                   y + height * .5 - 15 * scale, 8 * scale,
-                  _PALETTE["muted"], width - 4 * scale, align=.5)
+                  _PALETTE["muted"], width - 4 * scale, align=.5, live=True)
 
     caps = distribution_geometry.contrast_handles(rect, appearance_settings, scale)
     active = active_control in distribution_geometry.CONTRAST_HANDLES
@@ -595,7 +701,7 @@ def _draw_tone(box, state, key, linear, tone, appearance, selected, active_contr
     else:
         value = f"{2.**tone.white_contrast:.2f}×"
     _text(value, tx + tw, ty + 8 * scale,
-          9 * scale, _PALETTE["orange"], 58 * scale, align=1.)
+          9 * scale, _PALETTE["orange"], 58 * scale, align=1., live=True)
     x, y, width, _ = box["tone_readout"]
     compact = width < 340 * scale
     label = _tone_readout(active_control, linear, tone, appearance, compact=compact)
@@ -603,7 +709,7 @@ def _draw_tone(box, state, key, linear, tone, appearance, selected, active_contr
         _draw_tone_legend(box["tone_readout"], scale)
     else:
         size = (9 if compact else 10) * scale
-        _text(label, x + .5 * width, y, size, _PALETTE["text"], width, align=.5)
+        _text(label, x + .5 * width, y, size, _PALETTE["text"], width, align=.5, live=True)
 
 
 def _warp_slider(rect, label, value, limits, scale):
@@ -612,7 +718,7 @@ def _warp_slider(rect, label, value, limits, scale):
     size = min(9 * scale, height * .48)
     _text(label, x, y + height * .45, size, _PALETTE["text"], width - 32 * scale)
     _text(f"{value:.2f}", x + width, y + height * .45, size, _PALETTE["muted"],
-          32 * scale, align=1.)
+          32 * scale, align=1., live=True)
     rail = y + height * .18
     knob = x + width * (value - low) / (high - low)
     _lines(((x, rail), (x + width, rail)), _PALETTE["outline"], 2 * scale)
@@ -620,6 +726,13 @@ def _warp_slider(rect, label, value, limits, scale):
 
 
 _RING_COLORS = ("B", "B", "C", "ivory", "ivory")
+
+
+def _diamond_vertices(center, radius):
+    x, y = center
+    diamond = ((x, y + radius), (x + radius, y), (x, y - radius), (x - radius, y))
+    for pair in pairwise((*diamond, diamond[0])):
+        yield from pair
 
 
 def _draw_warp(box, state, key, warp, toning, anchor, family, *, active_ring=None, ring_held=False):
@@ -633,10 +746,20 @@ def _draw_warp(box, state, key, warp, toning, anchor, family, *, active_ring=Non
         return center[0] + radius * point[0], center[1] + radius * point[1]
 
     def segments(pairs):
-        return [screen(point) for pair in pairs for point in pair]
+        return (screen(point) for pair in pairs for point in pair)
+
+    def markers(kind, points, vertices, size, width):
+        # Adjacent handles can share a batch without changing which one
+        # wins at an overlap, even when the selection is in the middle.
+        selected = anchor if family == kind else None
+        for active, group in groupby(range(len(points)), key=lambda i: i == selected):
+            indices = tuple(group)
+            stroke = (v for i in indices for v in vertices(screen(points[i]), size * scale))
+            _lines(stroke, _PALETTE["text" if active else "orange"], width * scale,
+                   cache=("warp markers", kind, rect, scale, warp, indices))
 
     _fill(rect, _PALETTE["plot"])
-    _circle(center, radius, _PALETTE["outline"], scale, cache=("warp rim", rect))
+    _circle(center, radius, _PALETTE["outline"], scale)
     _lines(((x, center[1]), (x + side, center[1]), (center[0], y), (center[0], y + side)),
            _PALETTE["grid"], scale, cache=("warp axes", rect))
     if state is not None and state.warp is not None:
@@ -645,11 +768,11 @@ def _draw_warp(box, state, key, warp, toning, anchor, family, *, active_ring=Non
         else:
             trace = state.warp[active_ring] if ring_held else state.warp[-1]
         _draw_trace(rect, trace, (key, "warp"))
-    _lines(segments(view.spokes), (*_PALETTE["reference"][:3], .43), .8 * scale)
-    _lines(segments(view.edges), _PALETTE["orange"], scale)
-    for point in view.reference:
-        _lines(_target_corners(screen(point), 6 * scale, 2.5 * scale),
-               _PALETTE["reference"], scale)
+    _lines(segments(view.spokes), (*_PALETTE["reference"][:3], .43), .8 * scale,
+           cache=("warp spokes", rect, warp))
+    _lines(segments(view.edges), _PALETTE["orange"], scale, cache=("warp edges", rect, warp))
+    targets = (p for point in view.reference for p in _target_corners(screen(point), 6 * scale, 2.5 * scale))
+    _lines(targets, _PALETTE["reference"], scale, cache=("warp targets", rect, scale))
     radii = warp_geometry.ring_radii(side, scale)
     for index, point in enumerate(view.centers):
         if index != active_ring:
@@ -662,16 +785,8 @@ def _draw_warp(box, state, key, warp, toning, anchor, family, *, active_ring=Non
         color = _PALETTE[_RING_COLORS[active_ring]]
         _circle(point, radii[active_ring], _PALETTE["ink"], 4 * scale, clip=rect)
         _circle(point, radii[active_ring], color, 2.4 * scale, clip=rect)
-    for index, point in enumerate(view.midpoints):
-        color = _PALETTE["text" if index == anchor and family == "midpoint" else "orange"]
-        px, py = screen(point)
-        r = 3.5 * scale
-        diamond = ((px, py + r), (px + r, py), (px, py - r), (px - r, py))
-        _lines([v for pair in zip(diamond, diamond[1:] + diamond[:1]) for v in pair],
-               color, scale)
-    for index, corner in enumerate(view.corners):
-        radial_color = _PALETTE["text" if index == anchor and family == "radial" else "orange"]
-        _circle(screen(corner), 4 * scale, radial_color, 2 * scale)
+    markers("midpoint", view.midpoints, _diamond_vertices, 3.5, 1.)
+    markers("radial", view.corners, _circle_vertices, 4., 2.)
     for label, px, py in (("+a", center[0] + 4 * scale, y + side - 11 * scale),
                           ("−a", center[0] + 4 * scale, y + 3 * scale),
                           ("+b", x + 3 * scale, center[1] + 4 * scale),
@@ -706,7 +821,7 @@ def _draw_output_controls(box, settings, active_control, scale):
         label = localization.tr(("gizmo." if width < 160 * scale else "property.") + field)
         _text(label, x, y + height * .52, 9 * scale, label_color, width - 44 * scale)
         _text(f"{value:.3f}", x + width, y + height * .52, 9 * scale, color,
-              44 * scale, align=1.)
+              44 * scale, align=1., live=True)
         rail_y = y + height * .25
         thumb = x + width * output_geometry.position(field, value)
         default = x + width * output_geometry.position(field, getattr(OutputSettings, field))
@@ -717,17 +832,82 @@ def _draw_output_controls(box, settings, active_control, scale):
         _circle((thumb, rail_y), (4. if active else 3.) * scale, color, 2 * scale)
 
 
-def _draw_output(box, state, key, controls, active_control):
+def _capacity_readout(trace, index):
+    low = output_scope.capacity_edge(index) * 100
+    count = int(trace.histogram[index])
+    if index == output_scope.CAPACITY_BINS - 1:
+        return localization.tr("scope.output.last_bin", low=low, count=count, overflow=trace.overflow)
+    high = output_scope.capacity_edge(index + 1) * 100
+    return localization.tr("scope.output.bin", low=low, high=high, count=count)
+
+
+def _capacity_bars(rect, counts):
+    """Keep both colors in one batch and reuse it across hover redraws."""
+    key = ("capacity", rect, counts.tobytes())
+    shader = _shader("FLAT_COLOR")
+    batch = _cached_batch(key)
+    if batch is None:
+        maximum = counts.max()
+        if not maximum:
+            return
+        from gpu_extras.batch import batch_for_shader
+        x, y, width, height = rect
+        bar = width / counts.size
+        heights = height * np.log1p(counts) / np.log1p(maximum)
+        points, colors = [], []
+        for index in np.flatnonzero(counts):
+            a, b, c, d = _quad(x + index * bar, y, bar, heights[index])
+            points.extend((a, b, c, a, c, d))
+            tint = "muted" if index < output_scope.BOUNDARY_BIN else "orange"
+            colors.extend([_PALETTE[tint]] * 6)
+        batch = batch_for_shader(shader, "TRIS", {"pos": points, "color": colors})
+        _remember_batch(key, batch)
+    _submit(batch, shader)
+
+
+def _draw_capacity(box, trace, hovered):
+    rect = box["output_histogram"]
+    x, y, width, height = rect
+    scale = box["scale"]
+    bar = width / output_scope.CAPACITY_BINS
+    split = x + output_scope.BOUNDARY_BIN * bar
+    _fill(rect, _PALETTE["plot"])
+    if trace is not None:
+        _capacity_bars(rect, trace.histogram)
+        if hovered is not None:
+            # BLF text drawing can disable blending. Keep the bar visible under the highlight.
+            import gpu
+            gpu.state.blend_set("ALPHA")
+            _fill((x + hovered * bar, y, bar, height), (1., 1., 1., .35))
+    _lines(((split, y), (split, y + height)), _PALETTE["white"], scale,
+           cache=("capacity split", rect))
+    _text(localization.tr("scope.output.capacity"), x, box["output_title"][1] + 4 * scale,
+          10 * scale, _PALETTE["text"], width)
+    compact = width < 170 * scale
+    ticks = ((0., 0.), (1., 1. if compact else .5), (2., 1.))
+    if not compact:
+        ticks += ((.25, .5), (.5, .5))
+    for ratio, align in ticks:
+        px = x + width * output_scope.capacity_position(ratio)
+        _text(f"{ratio:.0%}", px, y - 10 * scale, 8 * scale,
+              _PALETTE["text" if ratio == 1. else "muted"], 28 * scale, align=align)
+
+
+def _draw_output(box, state, key, controls, active_control, output_bin):
     space, settings, inspecting = controls
     scale = box["scale"]
     rect = box["output"]
     x, y, width, height = rect
     unit = width / output_scope.X_MAX
     tx, ty, tw, _ = box["output_title"]
+    compact = tw < 180 * scale
     _text(localization.tr("scope.output.title"), tx, ty + 4 * scale,
-          11 * scale, _PALETTE["text"], tw * .45)
-    _text(space, tx + tw, ty + 4 * scale, 11 * scale,
-          _PALETTE["text"], tw * .52, align=1.)
+          11 * scale, _PALETTE["text"], tw if compact else tw * .45)
+    if compact:
+        _text(space, tx, ty - 7 * scale, 9 * scale, _PALETTE["muted"], tw)
+    else:
+        _text(space, tx + tw, ty + 4 * scale, 11 * scale,
+              _PALETTE["text"], tw * .52, align=1.)
     _fill(rect, _PALETTE["output_plot"])
     grid = []
     tick_step = 2 if unit < 200 * scale else 1
@@ -750,25 +930,30 @@ def _draw_output(box, state, key, controls, active_control):
     def screen(point):
         return x + point[0] * unit, y + point[1] * unit
 
-    def outline(points, tint, thickness, cache):
+    def outline(points):
         path = [screen(point) for point in points]
         path.append(path[0])
-        _lines([p for pair in zip(path, path[1:]) for p in pair], _PALETTE[tint],
-               thickness * scale, cache=cache)
+        for pair in pairwise(path):
+            yield from pair
 
     # Close the spectral locus with the line of purples.
-    outline(output_scope.SPECTRAL_LOCUS, "reference", 1., ("xy locus", rect))
+    _lines(outline(output_scope.SPECTRAL_LOCUS), _PALETTE["reference"], scale, cache=("xy locus", rect))
     trace = None if state is None else state.output
+    hovered = output_bin if trace is not None and state.status == "current" else None
     if trace is not None:
         _draw_trace(rect, trace.rgba, (key, "output"))
-        if trace.outside and state.status == "current":
-            sx, sy, sw, _ = box["status"]
+        sx, sy, sw, _ = box["status"]
+        if hovered is not None:
+            _text(_capacity_readout(trace, hovered), sx, sy + 3 * scale,
+                  9 * scale, _PALETTE["text"], sw, live=True)
+        elif trace.outside and state.status == "current":
             _text(localization.tr("scope.output.outside", count=trace.outside),
-                  sx, sy + 3 * scale, 9 * scale, _PALETTE["orange"], sw)
+                  sx, sy + 3 * scale, 9 * scale, _PALETTE["orange"], sw, live=True)
     primaries, white = color_linear.SPACES[space]
-    outline(primaries, "orange", 1.5, ("xy gamut", rect, space))
+    _lines(outline(primaries), _PALETTE["orange"], 1.5 * scale, cache=("xy gamut", rect, space))
     marker = min(scale, width / 128.)
     _circle(screen(white), 4 * marker, _PALETTE["text"], 1.5 * scale)
+    _draw_capacity(box, trace, hovered)
     _draw_output_controls(box, settings, active_control, scale)
     for name in output_geometry.BUTTONS:
         active = inspecting if name == "affected_only" else getattr(settings, name)
@@ -796,12 +981,12 @@ def _draw_status(box, state):
         title += "  " + state.error.splitlines()[0]
     x, y, width, _ = box["status"]
     scale = box["scale"]
-    _text(title, x, y + 3 * scale, 9 * scale, _PALETTE["orange"], width)
+    _text(title, x, y + 3 * scale, 9 * scale, _PALETTE["orange"], width, live=True)
 
 
 def draw(region, box, state, key, stage, linear, tone, appearance, selected, active_control,
          warp=None, toning=None, warp_anchor=None, warp_family="radial", *,
-         active_ring=None, ring_held=False, output=None, output_only=False):
+         active_ring=None, ring_held=False, output=None, output_only=False, output_bin=None):
     """Draw only the supplied view, with GPU state restored on exit."""
     import gpu
     from mathutils import Matrix
@@ -826,7 +1011,7 @@ def draw(region, box, state, key, stage, linear, tone, appearance, selected, act
                 _draw_warp(box, state, key, warp, toning, warp_anchor, warp_family,
                            active_ring=active_ring, ring_held=ring_held)
             elif stage == "OUTPUT":
-                _draw_output(box, state, key, output, active_control)
+                _draw_output(box, state, key, output, active_control, output_bin)
             else:
                 _draw_tone(box, state, key, linear, tone, appearance, selected, active_control)
             _draw_status(box, state)
@@ -846,6 +1031,8 @@ def release(key, *, appearance_only=False):
 def reset():
     _TEXTURES.clear()
     _BATCHES.clear()
+    _label_image.cache_clear()
+    _rail_layout.cache_clear()
     _tone_model.cache_clear()
     tone_geometry.segments.cache_clear()
     distribution_geometry.regional_contours.cache_clear()

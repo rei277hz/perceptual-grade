@@ -1,4 +1,4 @@
-"""Physical control contract for PG 0.1.4."""
+"""Physical control contract for PG 0.1.5."""
 from . import jmh_open_grade
 from .jmh_open_grade import (
     AB_TO_RESPONSE, BLACK_ENDPOINT, BLACK_START, CB_SCALE, CONES_TO_XYZ_D65, CR_SCALE,
@@ -11,10 +11,11 @@ from .jmh_open_grade import (
 )
 
 
-MODEL = "PG 0.1.4"
+MODEL = "PG 0.1.5"
 COMPRESSION_POWER = 1.2
 REACH_SCALE = .2
 PROTECTION_MAX = .99
+DENSITY_EXPOSURE = 4. / (.42 * GAMMA)
 
 
 def controls():

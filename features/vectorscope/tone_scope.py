@@ -3,7 +3,7 @@
 import numpy as np
 
 from . import appearance_scope
-from ...kernel.pg014_spec import TONE_J
+from ...kernel.spec import TONE_J
 
 
 _HISTOGRAM_BINS = 128

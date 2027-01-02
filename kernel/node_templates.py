@@ -14,53 +14,40 @@ from importlib import resources
 from pathlib import Path
 from typing import Mapping, Optional
 
-from .grade_ui import OUTPUT_INPUTS
-from .output import capacity_pixels
+from .controls import OUTPUT_INPUTS
+from .output import output_basis_pixels
 from .grade_bindings import (
     PARAMETER_ACTIVE_BANK, PARAMETER_BANK_BINDINGS, PARAMETER_GENERATION,
     PARAMETER_IMAGE, PARAMETER_READER, PARAMETER_READER_BANK,
-    PARAMETER_READER_ROLE, PARAMETER_ROLE,
-    PARAMETER_SAMPLE_BANK, PARAMETER_SAMPLE_ID, PARAMETER_SAMPLE_KIND,
-    PARAMETER_SAMPLE_SELECTOR, PARAMETER_SELECTOR,
-    TEMPLATE_KIND as TEMPLATE_KIND_KEY,
-    TEMPLATE_SCHEMA as TEMPLATE_MARKER_SCHEMA,
-    TEMPLATE_VARIANT as TEMPLATE_VARIANT_KEY,
+    PARAMETER_READER_ROLE, PARAMETER_SELECTOR,
+    TEMPLATE_KIND, TEMPLATE_SCHEMA, TEMPLATE_VARIANT,
 )
 from .grade_parameters import (
-    PARAMETER_CONTENT_SIGNATURE, PARAMETER_ROLES,
-    PARAMETER_SCHEMA, PARAMETER_SHAPE, bind_parameter_bank,
-    parameter_bank_images, parameter_bank_pair_images, parameter_content_signature,
+    PARAMETER_SCHEMA, bind_parameter_bank,
+    parameter_bank_pair_images, parameter_content_signature,
     parameter_image_matches, prepare_parameters,
 )
 
 
-SCHEMA = 25
+SCHEMA = 27
 MANIFEST_NAME = "node_templates.json"
 BLEND_NAME = "node_templates.blend"
 STACK_SHADER_NAME = "grade_stack.glsl"
 TREE_TYPES = ("ShaderNodeTree", "CompositorNodeTree")
 STACK_SIZES = (33, 65)
 
-TEMPLATE_SCHEMA = TEMPLATE_MARKER_SCHEMA
-TEMPLATE_KIND = TEMPLATE_KIND_KEY
-TEMPLATE_VARIANT = TEMPLATE_VARIANT_KEY
-TEMPLATE_SPACE = "_pg_template_space"
-TEMPLATE_SIZE = "_pg_template_size"
 TEMPLATE_MODE = "_pg_template_mode"
 TEMPLATE_VECTOR = "_pg_template_vector"
 TEMPLATE_SOURCE = "_pg_template_source"
 TEMPLATE_CLONE = "_pg_template_clone"
 TEMPLATE_SLOT = "_pg_template_slot"
 
-SLOT_PARAMETER_0 = "parameter:0"
-SLOT_PARAMETER_1 = "parameter:1"
 SLOT_LUT = "lut"
 SLOT_BASIS = "basis"
 SLOT_CONFIG = "config"
-SLOT_CAPACITY = "capacity"
-CAPACITY_SPACE = "_perceptual_grade_capacity_space"
+SLOT_OUTPUT_BASIS = "output_basis"
+OUTPUT_BASIS_SPACE = "_perceptual_grade_output_basis_space"
 SLOT_LIVE = "live"
-SLOT_BAKE = "bake"
 
 STACK_KERNEL = "_perceptual_grade_stack_kernel"
 STACK_LUT_SIGNATURE = "_perceptual_grade_lut_signature"
@@ -72,8 +59,6 @@ KERNEL_QUALITY = "_perceptual_grade_quality"
 KERNEL_TREE_TYPE = "_perceptual_grade_tree_type"
 KERNEL_WORKING_SPACE = "_perceptual_grade_working_space"
 BAKE_WRAPPER = "_pg_bake_wrapper"
-BAKE_LIVE = "_pg_bake_live"
-BAKE_READER = "_pg_bake_reader"
 FALLBACK_KERNEL = "_perceptual_grade_fallback_kernel"
 FALLBACK_MODE = "_perceptual_grade_fallback_mode"
 
@@ -86,19 +71,13 @@ class TemplateAssetError(RuntimeError):
 class TemplateVariant:
     kind: str
     tree_type: str
-    space: Optional[str] = None
-    size: Optional[int] = None
     mode: Optional[str] = None
     vector: Optional[bool] = None
 
     @property
     def key(self):
-        if self.kind == "wrapper":
-            return f"wrapper:{self.tree_type}"
-        if self.kind == "grade" and self.space is None:
-            return f"grade:{self.tree_type}"
-        if self.kind == "stack" and self.space is None and self.size is None:
-            return f"stack:{self.tree_type}"
+        if self.kind in {"grade", "stack", "wrapper"} and self.mode is None and self.vector is None:
+            return f"{self.kind}:{self.tree_type}"
         if (self.kind == "fallback" and self.mode in {"pending", "error"}
                 and type(self.vector) is bool
                 and (self.tree_type == "ShaderNodeTree" or not self.vector)):
@@ -112,8 +91,6 @@ class TemplateRecord:
     name: str
     kind: str
     tree_type: str
-    space: Optional[str]
-    size: Optional[int]
     mode: Optional[str]
     vector: Optional[bool]
     node_count: int
@@ -195,8 +172,8 @@ def _image_content_sha256(image):
     return _digest(pixels)
 
 
-def _capacity_valid(tree, record, *, deep):
-    readers = [tree.nodes[name] for name in record.slots.get(SLOT_CAPACITY, ())]
+def _output_basis_valid(tree, record, *, deep):
+    readers = [tree.nodes[name] for name in record.slots.get(SLOT_OUTPUT_BASIS, ())]
     image = readers[0].image if readers else None
     space = tree.get(KERNEL_WORKING_SPACE)
     if (image is None or any(node.image != image for node in readers)
@@ -204,29 +181,29 @@ def _capacity_valid(tree, record, *, deep):
             or image.is_dirty or not image.is_float or image.channels != 4
             or image.colorspace_settings.name != "Non-Color"
             or image.alpha_mode != "CHANNEL_PACKED" or image.use_half_precision
-            or not space or image.get(CAPACITY_SPACE) != space):
+            or not space or image.get(OUTPUT_BASIS_SPACE) != space):
         return False
-    pixels = capacity_pixels(space)
+    pixels = output_basis_pixels(space)
     return (tuple(image.size) == pixels.shape[1::-1]
             and (not deep or _image_content_sha256(image) == _digest(pixels)))
 
 
-def _add_capacity(images, space, retire):
+def _add_output_basis(images, space, retire):
     image = _make_image(
-        f"Perceptual Grade Output {space}", capacity_pixels(space),
-        marker={CAPACITY_SPACE: space, "_perceptual_grade_image": True}, retire=retire,
+        f"Perceptual Grade Output {space}", output_basis_pixels(space),
+        marker={OUTPUT_BASIS_SPACE: space, "_perceptual_grade_image": True}, retire=retire,
     )
     images.append(image)
     return image
 
 
-def grade_parameter_bindings_valid(tree, active_bank, role_bundles):
+def grade_parameter_bindings_valid(tree, active_bank, banks):
     """Check the live bank selector, its readers and the scene's Output bindings."""
     try:
         if type(active_bank) is not int or active_bank not in (0, 1):
             return False
         record = _STORE.record(TemplateVariant("grade", tree.bl_idname))
-        if not _capacity_valid(tree, record, deep=False):
+        if not _output_basis_valid(tree, record, deep=False):
             return False
         selector = None
         observed = set()
@@ -239,14 +216,13 @@ def grade_parameter_bindings_valid(tree, active_bank, role_bundles):
             if node.get(PARAMETER_READER):
                 bank = node.get(PARAMETER_READER_BANK)
                 role = node.get(PARAMETER_READER_ROLE)
-                if (bank not in (0, 1) or role not in PARAMETER_ROLES
-                        or image != role_bundles[bank][role]):
+                if (type(bank) is not int or bank not in (0, 1) or role != "parameter"
+                        or image != banks[bank]):
                     return False
-                observed.add((bank, role))
+                observed.add(bank)
             elif image is not None and image.get(PARAMETER_IMAGE) == PARAMETER_SCHEMA:
                 return False
-        if (selector is None or observed != {(bank, role) for bank in (0, 1)
-                                             for role in PARAMETER_ROLES}):
+        if selector is None or observed != {0, 1}:
             return False
         if tree.bl_idname == "ShaderNodeTree":
             if selector.bl_idname != "ShaderNodeValue":
@@ -276,7 +252,7 @@ def validate_grade_template(tree, *, store=None):
         store = _STORE if store is None else store
         record = store.record(TemplateVariant("grade", tree.bl_idname))
         _validate_tree(tree, record)
-        return _capacity_valid(tree, record, deep=True)
+        return _output_basis_valid(tree, record, deep=True)
     except (AttributeError, KeyError, ReferenceError, RuntimeError, TypeError, ValueError):
         return False
 
@@ -476,14 +452,10 @@ def _record(key, raw):
     kind, tree_type = str(raw["kind"]), str(raw["tree_type"])
     if kind not in {"grade", "stack", "wrapper", "fallback"} or tree_type not in TREE_TYPES:
         raise TemplateAssetError(f"Unsupported template identity: {key}")
-    space = raw.get("space")
-    size = raw.get("size")
+    if "space" in raw or "size" in raw:
+        raise TemplateAssetError(f"Obsolete template context fields: {key}")
     mode = raw.get("mode")
     vector = raw.get("vector")
-    if space is not None and not isinstance(space, str):
-        raise TemplateAssetError(f"Invalid template space: {key}")
-    if size is not None and (type(size) is not int or size not in STACK_SIZES):
-        raise TemplateAssetError(f"Invalid template size: {key}")
     if mode is not None and mode not in {"pending", "error"}:
         raise TemplateAssetError(f"Invalid fallback mode: {key}")
     if vector is not None and type(vector) is not bool:
@@ -495,11 +467,6 @@ def _record(key, raw):
             raise TemplateAssetError(f"Compositor fallback cannot expose Vector: {key}")
     elif mode is not None or vector is not None:
         raise TemplateAssetError(f"Non-fallback template has fallback fields: {key}")
-    if ((kind == "grade" and (space is not None or size is not None))
-            or (kind == "stack" and (space is not None or size is not None))
-            or (kind in {"wrapper", "fallback"}
-                and (space is not None or size is not None))):
-        raise TemplateAssetError(f"Template identity has unrelated context fields: {key}")
     node_count, link_count = raw["node_count"], raw["link_count"]
     digest = raw["structure_sha256"]
     if (type(node_count) is not int or node_count < 1
@@ -509,7 +476,7 @@ def _record(key, raw):
     slots = _slots(raw.get("slots"))
     return TemplateRecord(
         key=key, name=str(raw["name"]), kind=kind, tree_type=tree_type,
-        space=space, size=size, mode=mode, vector=vector,
+        mode=mode, vector=vector,
         node_count=node_count, link_count=link_count,
         structure_sha256=digest, slots=slots,
     )
@@ -536,8 +503,7 @@ def load_manifest(package=None, name=MANIFEST_NAME):
         raise TemplateAssetError("Template manifest has no variants")
     for key, record in records.items():
         try:
-            expected = TemplateVariant(record.kind, record.tree_type, record.space,
-                                       record.size, record.mode, record.vector).key
+            expected = TemplateVariant(record.kind, record.tree_type, record.mode, record.vector).key
         except ValueError as error:
             raise TemplateAssetError(f"Template identity is incomplete: {key}") from error
         if key != expected:
@@ -563,10 +529,8 @@ def _variant_record(records, variant):
         record = records[variant.key]
     except KeyError as error:
         raise TemplateAssetError(f"No bundled template for {variant.key}") from error
-    if (record.kind, record.tree_type, record.space, record.size,
-            record.mode, record.vector) != (
-            variant.kind, variant.tree_type, variant.space, variant.size,
-            variant.mode, variant.vector):
+    if (record.kind, record.tree_type, record.mode, record.vector) != (
+            variant.kind, variant.tree_type, variant.mode, variant.vector):
         raise TemplateAssetError(f"Template context mismatch for {variant.key}")
     return record
 
@@ -575,14 +539,10 @@ def _validate_tree(tree, record, *, source=False):
     try:
         if tree is None or tree.bl_idname != record.tree_type:
             raise TemplateAssetError(f"Template {record.key} has the wrong tree type")
-        if tree.get(TEMPLATE_SCHEMA) != TEMPLATE_MARKER_SCHEMA:
+        if tree.get(TEMPLATE_SCHEMA) != TEMPLATE_SCHEMA:
             raise TemplateAssetError(f"Template {record.key} has the wrong schema marker")
         if tree.get(TEMPLATE_VARIANT) != record.key or tree.get(TEMPLATE_KIND) != record.kind:
             raise TemplateAssetError(f"Template {record.key} has the wrong identity marker")
-        if record.space is not None and tree.get(TEMPLATE_SPACE) != record.space:
-            raise TemplateAssetError(f"Template {record.key} has the wrong space marker")
-        if record.size is not None and tree.get(TEMPLATE_SIZE) != record.size:
-            raise TemplateAssetError(f"Template {record.key} has the wrong size marker")
         if (record.mode is not None
                 and (tree.get(TEMPLATE_MODE) != record.mode
                      or bool(tree.get(TEMPLATE_VECTOR)) != record.vector)):
@@ -712,9 +672,6 @@ class TemplateStore:
         for image in images:
             _retire("image", image, retire)
 
-    def clear(self):
-        self._manifest = self._records = None
-
 
 _STORE = TemplateStore()
 
@@ -764,52 +721,37 @@ def _parameter_banks(prepared, supplied, *, retire=None):
         # staged candidate before its selector operation is authorized.  Both
         # supplied banks must be internally valid, but need not contain the
         # same settings as `prepared` or as each other.
-        banks = tuple(supplied)
-        bundles = parameter_bank_pair_images(banks)
-        if bundles is None:
+        banks = parameter_bank_pair_images(supplied)
+        if banks is None:
             raise TemplateAssetError("Grade templates require two distinct parameter banks")
-        borrowed = []
-        for primary, bundle in zip(banks, bundles):
+        for image in banks:
             try:
-                valid = parameter_image_matches(primary)
-                for image in bundle.values():
-                    valid = valid and (
-                        image.library is None
-                        and image.source in {"FILE", "GENERATED"}
-                        and image.is_float
-                        and image.colorspace_settings.name == "Non-Color"
-                        and image.alpha_mode == "CHANNEL_PACKED"
-                        and not image.use_half_precision
-                    )
-                borrowed.extend(bundle[role] for role in PARAMETER_ROLES)
+                valid = (parameter_image_matches(image)
+                         and image.library is None
+                         and image.source in {"FILE", "GENERATED"}
+                         and image.is_float
+                         and image.colorspace_settings.name == "Non-Color"
+                         and image.alpha_mode == "CHANNEL_PACKED"
+                         and not image.use_half_precision)
             except (AttributeError, ReferenceError, RuntimeError, TypeError, ValueError):
                 valid = False
             if not valid:
                 raise TemplateAssetError("Grade template parameter bank is invalid")
-        return banks, tuple(borrowed)
+        return banks, banks
     banks = []
-    created = []
     try:
-        parameters = prepared.parameters or prepare_parameters(prepared)
+        pixels = (prepared.parameters or prepare_parameters(prepared)).pixels
+        signature = parameter_content_signature(pixels)
         for bank in (0, 1):
-            role_images = {}
-            for role in PARAMETER_ROLES:
-                pixels = parameters.roles[role]
-                signature = parameter_content_signature(pixels)
-                image = _make_image(
-                    f"Perceptual Grade {role} bank {bank}", pixels,
-                    marker={PARAMETER_IMAGE: PARAMETER_SCHEMA,
-                            PARAMETER_ROLE: role,
-                            PARAMETER_CONTENT_SIGNATURE: signature,
-                            "_perceptual_grade_image": True},
-                    retire=retire,
-                )
-                role_images[role] = image
-                created.append(image)
-            banks.append(bind_parameter_bank(role_images))
+            image = _make_image(
+                f"Perceptual Grade parameter bank {bank}", pixels,
+                marker={"_perceptual_grade_image": True}, retire=retire,
+            )
+            banks.append(image)
+            bind_parameter_bank(image, signature)
         return tuple(banks), ()
     except BaseException:
-        for image in created:
+        for image in banks:
             _retire("image", image, retire)
         raise
 
@@ -830,25 +772,20 @@ def instantiate_grade(prepared, tree_type, parameter_images=None, active_bank=0,
     images, borrowed = list(appended.images), []
     try:
         banks, borrowed_banks = _parameter_banks(prepared, parameter_images, retire=retire)
-        images.extend(image for primary in banks
-                      for image in parameter_bank_images(primary).values())
+        images.extend(banks)
         borrowed.extend(borrowed_banks)
         tree[KERNEL_WORKING_SPACE] = prepared.space
-        bindings = {SLOT_CAPACITY: _add_capacity(images, prepared.space, retire)}
-        for bank, primary in enumerate(banks):
-            for role, image in parameter_bank_images(primary).items():
-                bindings[f"{role}:{bank}"] = image
+        bindings = {SLOT_OUTPUT_BASIS: _add_output_basis(images, prepared.space, retire)}
+        for bank, image in enumerate(banks):
+            bindings[f"parameter:{bank}"] = image
         _bind(tree, record, bindings)
         for bank, image in enumerate(banks):
             tree[PARAMETER_BANK_BINDINGS[bank]] = image
-            for node in tree.nodes:
-                slot = node.get(TEMPLATE_SLOT)
-                if slot == f"parameter:{bank}" or (
-                        isinstance(slot, str) and slot.endswith(f":{bank}")
-                        and slot.split(":", 1)[0] in PARAMETER_ROLES):
-                    node[PARAMETER_READER] = True
-                    node[PARAMETER_READER_BANK] = bank
-                    node[PARAMETER_READER_ROLE] = slot.split(":", 1)[0]
+            for name in record.slots[f"parameter:{bank}"]:
+                node = tree.nodes[name]
+                node[PARAMETER_READER] = True
+                node[PARAMETER_READER_BANK] = bank
+                node[PARAMETER_READER_ROLE] = "parameter"
         tree[PARAMETER_ACTIVE_BANK] = active_bank
         tree[PARAMETER_GENERATION] = generation
         selector = next((node for node in tree.nodes if node.get(PARAMETER_SELECTOR)), None)
@@ -860,8 +797,8 @@ def instantiate_grade(prepared, tree_type, parameter_images=None, active_bank=0,
             selector.inputs[0].default_value = float(active_bank)
             selector.inputs[1].default_value = 0.0
         _validate_tree(tree, record)
-        if not _capacity_valid(tree, record, deep=True):
-            raise TemplateAssetError("Output capacity image failed verification")
+        if not _output_basis_valid(tree, record, deep=True):
+            raise TemplateAssetError("Output basis image failed verification")
         appended.images = tuple(images)
         appended.borrowed_images = tuple(borrowed)
         return appended
@@ -927,7 +864,7 @@ def instantiate_stack(prepared, tree_type, quality=None, *,
         images.append(config_image)
         _bind(tree, record, {
             SLOT_LUT: image, SLOT_BASIS: basis_image, SLOT_CONFIG: config_image,
-            SLOT_CAPACITY: _add_capacity(images, space, retire),
+            SLOT_OUTPUT_BASIS: _add_output_basis(images, space, retire),
         })
         tree[STACK_KERNEL] = True
         tree[KERNEL_TREE_TYPE] = tree_type
@@ -935,8 +872,8 @@ def instantiate_stack(prepared, tree_type, quality=None, *,
         tree[STACK_LUT_SIGNATURE] = cube.signature
         tree[KERNEL_QUALITY] = expected_quality
         _validate_tree(tree, record)
-        if not _capacity_valid(tree, record, deep=True):
-            raise TemplateAssetError("Output capacity image failed verification")
+        if not _output_basis_valid(tree, record, deep=True):
+            raise TemplateAssetError("Output basis image failed verification")
         appended.images = tuple(images)
         return appended
     except BaseException:
@@ -1042,14 +979,14 @@ def validate_stack_instance(tree, *, deep=True, store=None):
         if (tree is None or tree.library is not None
                 or tree.get(STACK_KERNEL) is not True
                 or tree.get(KERNEL_TREE_TYPE) != tree.bl_idname
-                or tree.get(TEMPLATE_SCHEMA) != TEMPLATE_MARKER_SCHEMA
+                or tree.get(TEMPLATE_SCHEMA) != TEMPLATE_SCHEMA
                 or tree.get(TEMPLATE_KIND) != "stack"
                 or tree.get(TEMPLATE_VARIANT) != variant.key):
             return False
         if deep:
             _validate_tree(tree, record)
         space = tree.get(KERNEL_WORKING_SPACE)
-        if not isinstance(space, str) or not _capacity_valid(tree, record, deep=deep):
+        if not isinstance(space, str) or not _output_basis_valid(tree, record, deep=deep):
             return False
         readers = tuple(tree.nodes[name] for name in record.slots.get(SLOT_LUT, ()))
         if not readers:
@@ -1108,7 +1045,7 @@ def validate_stack_instance(tree, *, deep=True, store=None):
                     or not np.array_equal(actual_config, expected_config)
                     or any(getattr(node, "image", None)
                            not in (None, image, basis_image, config_image,
-                                   tree.nodes[record.slots[SLOT_CAPACITY][0]].image)
+                                   tree.nodes[record.slots[SLOT_OUTPUT_BASIS][0]].image)
                            for node in tree.nodes)):
                 return False
         return True
@@ -1116,15 +1053,11 @@ def validate_stack_instance(tree, *, deep=True, store=None):
         return False
 
 
-def reset_cache():
-    _STORE.clear()
-
-
 __all__ = (
     "BLEND_NAME", "MANIFEST_NAME", "SCHEMA", "STACK_SHADER_NAME",
     "TemplateAssetError", "TemplateInstance", "TemplateRecord", "TemplateStore",
     "TemplateVariant", "instantiate_grade", "instantiate_stack",
-    "instantiate_wrapper", "instantiate_fallback", "load_manifest", "reset_cache", "shader_source",
+    "instantiate_wrapper", "instantiate_fallback", "load_manifest", "shader_source",
     "grade_parameter_bindings_valid", "structure_digest", "structure_receipt",
     "validate_fallback_instance", "validate_grade_template", "validate_stack_instance",
 )

@@ -10,12 +10,11 @@ from ...kernel.grade_bindings import (
     PARAMETER_IMAGE, PARAMETER_ROLE,
 )
 from ...kernel.grade_parameters import (
-    PARAMETER_CONTENT_SIGNATURE, PARAMETER_ROLE_SHAPES, PARAMETER_ROLES,
+    PARAMETER_SHAPE,
     PARAMETER_SCHEMA,
-    bind_parameter_bank, parameter_bank_images, parameter_bank_pair_images,
-    parameter_bundle_receipt_matches,
+    bind_parameter_bank, parameter_bank_pair_images,
+    packed_parameter_matches,
     parameter_content_signature, parameter_image_matches, prepare_parameters,
-    set_parameter_bundle_signature,
 )
 from ...runtime.image_publication import write_metadata
 from ...runtime.publication import PublicationDeferred
@@ -42,8 +41,6 @@ class GradePublicationOperations:
     snapshot_values: Callable[[Any], Any]
     preparation_signature: Callable[[Any, str], str]
     signature: Callable[[str, Any, str], str]
-    parameter_image_content_matches: Callable[[Any], bool]
-    parameter_role_receipt_matches: Callable[[Any, str, str], bool]
     write_grade_parameters: Callable[[Any, Any], None]
     pack_grade_parameters: Callable[[Any], None]
     parameter_kernel_structure_valid: Callable[[Any], bool]
@@ -161,7 +158,7 @@ def publish_grade_parameters(operations, source, authorized_records, prepared, *
                            preparation_signature=preparation_signature, generation=generation)
 
     verification = {} if recording is None else {"on_readback": verify_readback}
-    active_valid = (resource.banks is None or operations.parameter_image_content_matches(
+    active_valid = (resource.banks is None or parameter_image_matches(
         resource.banks[old_active], **verification,
     ))
     if playback_session is not None and not active_valid and any(
@@ -180,10 +177,10 @@ def publish_grade_parameters(operations, source, authorized_records, prepared, *
         ),
     )
 
-    def make_image(bank, role):
-        height, width, _channels = PARAMETER_ROLE_SHAPES[role]
+    def make_image(bank):
+        height, width, _channels = PARAMETER_SHAPE
         image = operations.bpy.data.images.new(
-            f"Perceptual Grade {role} bank {bank}",
+            f"Perceptual Grade parameter bank {bank}",
             width=width, height=height,
             alpha=True, float_buffer=True,
         )
@@ -191,52 +188,31 @@ def publish_grade_parameters(operations, source, authorized_records, prepared, *
         image.alpha_mode = "CHANNEL_PACKED"
         image.use_half_precision = False
         image.file_format = "OPEN_EXR"
-        image[PARAMETER_IMAGE] = PARAMETER_SCHEMA
-        image[PARAMETER_ROLE] = role
-        image["_perceptual_grade_image"] = True
         return image
 
-    def pack_role(image, role, pixels, content_signature, *, force=False):
-        if (not force
-                and operations.parameter_role_receipt_matches(
-                    image, role, content_signature)
-                and parameter_image_matches(image, content_signature, bundle=False, **verification)):
-            return True
-        image[PARAMETER_IMAGE] = PARAMETER_SCHEMA
-        image[PARAMETER_ROLE] = role
-        image["_perceptual_grade_image"] = True
-        timed("write_image", operations.write_grade_parameters, image, pixels,
-              role=role, size=pixels.nbytes)
-        timed("pack_image", operations.pack_grade_parameters, image,
-              role=role, size=pixels.nbytes)
-        if image.packed_file is None or image.is_dirty:
-            return False
-        image[PARAMETER_CONTENT_SIGNATURE] = content_signature
-        if role != "parameter" and PARAMETER_SIGNATURE in image:
-            del image[PARAMETER_SIGNATURE]
-        return parameter_image_matches(image, content_signature, bundle=False, **verification)
-
-    def pack_bank(primary, parameters, content_signatures, signature, *, force=False):
-        role_images = parameter_bank_images(primary)
-        if not all(
-                pack_role(role_images[role], role, parameters.roles[role],
-                          content_signatures[role], force=force)
-                for role in PARAMETER_ROLES):
-            return False
-        set_parameter_bundle_signature(primary, content_signatures)
-        primary[PARAMETER_SIGNATURE] = signature
+    def pack_bank(image, pixels, content, *, force=False):
+        if (force or not packed_parameter_matches(image, content)
+                or not parameter_image_matches(image, content, bundle=False, **verification)):
+            image[PARAMETER_IMAGE] = PARAMETER_SCHEMA
+            image[PARAMETER_ROLE] = "parameter"
+            image["_perceptual_grade_image"] = True
+            timed("write_image", operations.write_grade_parameters, image, pixels,
+                  role="parameter", size=pixels.nbytes)
+            timed("pack_image", operations.pack_grade_parameters, image,
+                  role="parameter", size=pixels.nbytes)
+            if not parameter_image_matches(image, content, bundle=False, **verification):
+                return False
+            bind_parameter_bank(image, content)
+        image[PARAMETER_SIGNATURE] = preparation_signature
         return True
 
     def stage(candidate_bank, _errors, *, repair=False):
         if repair and not complete():
             raise RuntimeError("Grade readers changed before bank repair")
         parameters = prepared.parameters or timed("prepare_parameter_image", prepare_parameters, prepared)
-        pixels_by_role = parameters.roles
-        content_signatures = {
-            role: timed("hash_candidate", parameter_content_signature, pixels_by_role[role],
-                        role=role, size=pixels_by_role[role].nbytes)
-            for role in PARAMETER_ROLES
-        }
+        pixels = parameters.pixels
+        content = timed("hash_candidate", parameter_content_signature, pixels,
+                        role="parameter", size=pixels.nbytes)
         banks = resource.banks
         # A native Image can disappear between a failed publication rollback
         # and the next retry. The cached resource still contains the old
@@ -254,39 +230,23 @@ def publish_grade_parameters(operations, source, authorized_records, prepared, *
         if fresh:
             allocated = []
             try:
-                primaries = []
                 for bank in (bank_policy.BANK_A, bank_policy.BANK_B):
-                    role_images = {}
-                    for role in PARAMETER_ROLES:
-                        image = make_image(bank, role)
-                        allocated.append(image)
-                        role_images[role] = image
-                        if not pack_role(image, role, parameters.roles[role],
-                                         content_signatures[role]):
-                            for allocated_image in allocated:
-                                if allocated_image.users == 0:
-                                    operations.bpy.data.images.remove(
-                                        allocated_image, do_unlink=True)
-                            return {"clean": False}
-                    primaries.append(bind_parameter_bank(role_images))
-                banks = tuple(primaries)
-                for primary in banks:
-                    primary[PARAMETER_SIGNATURE] = preparation_signature
+                    image = make_image(bank)
+                    allocated.append(image)
+                    if not pack_bank(image, pixels, content):
+                        return {"clean": False}
+                banks = tuple(allocated)
                 resources.set_banks(resource, banks, old_active, old_generation)
-            except BaseException:
+                allocated.clear()
+            finally:
                 for image in allocated:
                     if image.users == 0:
                         operations.bpy.data.images.remove(image, do_unlink=True)
-                raise
         elif repair:
-            if (not pack_bank(banks[old_active], parameters, content_signatures,
-                              preparation_signature, force=True)
-                    or not pack_bank(banks[candidate_bank], parameters,
-                                     content_signatures, preparation_signature,
-                                     force=True)):
+            if not all(pack_bank(banks[index], pixels, content, force=True)
+                       for index in (old_active, candidate_bank)):
                 return {"clean": False}
-        elif not pack_bank(banks[candidate_bank], parameters, content_signatures,
-                           preparation_signature):
+        elif not pack_bank(banks[candidate_bank], pixels, content):
             return {"clean": False}
 
         kernels = dict(resource.trees)
@@ -323,13 +283,9 @@ def publish_grade_parameters(operations, source, authorized_records, prepared, *
         )
         verified_banks = banks if fresh or repair else (banks[candidate_bank],)
         return {"clean": all(
-            operations.parameter_role_receipt_matches(image, role, content_signatures[role])
-            for primary in verified_banks
-            for role, image in parameter_bank_images(primary).items()
-        ) and all(
-            primary.get(PARAMETER_SIGNATURE) == preparation_signature
-            and parameter_bundle_receipt_matches(primary)
-            for primary in verified_banks
+            packed_parameter_matches(image, content)
+            and image.get(PARAMETER_SIGNATURE) == preparation_signature
+            for image in verified_banks
         )}
 
     def selected(bank, *, verify_bindings=False):
@@ -385,9 +341,7 @@ def publish_grade_parameters(operations, source, authorized_records, prepared, *
     def deliver(candidate_bank, _errors):
         resources.publish(resource, candidate_bank, generation)
         resource.trees = transaction.kernels
-        active_images = parameter_bank_images(resource.image)
-        for role in PARAMETER_ROLES:
-            operations.invalidate_grade_parameters(active_images[role])
+        operations.invalidate_grade_parameters(resource.image)
         transaction.receipt_before = operations.record_compositor_bindings(users)
         delivery_errors = []
         for record in users:

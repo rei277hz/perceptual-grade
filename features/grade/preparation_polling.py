@@ -12,13 +12,10 @@ def consistency_task_key(source):
 def release_source(source, runtime, scheduler):
     if runtime is not None:
         runtime.forget(source)
-    if scheduler is not None:
-        scheduler.withdraw(consistency_task_key(source))
+    scheduler.withdraw(consistency_task_key(source))
 
 
 def observe_orphaned_work(runtime, scheduler):
-    if scheduler is None:
-        return
     if runtime is None:
         scheduler.withdraw(_RETIREMENT_TASK)
         return

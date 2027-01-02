@@ -25,22 +25,14 @@ def _error_message(error):
 class BakeManager:
     """Own accepted requests until their helper work and callbacks retire.
 
-    ``current_signature(node, route)`` must return the current effective bake
-    signature or ``None`` when it cannot be established. ``publish_callback``
-    is called only after the policy authorizes publication and has the legacy
-    shape ``(entry, result, error)``. It writes pixels and metadata, retaining
-    its own rollback snapshot, but must leave Use Bake disabled. Activation is
-    a separate ``activate_callback(entry, result)`` authorized only by the
-    policy's ``activate`` effect. A rollback callback receives
-    ``(entry, result, error)`` and acknowledges restoration with True. Otherwise
-    ``contain_callback(entry, error)`` must report image invalidation, complete
-    inventory and successful reader blocking. Only containment may be retried.
-    ``publication_context()`` optionally supplies a host admission scope for
-    publication, activation and rollback. A deferred scope preserves the ready
-    result until a later poll; callbacks must not enter a second admission.
-    Snapshot acquisition uses the same gate. Synchronous requests already own
-    admission. The scheduled path acquires it when serving the checking phase.
-    Both paths call snapshot_observation on each side of the native freeze.
+    The scheduler prepares upstream Grades and freezes the snapshot on
+    separate turns. Check the signature and kernel state on both sides of
+    the freeze. A deferred admission leaves the request queued.
+
+    Publication, activation and rollback share one host admission. The
+    publisher saves the previous pixels and metadata and leaves Use Bake
+    disabled until policy authorizes activation. If rollback fails, retry
+    containment until the image is invalid and all readers are blocked.
     """
 
     def __init__(self, *, freeze_snapshot, create_job):
@@ -97,13 +89,13 @@ class BakeManager:
                 snapshot_observation, destination_key=None,
                 activate_callback=None, rollback_callback=None,
                 failure_callback=None, publication_context=None,
-                prepare_kernels=None, defer_snapshot=False,
+                prepare_kernels,
                 contain_callback=None, retire_callback=None):
         if self.closed:
             raise RuntimeError("Bake manager is closed")
         if not all(map(callable, (publish_callback, current_signature, snapshot_observation))):
             raise TypeError("Bake publication, signature and snapshot observations are required")
-        if defer_snapshot and not callable(prepare_kernels):
+        if not callable(prepare_kernels):
             raise TypeError("Deferred Bake requires a Grade preparation callback")
         if publication_context is not None and not callable(publication_context):
             raise TypeError("Bake publication context must be a context-manager factory")
@@ -136,12 +128,6 @@ class BakeManager:
             if (current_signature(node, route) != signature
                     or self.jobs.get(node_key) is not entry):
                 raise RuntimeError("Bake inputs changed before the request was accepted")
-            if not defer_snapshot:
-                self._event(entry, bake_policy.Event(
-                    "prepared", current_signature=signature, successful=True,
-                ))
-                if self._freeze(entry).action != "retain":
-                    raise RuntimeError("Bake inputs or kernels changed while freezing the snapshot")
         except BaseException:
             if self.jobs.get(node_key) is entry:
                 if entry["state"].phase == "terminal":
@@ -557,26 +543,21 @@ class BakeManager:
         if owner is not None and self.cancellation_retry() is owner:
             self._finish_active(self.active)
 
-    def poll(self, *, one_phase=False):
+    def advance(self):
+        """Consume one admitted turn, alternating ready artifacts and capture work."""
         if self.closed:
             return bool(self.jobs)
-        if one_phase:
-            turn = bake_policy.next_turn(
-                self.active is not None or bool(self.queue),
-                bool(self.publication_queue), self._served_publication,
-            )
-            self._served_publication = turn == "publish"
-            if turn == "publish":
-                self._retry_publications(one=True)
-                return bool(self.jobs)
-        if self.active is None:
+        turn = bake_policy.next_turn(
+            self.active is not None or bool(self.queue),
+            bool(self.publication_queue), self._served_publication,
+        )
+        self._served_publication = turn == "publish"
+        if turn == "publish":
+            self._retry_publications(one=True)
+        elif self.active is None:
             self._start_next()
-            if one_phase:
-                return bool(self.jobs)
-        if self.active is not None:
+        else:
             self._finish_active(self.active)
-        if not one_phase and self.publication_queue:
-            self._retry_publications()
         return bool(self.jobs)
 
     def begin_shutdown(self):

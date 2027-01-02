@@ -1,4 +1,4 @@
-"""Signed JMh coordinates and shared physical controls for Perceptual Grade."""
+"""ACES 2 JMh coordinates with a signed response and shared Perceptual Grade controls."""
 import math
 
 
@@ -14,7 +14,7 @@ WHITE_RESPONSE = FL**.42 / (27.13 + FL**.42)
 OPPONENT_GAIN = 400. * 43. * .9
 AB_TO_RESPONSE = tuple(tuple(v / 1403. / OPPONENT_GAIN for v in row)
                        for row in ((451., 288.), (-891., -261.), (-220., -6300.)))
-# The adapted ACES matrices are reproduced by :pg012_capacity[report].
+# The adapted ACES matrices are reproduced by :capacity[report].
 TO_CONES = (
     (0.4098154748132447, 0.4576112646765544, 0.13257326051020085),
     (0.14265812159495467, 0.6868650570117645, 0.17047682139328077),

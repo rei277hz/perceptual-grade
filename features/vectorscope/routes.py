@@ -160,6 +160,16 @@ def _vectorscope_coverage_invariant(owner, node):
     return True
 
 
+def _static_surface(obj):
+    """Only plain meshes can be checked against the captured geometry on reopen."""
+    if obj.instance_type != "NONE":
+        return False
+    if obj.type in {"CAMERA", "LIGHT", "EMPTY"}:
+        return True
+    return (obj.type == "MESH" and obj.mode == "OBJECT" and not obj.modifiers
+            and obj.data is not None and obj.data.shape_keys is None)
+
+
 def describe_vectorscope(node, context=None, viewport=None, *, dependencies=None,
                          upstream_grades=None, watch=None, inspect_output=False):
     """Freeze a Grade scope capture and its render-domain identity."""
@@ -352,6 +362,8 @@ def describe_vectorscope(node, context=None, viewport=None, *, dependencies=None
         target_kernel_pointer = (None if kernel_pointer is None
                                  else int(kernel_pointer()))
         watch.update(
+            static_shader=(not compositor and not dynamic_images and not inventory.collections
+                           and all(_static_surface(obj) for obj in objects)),
             input_graph_covered=input_graph_covered,
             coverage_invariant=coverage_invariant,
             input_tree_pointers=tuple(sorted(walker.input_tree_pointers)),

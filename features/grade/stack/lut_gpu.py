@@ -1,46 +1,23 @@
 """GPU-only ordered full Grade Stack baking in the private Blender helper."""
 
-from dataclasses import asdict, dataclass
-import hashlib
-import json
 import math
 from threading import current_thread, main_thread
 import time
-from typing import Optional
 
 import numpy as np
 
 from ....kernel import lut
-from ....kernel.prepare import inverse_linear
+from ....kernel.node_templates import shader_source
 from ....kernel.settings import stack_directions
 from ....kernel.grade_parameters import (
     MATRIX_BLUE_SLOT, MATRIX_NEUTRAL_SLOT, MATRIX_RED_SLOT,
     OUTPUT_MATRIX_ROW_SLOTS, prepare_parameters,
 )
-from .lut_shader import grade_source
+from .common import PreparedStack, _inverse_matrix, _neutral_columns, _signature
 
 
 DISPATCH_SAMPLES = 4096
 _LOCAL_SIZE = 64
-
-
-@dataclass(frozen=True)
-class PreparedStack:
-    settings: tuple
-    space: str
-    cube: object
-    diagnostics: Optional[object] = None
-    directions: tuple = ()
-    backend: str = "GPU"
-
-
-def _signature(settings, space, directions):
-    payload = ("pg-0.1.4-stack", lut.STACK_COMPOSITION_SCHEMA, space,
-               tuple(asdict(item) for item in settings))
-    if "INVERSE" in directions:
-        payload += (lut.STACK_INVERSE_SCHEMA, directions)
-    return hashlib.sha256(json.dumps(payload, sort_keys=True, separators=(",", ":"),
-                                     allow_nan=False).encode("utf8")).hexdigest()
 
 
 def _parameters(prepared, to_lut, from_lut):
@@ -63,23 +40,6 @@ def _parameters(prepared, to_lut, from_lut):
     return np.concatenate(rows)
 
 
-def _neutral_columns(matrix):
-    """GPU coefficients for (red - green), green, and (blue - green)."""
-    with np.errstate(over="ignore"):
-        packed = np.asarray((matrix[:, 0], tuple(math.fsum(row) for row in matrix),
-                             matrix[:, 2]), dtype=np.float32)
-    if not np.isfinite(packed).all():
-        raise ValueError("Stack Linear transform must be finite float32")
-    return packed
-
-
-def _inverse_matrix(grade, from_lut, index):
-    """Invert the same packed neutral-axis coefficients in both Stack backends."""
-    red, neutral, blue = _neutral_columns(grade.linear_to_cones @ from_lut).astype(np.float64)
-    matrix = np.column_stack((red, neutral - red - blue, blue))
-    return inverse_linear(grade.linear, matrix, f"Inverse Grade {index + 1}")
-
-
 def _inverse_transforms(prepared, directions, from_lut):
     """Store Linear inverses in the coefficient form used by stack_value."""
     pixels = np.zeros((len(prepared), 3, 4), dtype=np.float32)
@@ -98,7 +58,7 @@ class StackGPUBackend:
         self._shaders = {}
         self._edge_shader = None
 
-    def create_prepared(self, prepared, working_space, progressive, *, settings=(), directions=None):
+    def create_prepared(self, prepared, working_space, progressive, *, settings=(), directions=None, profile=False):
         _require_main_thread()
         prepared = tuple(prepared)
         if any(item.space != working_space for item in prepared):
@@ -116,7 +76,7 @@ class StackGPUBackend:
             shaders[direction] = self._ensure_shader(bool(prepared), direction == "INVERSE")
         return StackLUTBaker(
             self, prepared, working_space, progressive, tuple(settings), directions,
-            basis, inverse_transforms, shaders,
+            basis, inverse_transforms, shaders, profile=profile,
         )
 
     def _ensure_shader(self, has_grades, mixed):
@@ -126,7 +86,7 @@ class StackGPUBackend:
         gpu.init()
         if not gpu.capabilities.compute_shader_support_get():
             raise RuntimeError("Grade Stack LUT baking requires GPU compute shaders")
-        source = (grade_source() if has_grades
+        source = (shader_source() if has_grades
                   else "#define EMPTY_STACK")
         if mixed:
             source = "#define STACK_INVERSE\n" + source
@@ -169,7 +129,7 @@ class StackLUTBaker:
     """Dispatch ordered complete grades, then derive actual grid edge vectors."""
 
     def __init__(self, backend, prepared, space, progressive, settings, directions,
-                 basis, inverse_transforms, shaders):
+                 basis, inverse_transforms, shaders, *, profile=False):
         self.backend = backend
         self.prepared = prepared
         self.shaders = shaders
@@ -186,8 +146,8 @@ class StackLUTBaker:
         self._output = self._values = self._axis_texture = None
         self._parameter_texture = None
         self._readback_pending = self._closed = False
-        self.texture_allocation_seconds = {"preview": 0.0, "full": 0.0}
-        self.readback_seconds = {"preview": 0.0, "full": 0.0}
+        self.texture_allocation_seconds = {"preview": 0.0, "full": 0.0} if profile else None
+        self.readback_seconds = {"preview": 0.0, "full": 0.0} if profile else None
         self._create_resources(inverse_transforms)
         self._create_phase()
 
@@ -213,8 +173,7 @@ class StackLUTBaker:
             self._parameter_texture = self._texture(parameters)
 
     def _create_phase(self):
-        phase = "preview" if self.size == lut.PREVIEW_SIZE else "full"
-        started = time.perf_counter()
+        started = time.perf_counter() if self.texture_allocation_seconds is not None else None
         gpu = self.backend._gpu
         coordinates = lut.axis(lut.SIZE)
         if self.size == lut.PREVIEW_SIZE:
@@ -233,7 +192,9 @@ class StackLUTBaker:
         if self._mixed:
             self._inverse_max_residual = 0.0
             self._inverse_approximate = np.zeros(self.sample_count, dtype=bool)
-        self.texture_allocation_seconds[phase] += time.perf_counter() - started
+        if started is not None:
+            phase = "preview" if self.size == lut.PREVIEW_SIZE else "full"
+            self.texture_allocation_seconds[phase] += time.perf_counter() - started
 
     def advance(self):
         _require_main_thread()
@@ -298,8 +259,7 @@ class StackLUTBaker:
         return None
 
     def _readback(self):
-        phase = "preview" if self.size == lut.PREVIEW_SIZE else "full"
-        started = time.perf_counter()
+        started = time.perf_counter() if self.readback_seconds is not None else None
         count, size = self.sample_count, self.size
         pixels = np.asarray(self._output.read(), dtype=np.float32).reshape(-1, 4)
         fields = pixels[:4 * count, :3].copy().reshape(4, size, size, size, 3)
@@ -312,7 +272,9 @@ class StackLUTBaker:
         cube = lut.LinearCube(fields[0], fields[1:], self.signature, self.space,
                               self.to_lut, self.from_lut, size)
         self._output = self._values = self._axis_texture = None
-        self.readback_seconds[phase] += time.perf_counter() - started
+        if started is not None:
+            phase = "preview" if self.size == lut.PREVIEW_SIZE else "full"
+            self.readback_seconds[phase] += time.perf_counter() - started
         return cube
 
     def close(self):

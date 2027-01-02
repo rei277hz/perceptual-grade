@@ -6,12 +6,10 @@ from concurrent.futures import CancelledError, InvalidStateError
 from dataclasses import dataclass
 from itertools import count
 import json
-import os
 from pathlib import Path
 import secrets
 import socket
 import subprocess
-import sys
 import tempfile
 import threading
 import time

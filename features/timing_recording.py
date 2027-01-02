@@ -15,9 +15,8 @@ from bpy.props import BoolProperty, StringProperty
 import gpu
 
 from .. import localization
-from ..features.vectorscope import editor, ui as scope_ui
+from .vectorscope import editor, ui as scope_ui
 from ..runtime import timing_recording
-from ..runtime import compositor_probe
 from ..runtime.publication import PublicationDeferred
 from ..policy import compositor_probe as probe_policy
 from ..runtime.compositor_effects import compositor_occurrences
@@ -361,7 +360,7 @@ class _CompositorBranchProbe:
     @property
     def current_phase(self):
         index = self.current_phase_index
-        return None if index is None else compositor_probe.phase(index)
+        return None if index is None else timing_recording.phase(index)
 
     def start(self):
         self._transition("start")
@@ -378,9 +377,9 @@ class _CompositorBranchProbe:
             "probe_phase_id": self.current_phase_index + 1,
             "probe_condition": phase["condition"],
             "probe_pass": phase["pass_index"],
-            "probe_sample_index": max(0, min(frame_index, compositor_probe.FRAMES_PER_PHASE)),
-            "probe_warmup_frames": compositor_probe.WARMUP_FRAMES,
-            "probe_measured_frames": compositor_probe.MEASURED_FRAMES,
+            "probe_sample_index": max(0, min(frame_index, timing_recording.FRAMES_PER_PHASE)),
+            "probe_warmup_frames": timing_recording.WARMUP_FRAMES,
+            "probe_measured_frames": timing_recording.MEASURED_FRAMES,
             "probe_use_bake": phase["use_bake"],
             "probe_disconnected_branch": phase["disconnect_branch"],
         }
@@ -519,7 +518,7 @@ class _CompositorBranchProbe:
 
     def _set_range(self):
         frame_start = self.original_frame
-        frame_end = frame_start + compositor_probe.FRAMES_PER_PHASE - 1
+        frame_end = frame_start + timing_recording.FRAMES_PER_PHASE - 1
         self.scene.frame_start = frame_start
         self.scene.frame_end = frame_end
         self.scene.use_preview_range = False
@@ -532,9 +531,9 @@ class _CompositorBranchProbe:
             use_bake=phase["use_bake"],
             disconnect_branch=phase["disconnect_branch"],
             start_frame=frame_start,
-            frame_count=compositor_probe.FRAMES_PER_PHASE,
-            warmup_frames=compositor_probe.WARMUP_FRAMES,
-            measured_frames=compositor_probe.MEASURED_FRAMES,
+            frame_count=timing_recording.FRAMES_PER_PHASE,
+            warmup_frames=timing_recording.WARMUP_FRAMES,
+            measured_frames=timing_recording.MEASURED_FRAMES,
         )
         self.recording.probe_initial_frame(frame_start, 0.0)
         snapshot = _compositor_graph_snapshot(self.scene)
@@ -603,7 +602,7 @@ class _CompositorBranchProbe:
         frame_index = int(scene.frame_current) - self.original_frame + 1
         if frame_index <= self.state.frames_seen:
             return
-        for _ in range(min(frame_index, compositor_probe.FRAMES_PER_PHASE)
+        for _ in range(min(frame_index, timing_recording.FRAMES_PER_PHASE)
                         - self.state.frames_seen):
             self._transition("frame")
 
@@ -734,7 +733,7 @@ class _CompositorBranchProbe:
                     self._transition("failure", reason="playback_start_timeout")
             elif self.state.status == "running":
                 if self.scene.frame_current >= (self.original_frame
-                                                 + compositor_probe.FRAMES_PER_PHASE - 1):
+                                                 + timing_recording.FRAMES_PER_PHASE - 1):
                     while self.state.status == "running":
                         self._transition("frame")
                 elif not self._is_playing():
@@ -1439,7 +1438,7 @@ class PG_PT_timing_recording(bpy.types.Panel):
                          else "timing.recording")
             self.layout.label(text=localization.tr(label), icon="REC")
             if _probe_controller is not None:
-                self.layout.operator(PG_OT_cancel_compositor_probe.bl_idname)
+                self.layout.operator(PG_OT_cancel_timing_recording.bl_idname)
             else:
                 self.layout.operator(PG_OT_stop_save_timing_recording.bl_idname)
         elif _pending is not None:
@@ -1448,7 +1447,7 @@ class PG_PT_timing_recording(bpy.types.Panel):
             self.layout.operator(PG_OT_start_timing_recording.bl_idname)
             node = _selected_grade(_context)
             if _compositor_editor(_context) and _probe_node_available(_context, node):
-                self.layout.operator(PG_OT_start_compositor_probe.bl_idname)
+                self.layout.operator(PG_OT_start_timing_recording.bl_idname)
 
 
 _CLASSES = (PG_OT_start_timing_recording, PG_OT_start_compositor_probe,

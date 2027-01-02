@@ -4,8 +4,8 @@ from typing import Optional, TYPE_CHECKING
 import math
 import numpy as np
 
-from ..color_core import linear as color_linear
-from . import pg014_spec as spec
+from . import linear as color_linear
+from . import spec
 from .settings import D65, SPACES
 from .settings import (LinearSettings, ToneSettings, Settings,
                        ToningSettings, AppearanceSettings,
@@ -184,11 +184,6 @@ def _response(cones):
 
 def _height(response):
     return np.sign(response) * (np.abs(response) / spec.WHITE_RESPONSE)**spec.GAMMA
-
-
-def nits_to_j(nits):
-    """Signed neutral J/100 in the 203 nit reference convention."""
-    return _height(_response(np.asarray(nits, dtype=np.float64) / spec.REFERENCE))
 
 
 def encode_cones(cones):
@@ -382,9 +377,6 @@ class PreparedGrade:
     parameters: Optional['PreparedParameters'] = None
 
     @property
-    def linear_rgb(self): return self.linear.rgb_matrix
-
-    @property
     def identity_grade(self):
         return (np.array_equal(self.linear.xyz_matrix, np.eye(3))
                 and not (self.tone.active or self.tone.settings.merged_black_level or self.warp.active
@@ -392,14 +384,9 @@ class PreparedGrade:
                          or self.appearance.active))
 
     @property
-    def to_cones(self): return self.linear.to_cones
-    @property
     def from_cones(self): return self.linear.from_cones
     @property
     def linear_to_cones(self): return self.linear.linear_to_cones
-
-    fl = spec.FL
-    _encode_open_cones = staticmethod(encode_cones)
 
     @staticmethod
     def _validate_rgba(rgba):
@@ -413,7 +400,7 @@ class PreparedGrade:
 
     @staticmethod
     def _decode_cones(q):
-        """Expand signed JMh responses, continuing linearly above one half."""
+        """Expand ACES 2 JMh responses with sign preserved and a linear tail above one half."""
         j = q[..., :1]
         achromatic = spec.WHITE_RESPONSE * np.sign(j) * (np.abs(j) / 100.)**(1. / spec.GAMMA)
         response = achromatic + q[..., 1:] @ _AB_TO_RESPONSE.T
@@ -470,31 +457,12 @@ class PreparedGrade:
         q = self.tone.apply(q, inverse=True)
         return apply_warp(q, self.warp, invert=True)
 
-    def inverse_rgb(self, rgba):
-        """Exact open inverse on reachable pixels, without a gamut limiter."""
-        pixels = self._validate_rgba(rgba)
-        if self.identity_grade:
-            return pixels.copy()
-        inverse = inverse_linear(self.linear, self.linear_to_cones)
-        q = self._encode_open_cones(pixels[..., :3] @ self.to_cones.T)
-        cones = self._decode_cones(self.inverse_chart(q))
-        return np.concatenate((cones @ inverse.T, pixels[..., 3:]), axis=-1)
-
-    def appearance_rgb(self, rgba):
-        _rgb, appearance = self.analyze_rgb(rgba)
-        return appearance
-
     def appearance_from_rgb(self, rgba):
         """Encode already-final working RGB in the appearance chart."""
         pixels = self._validate_rgba(rgba)
         gray = pixels[..., 1:2]
         cones = gray + (pixels[..., :3] - gray) @ self.linear.to_cones.T
         return np.concatenate((encode_cones(cones), pixels[..., 3:]), axis=-1)
-
-    def analyze_rgb(self, rgba):
-        """Evaluate the final RGB and appearance state in one pipeline pass."""
-        output = self.forward_rgb(rgba)
-        return output, self.appearance_from_rgb(output)
 
     def forward_rgb(self, rgba):
         """Decode signed working RGB. Output belongs to the consuming node."""

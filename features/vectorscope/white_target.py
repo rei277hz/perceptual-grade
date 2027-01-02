@@ -1,5 +1,6 @@
 """Select the scene-linear samples steered by a manual source-white drag."""
 
+from concurrent.futures import CancelledError
 from dataclasses import dataclass
 
 import numpy as np
@@ -29,13 +30,20 @@ def _freeze(rgb, weights):
     return WhiteTarget(rgb, weights)
 
 
-def _representatives(rgb, weights, limit):
+def _checkpoint(cancel):
+    if cancel is not None and cancel.is_set():
+        raise CancelledError()
+
+
+def _representatives(rgb, weights, limit, cancel):
     """Stratify observed colors by mass, independently of spatial tiling."""
     if len(weights) <= limit:
         return rgb, weights
     if np.all(rgb == rgb[0]):
         return rgb[:1], np.array((weights.sum(),))
+    _checkpoint(cancel)
     order = np.lexsort((rgb[:, 2], rgb[:, 1], rgb[:, 0]))
+    _checkpoint(cancel)
     rgb, weights = rgb[order], weights[order]
     starts = np.r_[0, np.flatnonzero(np.any(rgb[1:] != rgb[:-1], axis=1)) + 1]
     rgb = rgb[starts]
@@ -64,7 +72,7 @@ def _mean_and_covariance(values, weights):
     return mean, covariance * (inverse_count / (1 - inverse_count))
 
 
-def _gray_edge(rgb, alpha, transform):
+def _gray_edge(rgb, alpha, transform, cancel):
     values = np.abs(rgb[alpha > 0.0])
     positive = values[values > 0.0]
     if not positive.size:
@@ -76,6 +84,7 @@ def _gray_edge(rgb, alpha, transform):
     # weights each surviving edge by its lower endpoint alpha.
     maximum = positive.max()
     signal = np.percentile(positive / maximum, 99)
+    _checkpoint(cancel)
     normalized = rgb / maximum
     delta = np.abs(np.concatenate((
         (normalized[:, 1:] - normalized[:, :-1]).reshape(-1, 3),
@@ -86,6 +95,7 @@ def _gray_edge(rgb, alpha, transform):
         np.minimum(alpha[1:], alpha[:-1]).ravel(),
     ))
     amplitude = delta.max(axis=1)
+    _checkpoint(cancel)
     measurable = (support > 0.0) & (amplitude > signal * _EDGE_SIGNAL_FRACTION)
     if not np.any(measurable):
         return None
@@ -95,11 +105,13 @@ def _gray_edge(rgb, alpha, transform):
     # beyond twice the 90th-percentile amplitude, where a few HDR or object
     # discontinuities could otherwise dominate even after energy clipping.
     cap = np.percentile(amplitude, _EDGE_OUTLIER_PERCENTILE)
+    _checkpoint(cancel)
     evidence = amplitude <= _EDGE_OUTLIER_MULTIPLE * cap
     delta, support, amplitude = delta[evidence], support[evidence], amplitude[evidence]
     if not amplitude.size:
         return None
     channel_energy = (delta / amplitude[:, None]) ** _GRAY_EDGE_POWER
+    _checkpoint(cancel)
     energy = channel_energy.sum(axis=1)
     weights = support * energy * (amplitude / amplitude.max()) ** _GRAY_EDGE_POWER
     evidence = weights > 0.0
@@ -149,7 +161,7 @@ def _density_peaks(mass):
 
 
 def _neutral_cluster(rgb, weights, corrected, bins, mass, kernel, normalization,
-                     guide):
+                     guide, cancel):
     point, edge_covariance = guide
     totals = corrected.sum(axis=1)
     # Unit chromaticity separates a dark color from a neutral at the same
@@ -161,11 +173,14 @@ def _neutral_cluster(rgb, weights, corrected, bins, mass, kernel, normalization,
     rgb, weights, bins = rgb[supported], weights[supported], bins[supported]
     size = len(mass)
     radius = len(kernel) // 2
+    _checkpoint(cancel)
     order = np.argsort(bins, kind="stable")
+    _checkpoint(cancel)
     offsets = np.searchsorted(bins[order], np.arange(size * size + 1))
     rows, columns = np.divmod(bins, size)
 
     for peak in _density_peaks(mass):
+        _checkpoint(cancel)
         row, column = divmod(peak, size)
         first_column, last_column = max(0, column - radius), min(size, column + radius + 1)
         members = np.concatenate([
@@ -195,12 +210,12 @@ def _neutral_cluster(rgb, weights, corrected, bins, mass, kernel, normalization,
         residual = axes.T @ (mean - point)
         distance = np.sum(residual ** 2 / np.maximum(variances, 1e-12))
         if distance <= _CHI_SQUARE_95:
-            selected, selected_weights = _representatives(rgb[members], contribution, _MAX_SAMPLES)
+            selected, selected_weights = _representatives(rgb[members], contribution, _MAX_SAMPLES, cancel)
             return _freeze(selected, selected_weights)
     return None
 
 
-def _gray_world(rgb, alpha, visible):
+def _gray_world(rgb, alpha, visible, cancel):
     usable = alpha > 0.0
     black = usable & ~np.any(rgb != 0.0, axis=-1)
     color = usable & ~black
@@ -222,25 +237,30 @@ def _gray_world(rgb, alpha, visible):
         representatives.append(rgb[black][:1])
         weights.append(np.array([alpha[black].sum()]))
     other_rgb, other_weights = _representatives(
-        rgb[color], alpha[color], _MAX_SAMPLES - len(representatives),
+        rgb[color], alpha[color], _MAX_SAMPLES - len(representatives), cancel,
     )
     return _freeze(np.concatenate((*representatives, other_rgb)),
                    np.concatenate((*weights, other_weights)))
 
 
-def select(rgba, corrected, visible, bins, mass, kernel, normalization, transform, *, sources=None):
+def select(rgba, corrected, visible, bins, mass, kernel, normalization, transform, *,
+           sources=None, cancel=None):
     """Prefer the densest supported Gray-Edge cluster, then use Gray-World."""
+    _checkpoint(cancel)
     rgb = rgba[..., :3]
     valid = np.isfinite(rgba).all(axis=-1) & (rgba[..., 3] > 0)
     alpha = np.where(valid, np.minimum(rgba[..., 3], 1.0), 0.0)
-    guide = _gray_edge(np.where(valid[..., None], rgb, 0.0), alpha, transform)
+    _checkpoint(cancel)
+    guide = _gray_edge(np.where(valid[..., None], rgb, 0.0), alpha, transform, cancel)
+    _checkpoint(cancel)
     if sources is not None:
         rgb = sources[..., :3]
     if guide is not None:
         target = _neutral_cluster(
             rgb[visible], alpha[visible], corrected[visible], bins, mass, kernel,
-            normalization, guide,
+            normalization, guide, cancel,
         )
         if target is not None:
             return target
-    return _gray_world(rgb, alpha, visible)
+    _checkpoint(cancel)
+    return _gray_world(rgb, alpha, visible, cancel)

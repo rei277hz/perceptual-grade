@@ -189,14 +189,6 @@ class PublicationGate:
             self._preflight_queue.remove(ticket)
         ticket._finished.set()
 
-    def evaluation_active(self, kind, identity=0) -> bool:
-        """Report whether this scene still has a matching native evaluation."""
-        if kind not in ("render", "compositor"):
-            raise ValueError("Evaluation kind must be render or compositor")
-        key = kind, int(identity)
-        with self._lock:
-            return bool(self._evaluations.get(key))
-
     def _current_compositor_locked(self):
         if len(self._evaluations) != 1:
             return None

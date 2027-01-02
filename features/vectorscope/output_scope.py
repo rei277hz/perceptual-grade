@@ -1,15 +1,19 @@
-"""Native CIE 1931 xy coverage of the selected Grade's output."""
+"""Native CIE 1931 xy coverage and final gamut usage on the Output page."""
 
 from dataclasses import dataclass
 
 import numpy as np
 
-from ...color_core import linear as color_linear
+from ...kernel import linear as color_linear
+from ...kernel.output import gamut_usage
 from . import analysis
 
 
 X_MAX = .8
 Y_MAX = .9
+CAPACITY_BINS = 80
+# Tolerance in bin widths for roundoff at an edge, including the 100% line.
+BIN_EPSILON = 1.e-9
 _WIDTH = analysis.SIZE
 _HEIGHT = round(_WIDTH * Y_MAX / X_MAX)
 
@@ -41,20 +45,49 @@ SPECTRAL_LOCUS = (
 class OutputScope:
     rgba: np.ndarray
     outside: int
+    histogram: np.ndarray
+    overflow: int
 
 
-def analyze(rgba, space, mask=None):
-    """Plot native chromaticities. Adapt to Rec.709 only for density tint."""
+def capacity_position(ratio):
+    """Map usage in [0, 2] to screen position, with 100% at four fifths."""
+    return 4 * ratio / (2 + 3 * ratio)
+
+
+BOUNDARY_BIN = round(CAPACITY_BINS * capacity_position(1.))
+
+
+def capacity_edge(index):
+    """Invert x = 4r / (2 + 3r) at a bin edge for the hover readout."""
+    return 2 * index / (4 * CAPACITY_BINS - 3 * index)
+
+
+def _histogram(usage):
+    """Right-closed bins keep exact boundary colors on the gray side of the line."""
+    overflow = int(np.count_nonzero(usage > 2. + 1.e-10))
+    edges = CAPACITY_BINS * capacity_position(np.minimum(usage, 2.))
+    bins = np.ceil(edges - BIN_EPSILON).astype(np.intp) - 1
+    counts = np.bincount(np.maximum(bins, 0), minlength=CAPACITY_BINS)
+    counts.flags.writeable = False
+    return counts, overflow
+
+
+def analyze(rgba, space, mask=None, *, usage=None):
+    """Count final samples once each. Adapt to Rec.709 only for the xy tint."""
     pixels = np.asarray(rgba, dtype=np.float64)
     if pixels.ndim != 3 or pixels.shape[-1] != 4 or min(pixels.shape[:2]) < 1:
         raise ValueError("Output scope input must be a nonempty RGBA image")
     visible = np.isfinite(pixels).all(axis=-1) & (pixels[..., 3] > 0.)
+    # A Stack's Affected Only selector hides pixels using RGB black with intact alpha.
+    visible &= np.any(pixels[..., :3] != 0., axis=-1)
     if mask is not None:
         mask = np.asarray(mask, dtype=bool)
         if mask.shape != visible.shape:
             raise ValueError("Output scope clip mask must match the RGBA image")
         visible &= mask
     samples = pixels[visible]
+    ratios = gamut_usage(samples[:, :3], space) if usage is None else usage[visible]
+    histogram, overflow = _histogram(ratios)
     with np.errstate(over="ignore", invalid="ignore", divide="ignore"):
         xyz = samples[:, :3] @ np.asarray(color_linear.rgb_to_xyz(space)).T
         total = xyz.sum(axis=1)
@@ -67,4 +100,5 @@ def analyze(rgba, space, mask=None):
     weights = np.clip(samples[inside, 3], 0., 1.)
     code = analysis.rec709_code(samples[inside, :3] @ analysis.linear_to_rec709(space).T)
     mass, energy = analysis.bin_colors(bins, (_HEIGHT, _WIDTH), weights, code)
-    return OutputScope(analysis.trace_rgba(*analysis.splat_components(mass, energy)), outside)
+    trace = analysis.trace_rgba(*analysis.splat_components(mass, energy))
+    return OutputScope(trace, outside, histogram, overflow)

@@ -7,7 +7,7 @@ import time
 
 from ..policy.application import service
 from ..policy.scheduler import (
-    Event, Effects, State, WorkPriority, admitted, is_task_kind, new, preempt_effect, precedes,
+    Event, Effects, WorkPriority, admitted, is_task_kind, new, preempt_effect, precedes,
     allows_cached_start, independent_service, next_retry_attempt, prefer_group_turn, retry_delay_ms,
     service_identity, step,
 )
@@ -252,9 +252,6 @@ class WorkScheduler:
                     self._state, Event("unpin", task_id=task.serial),
                 )
 
-    def has_work(self):
-        return bool(self._tasks)
-
     def yield_preview_to_waiting_task(self):
         """Move the running preview's successor behind other previews."""
         task = self._running
@@ -274,9 +271,6 @@ class WorkScheduler:
         if not is_task_kind(kind):
             raise ValueError("Unknown scheduler task kind")
         return any(task.kind == kind for task in self._tasks.values())
-
-    def pending(self):
-        return tuple(self._tasks)
 
     def prerequisites(self, key):
         """Return the current dependency keys for a submitted task."""

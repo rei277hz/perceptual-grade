@@ -1,9 +1,9 @@
 schema_version = "1.0.0"
 id = "perceptual_grade"
-version = "0.2.0"
+version = "0.2.1"
 # The build inserts the shared version from products/versions.toml.
 name = "Perceptual Grade"
-tagline = "Perceptual color grading in signed JMh"
+tagline = "Perceptual color grading in ACES 2 JMh"
 maintainer = "Rei277Hz <361081089@qq.com>"
 type = "add-on"
 tags = ["Node", "Compositing"]
@@ -11,4 +11,4 @@ website = "https://github.com/rei277hz/perceptual-grade"
 support = "https://github.com/rei277hz/perceptual-grade/issues"
 blender_version_min = "5.2.0"
 license = ["SPDX:GPL-3.0-or-later"]
-copyright = ["2026 Rei277Hz"]
+copyright = ["2026-2027 Rei277Hz"]

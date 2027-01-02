@@ -1,4 +1,4 @@
-"""Registration hooks for Perceptual Grade in Blender."""
+"""Perceptual color grading in ACES 2 JMh."""
 
 def register():
     from . import application
